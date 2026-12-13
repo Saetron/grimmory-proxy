@@ -326,6 +326,9 @@ body {
   gap: 1.25rem;
   margin-bottom: 1.5rem;
 }
+.stats-grid-compact {
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+}
 
 .stat-card {
   background: var(--color-card);
@@ -816,6 +819,11 @@ code {
   text-overflow: ellipsis;
   white-space: nowrap;
   vertical-align: bottom;
+}
+.rule-action-pill {
+  max-inline-size: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .tax-quick-actions {
   display: inline-flex;

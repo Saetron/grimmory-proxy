@@ -76,6 +76,7 @@
 - `GET /api/v1/authors/names` - List of all author names.
 - `GET /api/v1/genres`, `GET /api/v2/genres` - Available genres with library filtering.
 - `GET /api/v1/publishers`, `GET /api/v2/publishers` - Available publishers.
+- `GET /api/v1/age-ratings`, `GET /api/v2/age-ratings` - Available age ratings with library filtering.
 - `GET /api/v1/tags`, `GET /api/v2/tags` - Combined book and series tags.
 - `GET /api/v1/tags/book` - Book-specific tags.
 - `GET /api/v1/tags/series` - Series-specific tags.
@@ -103,8 +104,9 @@ Accessible to authenticated **Grimmory Administrators**:
 - `GET /admin/login`, `POST /admin/login` - Secure administrator sign-in page.
 - `GET /admin`, `GET /dashboard` - Dashboard with sync status, operational health, and interactive book query explorer.
 - `GET /stats` - Comprehensive catalog KPIs, format distribution, storage analytics, and page calculation engine controls.
+- `GET /metadata`, `GET /admin/metadata` - Taxonomy Browser and user-ordered Metadata Rules editor with dry-run preview and optional Grimmory writeback.
 - `GET /users` - Connected reader users directory with library access, reading progress statistics, and sync/purge actions.
-- `GET /logs` - Multi-stream terminal logs (metadata sync, user read sync, server logs) capped at 200 lines.
+- `GET /logs` - Multi-stream terminal logs (metadata sync, user read sync, proxy server, page calculation, metadata rules) capped at 200 lines.
 - `GET /settings` - Persistent configuration manager for live editing and raw JSON inspection.
 
 ### API Endpoints
@@ -126,4 +128,13 @@ Accessible to authenticated **Grimmory Administrators**:
 - `POST /admin/api/read-sync/clear-logs` - Clear read progress sync log history.
 - `POST /admin/api/optimize-storage` - Trigger an immediate SQLite WAL checkpoint (`TRUNCATE`) and reclaim Python heap memory.
 - `GET /admin/api/logs` - Fetch the last 200 lines across log streams.
-- `POST /admin/api/logs/clear` - Clear selected log buffer stream.
+- `POST /admin/api/logs/clear` - Clear selected log buffer stream (`sync`, `read-sync`, `proxy`, `page-calc`, `metadata-rules`, or `all`).
+- `GET /admin/api/metadata/summary` - Retrieve normalized taxonomy KPIs, metadata rules configuration, and job/schedule status.
+- `POST /admin/api/metadata/config` - Update sync auto-apply, Grimmory writeback mode, and scheduled rule execution interval (`metadata_rules_interval_minutes`).
+- `GET /admin/api/metadata/taxonomy` - Query paginated normalized taxonomy items (`author`, `tag`, `genre`, `mood`, `publisher`).
+- `GET /admin/api/metadata/rules`, `POST /admin/api/metadata/rules` - List or create ordered metadata rewrite, removal, conditional add/remove, description, or age/content-rating rules.
+- `PUT /admin/api/metadata/rules/{rule_id}`, `DELETE /admin/api/metadata/rules/{rule_id}` - Update or delete a metadata rule.
+- `POST /admin/api/metadata/rules/reorder` - Persist user-defined top-to-bottom rule evaluation order.
+- `POST /admin/api/metadata/rules/preview` - Run a dry-run preview showing affected books and field diffs.
+- `POST /admin/api/metadata/rules/apply` - Execute metadata rules locally (proxy-only) or with upstream Grimmory writeback.
+- `GET /admin/api/metadata/status` - Inspect active or last metadata rule job progress and logs.

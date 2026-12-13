@@ -200,6 +200,19 @@ def extract_content_rating(data: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def pick_higher_content_rating(current: Optional[str], candidate: Optional[str]) -> Optional[str]:
+    """Returns whichever content rating has the higher rank in VALID_CONTENT_RATINGS."""
+    cur_norm = current.strip().upper() if isinstance(current, str) and current.strip() else None
+    cand_norm = candidate.strip().upper() if isinstance(candidate, str) and candidate.strip() else None
+    if cand_norm is None:
+        return cur_norm
+    if cur_norm is None:
+        return cand_norm
+    if CONTENT_RATING_RANK.get(cand_norm, -1) > CONTENT_RATING_RANK.get(cur_norm, -1):
+        return cand_norm
+    return cur_norm
+
+
 def extract_summary(data: Dict[str, Any]) -> str:
     if not isinstance(data, dict):
         return ""

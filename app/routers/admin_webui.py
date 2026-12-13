@@ -392,6 +392,11 @@ def get_admin_router(
                 "read_sync_logs": user_sync.status.logs[-200:],
                 "proxy_logs": proxy_log_handler.get_logs()[-200:],
                 "page_calc_logs": page_calculator.logs[-200:],
+                "metadata_rules_logs": (
+                    metadata_rule_service.status["logs"][-200:]
+                    if metadata_rule_service is not None
+                    else []
+                ),
                 "app_version": settings.app_version,
                 "grimmory_url": settings.grimmory_url,
                 "grimmory_public_url": settings.public_grimmory_url,
@@ -1144,6 +1149,11 @@ def get_admin_router(
             "read_sync_logs": user_sync.status.logs[-200:],
             "proxy_logs": proxy_log_handler.get_logs()[-200:],
             "page_calc_logs": page_calculator.logs[-200:],
+            "metadata_rules_logs": (
+                metadata_rule_service.status["logs"][-200:]
+                if metadata_rule_service is not None
+                else []
+            ),
         }
 
     @router.post("/admin/api/logs/clear")
@@ -1164,6 +1174,8 @@ def get_admin_router(
             proxy_log_handler.clear()
         if log_type in ("page-calc", "page_calc", "all"):
             page_calculator.clear_logs()
+        if log_type in ("metadata-rules", "metadata_rules", "all") and metadata_rule_service is not None:
+            metadata_rule_service.clear_logs()
 
         logger.info(f"Admin '{user.username}' cleared log buffer ({log_type})")
         return {"success": True, "message": f"Logs cleared ({log_type})."}

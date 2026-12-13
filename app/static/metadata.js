@@ -44,11 +44,13 @@ function el(tag, className, text) {
 }
 
 const DYNAMIC_AUTHOR_MATCH_TYPES = new Set(["matches_book_authors", "matches_any_author"]);
+const CONDITIONAL_ACTIONS = new Set(["add_to", "remove_from", "set_age_rating"]);
 const MATCH_TYPE_LABELS = {
   case_insensitive: "exact (ci)",
   exact: "exact",
   contains: "contains",
   regex: "regex",
+  not_exists: "missing",
   matches_book_authors: "book authors",
   matches_any_author: "any author",
 };
@@ -78,13 +80,20 @@ function updateActionFieldVisibility() {
   const sourceField = sourceSelect.value;
   const actionSelect = document.getElementById("rule-action");
   const isDesc = sourceField === "description";
+  const isNotExists = matchType === "not_exists";
 
   Array.from(actionSelect.options).forEach((opt) => {
-    if (opt.value === "copy_to" || opt.value === "move_to") {
+    if (isNotExists) {
+      opt.disabled = !CONDITIONAL_ACTIONS.has(opt.value);
+    } else if (opt.value === "copy_to" || opt.value === "move_to") {
       opt.disabled = isDesc;
+    } else {
+      opt.disabled = false;
     }
   });
-  if (isDesc && (actionSelect.value === "copy_to" || actionSelect.value === "move_to")) {
+  if (isNotExists && !CONDITIONAL_ACTIONS.has(actionSelect.value)) {
+    actionSelect.value = "add_to";
+  } else if (isDesc && (actionSelect.value === "copy_to" || actionSelect.value === "move_to")) {
     actionSelect.value = "remove";
   }
 
@@ -105,17 +114,25 @@ function updateActionFieldVisibility() {
     }
   } else {
     if (gMatchPattern) gMatchPattern.style.display = "block";
-    patternInput.required = true;
     if (gDynHint) gDynHint.style.display = "none";
-    if (isDesc) {
-      patternInput.placeholder = "e.g. Source: or ^\\[Scanlated by.*\\]$";
+    if (isNotExists) {
+      patternInput.required = false;
+      patternInput.placeholder = "e.g. nsfw (or leave blank / * for empty field)";
       if (patternHint) {
-        patternHint.textContent = "Matches each line of the book description independently.";
+        patternHint.textContent = "Matches when this value is absent from the source field (leave blank or '*' to match only when empty).";
       }
     } else {
-      patternInput.placeholder = "e.g. nsfw or ^Sci[- ]?Fi$";
-      if (patternHint) {
-        patternHint.textContent = "";
+      patternInput.required = true;
+      if (isDesc) {
+        patternInput.placeholder = "e.g. Source: or ^\\[Scanlated by.*\\]$";
+        if (patternHint) {
+          patternHint.textContent = "Matches each line of the book description independently.";
+        }
+      } else {
+        patternInput.placeholder = "e.g. nsfw or ^Sci[- ]?Fi$";
+        if (patternHint) {
+          patternHint.textContent = "";
+        }
       }
     }
   }
@@ -123,21 +140,33 @@ function updateActionFieldVisibility() {
   const action = actionSelect.value;
   const gTargetField = document.getElementById("group-target-field");
   const gTargetValue = document.getElementById("group-target-value");
+  const targetValInput = document.getElementById("rule-target-value");
   const labelTargetValue = document.getElementById("label-target-value");
   const hintTargetValue = document.getElementById("hint-target-value");
   const gAge = document.getElementById("group-age-rating");
 
-  gTargetField.style.display = (action === "copy_to" || action === "move_to") ? "block" : "none";
-  gTargetValue.style.display = (action === "alias" || action === "copy_to" || action === "move_to") ? "block" : "none";
+  const needsTargetField = action === "copy_to" || action === "move_to" || action === "add_to" || action === "remove_from";
+  gTargetField.style.display = needsTargetField ? "block" : "none";
+  gTargetValue.style.display = (action === "alias" || needsTargetField) ? "block" : "none";
   gAge.style.display = (action === "set_age_rating") ? "block" : "none";
 
   if (action === "alias") {
     labelTargetValue.textContent = isDesc ? "Line Replacement" : "Replacement Value";
+    if (targetValInput) targetValInput.placeholder = "e.g. Science Fiction";
     hintTargetValue.textContent = isDesc
       ? "Required. Replaces matching lines (or matched text for contains/regex)."
       : "Required. Replaces matched items (supports regex \\1).";
+  } else if (action === "add_to") {
+    labelTargetValue.textContent = "Value(s) to Add";
+    if (targetValInput) targetValInput.placeholder = "e.g. Fantasy or Fantasy, Adventure";
+    hintTargetValue.textContent = "Required. Adds these value(s) to the target field when matched (comma-separated for multiple; keeps source intact).";
+  } else if (action === "remove_from") {
+    labelTargetValue.textContent = "Value(s) to Remove";
+    if (targetValInput) targetValInput.placeholder = "e.g. SFW or SFW, Kids";
+    hintTargetValue.textContent = "Required. Removes matching value(s) from the target field (case-insensitive, comma-separated for multiple).";
   } else if (action === "copy_to" || action === "move_to") {
     labelTargetValue.textContent = "Override Value (optional)";
+    if (targetValInput) targetValInput.placeholder = "Leave blank to keep matched text";
     hintTargetValue.textContent = "Leave blank to keep the matched text when copying/moving.";
   }
 }
@@ -189,14 +218,16 @@ function prefillQuickRule(kind, value, action) {
   document.getElementById("rule-match-type").value = "case_insensitive";
   document.getElementById("rule-match-pattern").value = value;
   document.getElementById("rule-action").value = action;
-  if (action === "move_to") {
+  if (action === "move_to" || action === "add_to" || action === "remove_from") {
     document.getElementById("rule-target-field").value = kind === "genre" ? "tag" : "genre";
   } else if (action === "set_age_rating") {
     document.getElementById("rule-age-rating").value = "18";
     document.getElementById("rule-content-rating").value = "";
   }
   updateActionFieldVisibility();
-  const focusEl = action === "alias" ? document.getElementById("rule-target-value") : document.getElementById("rule-name");
+  const focusEl = (action === "alias" || action === "add_to" || action === "remove_from")
+    ? document.getElementById("rule-target-value")
+    : document.getElementById("rule-name");
   focusEl.focus();
 }
 
@@ -215,6 +246,12 @@ function describeAction(rule) {
     return rule.target_value
       ? `Move → ${rule.target_field} (${rule.target_value})`
       : `Move → ${rule.target_field}`;
+  }
+  if (rule.action === "add_to") {
+    return `Add → ${rule.target_field}: ${rule.target_value || ""}`;
+  }
+  if (rule.action === "remove_from") {
+    return `Remove from ${rule.target_field}: ${rule.target_value || ""}`;
   }
   if (rule.action === "set_age_rating") {
     const parts = [];
@@ -327,6 +364,8 @@ function renderRulesTable() {
       patCode.appendChild(el("span", "chip-pill chip-pill-primary", "Book's authors"));
     } else if (rule.match_type === "matches_any_author") {
       patCode.appendChild(el("span", "chip-pill chip-pill-primary", "Any catalog author"));
+    } else if (rule.match_type === "not_exists" && rule.match_pattern === "*") {
+      patCode.appendChild(el("span", "chip-pill chip-pill-primary", "Empty field"));
     } else {
       const codeEl = el("code", "rule-pattern-code", rule.match_pattern);
       codeEl.title = rule.match_pattern;
@@ -336,13 +375,14 @@ function renderRulesTable() {
 
     // Action column
     const tdAction = el("td");
-    const actClass = rule.action === "remove"
+    const actClass = (rule.action === "remove" || rule.action === "remove_from")
       ? "chip-pill chip-pill-danger"
       : (rule.action === "set_age_rating" ? "chip-pill chip-pill-primary" : "chip-pill chip-pill-success");
-    const actPill = el("span", actClass, describeAction(rule));
-    if (rule.action === "remove" && rule.source_field === "description") {
-      actPill.title = "Remove matching lines from description";
-    }
+    const actionDesc = describeAction(rule);
+    const actPill = el("span", `${actClass} rule-action-pill`, actionDesc);
+    actPill.title = (rule.action === "remove" && rule.source_field === "description")
+      ? "Remove matching lines from description"
+      : actionDesc;
     tdAction.appendChild(actPill);
 
     // Enabled toggle
@@ -459,15 +499,16 @@ async function saveRuleForm(e) {
 
   const matchTypeVal = document.getElementById("rule-match-type").value;
   const rawPattern = document.getElementById("rule-match-pattern").value.trim();
+  const needsTargetField = action === "copy_to" || action === "move_to" || action === "add_to" || action === "remove_from";
   const payload = {
     name: document.getElementById("rule-name").value.trim(),
     enabled: document.getElementById("rule-enabled").checked,
     source_field: document.getElementById("rule-source-field").value,
     match_type: matchTypeVal,
-    match_pattern: DYNAMIC_AUTHOR_MATCH_TYPES.has(matchTypeVal) ? (rawPattern || "*") : rawPattern,
+    match_pattern: (DYNAMIC_AUTHOR_MATCH_TYPES.has(matchTypeVal) || matchTypeVal === "not_exists") ? (rawPattern || "*") : rawPattern,
     action,
-    target_field: (action === "copy_to" || action === "move_to") ? document.getElementById("rule-target-field").value : null,
-    target_value: (action === "alias" || action === "copy_to" || action === "move_to") ? (document.getElementById("rule-target-value").value.trim() || null) : null,
+    target_field: needsTargetField ? document.getElementById("rule-target-field").value : null,
+    target_value: (action === "alias" || needsTargetField) ? (document.getElementById("rule-target-value").value.trim() || null) : null,
     age_rating: action === "set_age_rating" && ageRaw !== "" ? Number(ageRaw) : null,
     content_rating: action === "set_age_rating" && contentRaw !== "" ? contentRaw : null,
     age_rating_mode: document.getElementById("rule-age-mode").value,
@@ -805,6 +846,11 @@ async function loadTaxonomy() {
         bAlias.type = "button";
         bAlias.addEventListener("click", () => prefillQuickRule(currentTaxKind, item.name, "alias"));
 
+        const bAddTo = el("button", "chip-btn", "+ Add");
+        bAddTo.type = "button";
+        bAddTo.title = "If matched, add value(s) to another field";
+        bAddTo.addEventListener("click", () => prefillQuickRule(currentTaxKind, item.name, "add_to"));
+
         const bRemove = el("button", "chip-btn", "Remove");
         bRemove.type = "button";
         bRemove.addEventListener("click", () => prefillQuickRule(currentTaxKind, item.name, "remove"));
@@ -818,7 +864,7 @@ async function loadTaxonomy() {
         bAge.title = "Create Age / Content Rating rule";
         bAge.addEventListener("click", () => prefillQuickRule(currentTaxKind, item.name, "set_age_rating"));
 
-        actWrap.append(bAlias, bRemove, bMove, bAge);
+        actWrap.append(bAlias, bAddTo, bRemove, bMove, bAge);
         tdAct.appendChild(actWrap);
         tr.appendChild(tdAct);
         tbody.appendChild(tr);

@@ -24,6 +24,10 @@
 | `USER_SYNC_INTERVAL_MINUTES` | `5` | Interval in minutes between background user read progress sync cycles (`0` to disable). |
 | `SYNC_ON_STARTUP` | `true` | Whether to trigger background metadata sync on application launch. |
 | `SYNC_CONCURRENCY` | `6` | Concurrency limit for background series/book page inspection. |
+| `SYNC_INCLUDE_AUDIOBOOKS` | `false` | Whether to include audiobook files during catalog sync (`false` skips audiobooks in Komga libraries). |
+| `METADATA_RULES_ENABLED` | `true` | Apply configured metadata rules automatically during catalog sync. |
+| `METADATA_RULES_WRITEBACK_ENABLED` | `false` | When enabled, write rule-modified authors, tags, genres (categories), moods, publishers, descriptions, and age/content ratings back to Grimmory. |
+| `METADATA_RULES_INTERVAL_MINUTES` | `0` | Interval in minutes for automatic periodic execution of enabled metadata rules (`0` to disable). |
 | `NOVEL_CHARS_PER_PAGE` | `1024` | Number of uncompressed characters per page for novels (Calibre ADE standard: 1024). |
 | `IMAGE_COMPRESSION_ENABLED` | `false` | Whether to transcode and compress reader page images on the fly. |
 | `IMAGE_COMPRESSION_FORMAT` | `webp` | Target format for compressed reader pages (`webp`, `jpeg`, or `original`). |

@@ -588,6 +588,7 @@ class Database:
                     await db.execute(idx_sql)
                 except Exception:
                     pass
+            taxonomy_rebuilt = False
             try:
                 chk_tax = await db.execute("SELECT 1 FROM sync_state WHERE key = 'taxonomy_tables_backfilled_v2'")
                 if not await chk_tax.fetchone():
@@ -600,6 +601,7 @@ class Database:
                         except Exception:
                             pass
                         await self._rebuild_taxonomy_tables_conn(db, from_books_raw=True)
+                        taxonomy_rebuilt = True
                         # Refresh series genres/tags from active books so categories are no longer misclassified as tags
                         from app.services.mapper import extract_genres, extract_tags, parse_raw_json
 
@@ -649,9 +651,10 @@ class Database:
             try:
                 chk_pub = await db.execute("SELECT 1 FROM sync_state WHERE key = 'publishers_table_backfilled_v1'")
                 if not await chk_pub.fetchone():
-                    has_books_cur = await db.execute("SELECT 1 FROM books WHERE deleted = 0 LIMIT 1")
-                    if await has_books_cur.fetchone():
-                        await self._rebuild_taxonomy_tables_conn(db, from_books_raw=True)
+                    if not taxonomy_rebuilt:
+                        has_books_cur = await db.execute("SELECT 1 FROM books WHERE deleted = 0 LIMIT 1")
+                        if await has_books_cur.fetchone():
+                            await self._rebuild_taxonomy_tables_conn(db, from_books_raw=True)
                     await db.execute("INSERT OR REPLACE INTO sync_state (key, value) VALUES ('publishers_table_backfilled_v1', 'true')")
             except Exception as e:
                 logger.debug(f"Publishers taxonomy table backfill: {e}")

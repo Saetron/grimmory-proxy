@@ -1501,5 +1501,375 @@ async def test_metadata_rules_scheduled_interval_config_and_loop(tmp_path, monke
         })
 
 
+@pytest.mark.asyncio
+async def test_conditional_add_to_remove_from_and_not_exists_rules():
+    # Validation: add_to / remove_from require target_field and non-empty target_value
+    with pytest.raises(ValueError):
+        validate_rule_payload({
+            "source_field": "tag",
+            "match_type": "exact",
+            "match_pattern": "isekai",
+            "action": "add_to",
+            "target_value": "Fantasy",
+        })
+    with pytest.raises(ValueError):
+        validate_rule_payload({
+            "source_field": "tag",
+            "match_type": "exact",
+            "match_pattern": "isekai",
+            "action": "add_to",
+            "target_field": "genre",
+            "target_value": " , ",
+        })
+    with pytest.raises(ValueError):
+        validate_rule_payload({
+            "source_field": "tag",
+            "match_type": "exact",
+            "match_pattern": "nsfw",
+            "action": "remove_from",
+            "target_field": "tag",
+        })
+
+    # not_exists rejected on mutating source actions (alias, remove, move_to, copy_to)
+    for bad_action in ("alias", "remove", "move_to", "copy_to"):
+        with pytest.raises(ValueError):
+            validate_rule_payload({
+                "source_field": "tag",
+                "match_type": "not_exists",
+                "match_pattern": "nsfw",
+                "action": bad_action,
+                "target_field": "genre" if bad_action in ("move_to", "copy_to") else None,
+                "target_value": "SFW",
+            })
+
+    # not_exists allows blank match_pattern (defaults to '*'), same-field, and description source
+    r_missing = validate_rule_payload({
+        "source_field": "genre",
+        "match_type": "not_exists",
+        "action": "add_to",
+        "target_field": "genre",
+        "target_value": "Uncategorized",
+    })
+    assert r_missing["match_pattern"] == "*"
+
+    r_same_field = validate_rule_payload({
+        "source_field": "tag",
+        "match_type": "case_insensitive",
+        "match_pattern": "isekai",
+        "action": "add_to",
+        "target_field": "tag",
+        "target_value": "Portal Fantasy",
+    })
+    assert r_same_field["target_field"] == "tag"
+
+    r_desc_cond = validate_rule_payload({
+        "source_field": "description",
+        "match_type": "contains",
+        "match_pattern": "Full Color",
+        "action": "add_to",
+        "target_field": "genre",
+        "target_value": "Full Color",
+    })
+    assert r_desc_cond["source_field"] == "description"
+
+    # Evaluate: tag X -> add Genre Y1, Y2 + same-field + description + remove_from + target publisher/author
+    raw_book = {
+        "id": 980,
+        "metadata": {
+            "title": "Conditional Test Book",
+            "tags": ["Isekai", "Official"],
+            "genres": ["Doujinshi"],
+            "publisher": "TempPub",
+            "description": "An adventure in Full Color edition.",
+            "authors": [{"name": "Existing Author", "role": "writer"}],
+        },
+    }
+    rules = [
+        {
+            "id": 1,
+            "enabled": True,
+            "source_field": "tag",
+            "match_type": "case_insensitive",
+            "match_pattern": "isekai",
+            "action": "add_to",
+            "target_field": "genre",
+            "target_value": "Fantasy, Adventure, fantasy",
+        },
+        {**r_same_field, "id": 2},
+        {**r_desc_cond, "id": 3},
+        {
+            "id": 4,
+            "enabled": True,
+            "source_field": "genre",
+            "match_type": "case_insensitive",
+            "match_pattern": "doujinshi",
+            "action": "remove_from",
+            "target_field": "tag",
+            "target_value": "official, missing_tag",
+        },
+        {
+            "id": 5,
+            "enabled": True,
+            "source_field": "genre",
+            "match_type": "exact",
+            "match_pattern": "Doujinshi",
+            "action": "remove_from",
+            "target_field": "publisher",
+            "target_value": "temppub",
+        },
+        {
+            "id": 6,
+            "enabled": True,
+            "source_field": "tag",
+            "match_type": "case_insensitive",
+            "match_pattern": "isekai",
+            "action": "add_to",
+            "target_field": "publisher",
+            "target_value": "Kadokawa",
+        },
+        {
+            "id": 7,
+            "enabled": True,
+            "source_field": "tag",
+            "match_type": "case_insensitive",
+            "match_pattern": "isekai",
+            "action": "add_to",
+            "target_field": "author",
+            "target_value": "Bonus Writer",
+        },
+        {
+            "id": 8,
+            "enabled": True,
+            "source_field": "tag",
+            "match_type": "not_exists",
+            "match_pattern": "nsfw",
+            "action": "add_to",
+            "target_field": "tag",
+            "target_value": "SFW",
+        },
+    ]
+
+    res = evaluate_book_rules(raw_book, library_id=1, rules=rules)
+    assert res["after"]["tags"] == ["Isekai", "Portal Fantasy", "SFW"]
+    assert res["after"]["genres"] == ["Doujinshi", "Fantasy", "Adventure", "Full Color"]
+    assert res["after"]["publisher"] == "Kadokawa"
+    assert res["after"]["description"] == "An adventure in Full Color edition."
+    assert res["after"]["authors"] == [
+        {"name": "Existing Author", "role": "writer"},
+        {"name": "Bonus Writer", "role": "writer"},
+    ]
+    assert res["writeback_metadata"] == {
+        "authors": ["Existing Author", "Bonus Writer"],
+        "tags": ["Isekai", "Portal Fantasy", "SFW"],
+        "categories": ["Doujinshi", "Fantasy", "Adventure", "Full Color"],
+        "publisher": "Kadokawa",
+    }
+
+    # Empty genre check via not_exists='*' + rule ordering (add_to before remove tag)
+    empty_genre_book = {
+        "id": 981,
+        "metadata": {
+            "title": "Ordering + Missing Genre",
+            "tags": ["temp-isekai"],
+            "categories": [],
+        },
+    }
+    ordered_rules = [
+        {**r_missing, "id": 10},
+        {
+            "id": 11,
+            "enabled": True,
+            "source_field": "tag",
+            "match_type": "exact",
+            "match_pattern": "temp-isekai",
+            "action": "add_to",
+            "target_field": "genre",
+            "target_value": "Isekai",
+        },
+        {
+            "id": 12,
+            "enabled": True,
+            "source_field": "tag",
+            "match_type": "exact",
+            "match_pattern": "temp-isekai",
+            "action": "remove",
+        },
+    ]
+    ord_res = evaluate_book_rules(empty_genre_book, library_id=1, rules=ordered_rules)
+    assert ord_res["after"]["genres"] == ["Uncategorized", "Isekai"]
+    assert ord_res["after"]["tags"] == []
+    assert ord_res["writeback_metadata"] == {"tags": [], "categories": ["Uncategorized", "Isekai"]}
+    assert ord_res["writeback_clear_flags"] == {"tags": True}
+
+    # Admin API round-trip creating conditional add_to & not_exists rules
+    await app_db.connect()
+    AuthService.cache_session(_admin_session())
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        c1 = await client.post(
+            "/admin/api/metadata/rules",
+            headers={"Authorization": "Bearer tok_meta_admin"},
+            json={
+                "name": "Tag X -> Genre Y",
+                "source_field": "tag",
+                "match_type": "case_insensitive",
+                "match_pattern": "tag-x",
+                "action": "add_to",
+                "target_field": "genre",
+                "target_value": "Genre Y",
+            },
+        )
+        assert c1.status_code == 201
+        r1 = c1.json()["rule"]
+        assert r1["action"] == "add_to"
+        assert r1["target_field"] == "genre"
+        assert r1["target_value"] == "Genre Y"
+
+        c2 = await client.post(
+            "/admin/api/metadata/rules",
+            headers={"Authorization": "Bearer tok_meta_admin"},
+            json={
+                "name": "Missing Genre -> Uncategorized",
+                "source_field": "genre",
+                "match_type": "not_exists",
+                "action": "add_to",
+                "target_field": "genre",
+                "target_value": "Uncategorized",
+            },
+        )
+        assert c2.status_code == 201
+        r2 = c2.json()["rule"]
+        assert r2["match_type"] == "not_exists"
+        assert r2["match_pattern"] == "*"
+
+        await client.delete(f"/admin/api/metadata/rules/{r1['id']}", headers={"Authorization": "Bearer tok_meta_admin"})
+        await client.delete(f"/admin/api/metadata/rules/{r2['id']}", headers={"Authorization": "Bearer tok_meta_admin"})
+
+
+@pytest.mark.asyncio
+async def test_compiled_rules_parity_and_diff_skip_optimization(tmp_path, monkeypatch):
+    from app.services.metadata_rules import compile_rules
+
+    db_file = tmp_path / "opt_rules.db"
+    db = Database(str(db_file))
+    await db.connect()
+
+    await db.upsert_libraries([{"id": 1, "name": "Lib 1", "paths": [{"path": "/lib1"}]}])
+    await db.upsert_series_batch([{
+        "id": "1-opt-series",
+        "library_id": 1,
+        "name": "Opt Series",
+        "slug": "opt-series",
+        "sort_title": "Opt Series",
+        "books_count": 1,
+        "raw_json": {"name": "Opt Series"},
+    }])
+    raw_book = {
+        "id": 990,
+        "metadata": {
+            "title": "Opt Book",
+            "tags": ["sci-fi"],
+            "categories": [],
+        },
+    }
+    await db.upsert_books_batch([{
+        "id": 990,
+        "series_id": "1-opt-series",
+        "library_id": 1,
+        "name": "Opt Book",
+        "raw_json": raw_book,
+    }])
+
+    rules = [
+        await db.create_metadata_rule({
+            "name": "SciFi Alias",
+            "source_field": "tag",
+            "match_type": "case_insensitive",
+            "match_pattern": "sci-fi",
+            "action": "alias",
+            "target_value": "Science Fiction",
+        }),
+        await db.create_metadata_rule({
+            "name": "Add Speculative Genre",
+            "source_field": "tag",
+            "match_type": "exact",
+            "match_pattern": "Science Fiction",
+            "action": "add_to",
+            "target_field": "genre",
+            "target_value": "Speculative Fiction",
+        }),
+    ]
+
+    # Verify compile_rules + evaluate_book_rules parity against uncompiled evaluation
+    compiled = compile_rules(rules)
+    uncompiled_res = evaluate_book_rules(raw_book, library_id=1, rules=rules)
+    compiled_res = evaluate_book_rules(raw_book, library_id=1, rules=[], compiled_rules=compiled)
+    assert compiled_res == uncompiled_res
+
+    db_write_calls = []
+    orig_apply_updates = db.apply_book_rule_updates
+
+    async def spy_apply_updates(book_updates, series_updates):
+        db_write_calls.append((len(book_updates), len(series_updates)))
+        return await orig_apply_updates(book_updates, series_updates)
+
+    monkeypatch.setattr(db, "apply_book_rule_updates", spy_apply_updates)
+
+    svc = MetadataRuleService(db)
+    # 1st run updates DB
+    await svc.apply_all_rules(writeback=False)
+    assert len(db_write_calls) == 1
+    assert db_write_calls[0] == (1, 1)
+
+    # 2nd run with identical rules skips DB write completely
+    await svc.apply_all_rules(writeback=False)
+    assert len(db_write_calls) == 1
+    assert any("0 local DB updates needed" in line for line in svc.status["logs"])
+
+    # Deleting rules still reverts raw_json back to upstream on re-apply!
+    await db.delete_metadata_rule(rules[0]["id"])
+    await db.delete_metadata_rule(rules[1]["id"])
+    await svc.apply_all_rules(writeback=False)
+    assert len(db_write_calls) == 2
+
+    reverted = await db.get_book_by_id(990)
+    reverted_meta = json.loads(reverted["raw_json"])["metadata"]
+    assert reverted_meta["tags"] == ["sci-fi"]
+    assert reverted_meta["genres"] == []
+
+
+@pytest.mark.asyncio
+async def test_unified_logs_include_metadata_rules():
+    from app.main import metadata_rule_service as app_meta_svc
+
+    await app_db.connect()
+    AuthService.cache_session(_admin_session())
+    app_meta_svc._log("Metadata rules test log line")
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        page_res = await client.get("/logs", headers={"Authorization": "Bearer tok_meta_admin"})
+        assert page_res.status_code == 200
+        assert "tab-btn-metadata-rules" in page_res.text
+        assert "Metadata rules test log line" in page_res.text
+
+        api_res = await client.get("/admin/api/logs", headers={"Authorization": "Bearer tok_meta_admin"})
+        assert api_res.status_code == 200
+        assert "metadata_rules_logs" in api_res.json()
+        assert any("Metadata rules test log line" in line for line in api_res.json()["metadata_rules_logs"])
+
+        clr_res = await client.post(
+            "/admin/api/logs/clear",
+            headers={"Authorization": "Bearer tok_meta_admin"},
+            json={"type": "metadata-rules"},
+        )
+        assert clr_res.status_code == 200
+
+        after_clr = await client.get("/admin/api/logs", headers={"Authorization": "Bearer tok_meta_admin"})
+        assert after_clr.json()["metadata_rules_logs"] == []
+
+
+
+
 
 

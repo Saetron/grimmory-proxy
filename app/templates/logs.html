@@ -40,7 +40,7 @@
   </div>
 
   <!-- Log Category Tabs -->
-  <div style="display: flex; gap: 0.5rem; margin-bottom: 1rem; border-bottom: 1px solid var(--color-border); padding-bottom: 0.5rem;">
+  <div style="display: flex; gap: 0.5rem; margin-bottom: 1rem; border-bottom: 1px solid var(--color-border); padding-bottom: 0.5rem; flex-wrap: wrap;">
     <button id="tab-btn-sync" onclick="selectLogTab('sync')" class="btn btn-ghost btn-sm active">
       <span>Catalog Metadata Sync</span>
       <span id="sync-log-badge" class="brand-badge" style="font-size: 0.68rem; padding: 0.1rem 0.4rem;">{{ sync_logs|length }}/200</span>
@@ -56,6 +56,10 @@
     <button id="tab-btn-page-calc" onclick="selectLogTab('page-calc')" class="btn btn-ghost btn-sm">
       <span>Page Calculation & Errors</span>
       <span id="page-calc-log-badge" class="brand-badge" style="font-size: 0.68rem; padding: 0.1rem 0.4rem;">{{ page_calc_logs|length }}/200</span>
+    </button>
+    <button id="tab-btn-metadata-rules" onclick="selectLogTab('metadata-rules')" class="btn btn-ghost btn-sm">
+      <span>Metadata Rules</span>
+      <span id="metadata-rules-log-badge" class="brand-badge" style="font-size: 0.68rem; padding: 0.1rem 0.4rem;">{{ (metadata_rules_logs or [])|length }}/200</span>
     </button>
   </div>
 
@@ -92,7 +96,8 @@ let cachedLogs = {
   sync: {{ sync_logs | tojson }},
   "read-sync": {{ read_sync_logs | tojson }},
   proxy: {{ proxy_logs | tojson }},
-  "page-calc": {{ page_calc_logs | tojson }}
+  "page-calc": {{ page_calc_logs | tojson }},
+  "metadata-rules": {{ (metadata_rules_logs or []) | tojson }}
 };
 
 function selectLogTab(tabName) {
@@ -102,6 +107,8 @@ function selectLogTab(tabName) {
   document.getElementById("tab-btn-proxy").className = "btn btn-ghost btn-sm" + (tabName === "proxy" ? " active" : "");
   const pageCalcBtn = document.getElementById("tab-btn-page-calc");
   if (pageCalcBtn) pageCalcBtn.className = "btn btn-ghost btn-sm" + (tabName === "page-calc" ? " active" : "");
+  const metaRulesBtn = document.getElementById("tab-btn-metadata-rules");
+  if (metaRulesBtn) metaRulesBtn.className = "btn btn-ghost btn-sm" + (tabName === "metadata-rules" ? " active" : "");
 
   const titleEl = document.getElementById("terminal-tab-title");
   if (titleEl) {
@@ -109,6 +116,7 @@ function selectLogTab(tabName) {
     if (tabName === "read-sync") streamName = "user_read_sync.log";
     else if (tabName === "proxy") streamName = "proxy_server.log";
     else if (tabName === "page-calc") streamName = "page_calculator.log";
+    else if (tabName === "metadata-rules") streamName = "metadata_rules.log";
     titleEl.innerText = "stream: " + streamName;
   }
 
@@ -154,6 +162,8 @@ function renderLogs() {
   if (bProxy) bProxy.innerText = `${(cachedLogs.proxy || []).length}/200`;
   const bPageCalc = document.getElementById("page-calc-log-badge");
   if (bPageCalc) bPageCalc.innerText = `${(cachedLogs['page-calc'] || []).length}/200`;
+  const bMetaRules = document.getElementById("metadata-rules-log-badge");
+  if (bMetaRules) bMetaRules.innerText = `${(cachedLogs['metadata-rules'] || []).length}/200`;
 }
 
 async function pollLogsNow() {
@@ -165,6 +175,7 @@ async function pollLogsNow() {
     cachedLogs["read-sync"] = data.read_sync_logs || [];
     cachedLogs.proxy = data.proxy_logs || [];
     cachedLogs["page-calc"] = data.page_calc_logs || [];
+    cachedLogs["metadata-rules"] = data.metadata_rules_logs || [];
     renderLogs();
   } catch (err) {
     console.debug("Error polling logs:", err);

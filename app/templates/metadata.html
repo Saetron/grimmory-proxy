@@ -15,7 +15,7 @@
         <span>Taxonomy &amp; Metadata Rules</span>
       </h1>
       <p style="color: var(--color-text-muted); font-size: 0.875rem; margin-top: 0.25rem;">
-        Browse normalized authors, tags, genres, moods, and publishers; define user-ordered rewrite, removal, description-line cleanup, and age/content-rating rules; and choose proxy-only, sync-triggered, or scheduled execution.
+        Browse normalized authors, tags, genres, moods, and publishers; define user-ordered rewrite, removal, conditional add/remove, description cleanup, and age/content-rating rules; and choose proxy-only, sync-triggered, or scheduled execution.
       </p>
     </div>
   </div>
@@ -24,7 +24,7 @@
   <div id="meta-feedback-banner" style="display: none; margin-bottom: 1.25rem; padding: 0.85rem 1.15rem; border-radius: var(--radius-md); font-size: 0.875rem; font-weight: 500;"></div>
 
   <!-- KPI Summary Cards -->
-  <div class="stats-grid" style="margin-bottom: 1.5rem;">
+  <div class="stats-grid stats-grid-compact" style="margin-bottom: 1.5rem;">
     <div class="stat-card">
       <div class="stat-header">
         <div class="stat-title">Authors</div>
@@ -101,7 +101,7 @@
       </div>
     </div>
     <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 0.75rem;">
-      <span id="meta-schedule-info" style="font-size: 0.8rem; color: var(--color-text-muted);"></span>
+      <span id="meta-schedule-info" class="chip-pill"></span>
       <button type="button" id="btn-save-meta-config" class="btn btn-secondary">Save Mode Settings</button>
     </div>
 
@@ -142,7 +142,7 @@
           <div>
             <div class="panel-title">Ordered Rule Pipeline</div>
             <p style="font-size: 0.78rem; color: var(--color-text-muted); margin-top: 0.2rem;">
-              Rules evaluate strictly top-to-bottom. Put age-rating rules above tag removals when tagging drives ratings. Drag rows or use arrows to reorder.
+              Rules evaluate strictly top-to-bottom. Put conditional or rating rules above removals when tags drive genres or ratings. Drag rows or use arrows to reorder.
             </p>
           </div>
           <div style="display: flex; gap: 0.45rem; flex-wrap: wrap;">
@@ -201,6 +201,7 @@
                 <option value="exact">Case-Sensitive Exact</option>
                 <option value="contains">Contains Substring</option>
                 <option value="regex">Regex (supports \1 groups)</option>
+                <option value="not_exists">Does Not Exist / Missing (Conditional)</option>
                 <option value="matches_book_authors">Matches Book's Authors</option>
                 <option value="matches_any_author">Matches Any Catalog Author</option>
               </select>
@@ -222,6 +223,8 @@
             <select id="rule-action" class="form-control">
               <option value="alias">Alias / Rewrite</option>
               <option value="remove">Remove Matched Value</option>
+              <option value="add_to">If Matched → Add Value(s) to Field</option>
+              <option value="remove_from">If Matched → Remove Value(s) from Field</option>
               <option value="move_to">Move to Another Field</option>
               <option value="copy_to">Copy to Another Field</option>
               <option value="set_age_rating">Set Age / Content Rating</option>

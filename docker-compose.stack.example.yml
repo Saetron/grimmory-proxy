@@ -44,6 +44,10 @@ services:
       # Synchronization intervals (in minutes)
       - SYNC_INTERVAL_MINUTES=30
       - USER_SYNC_INTERVAL_MINUTES=5
+      # Optional: Metadata rules execution & upstream Grimmory writeback
+      - METADATA_RULES_ENABLED=true
+      - METADATA_RULES_WRITEBACK_ENABLED=false
+      - METADATA_RULES_INTERVAL_MINUTES=0
       # Optional: In-memory image compression (saves mobile reader bandwidth)
       - IMAGE_COMPRESSION_ENABLED=false
       - IMAGE_COMPRESSION_FORMAT=webp

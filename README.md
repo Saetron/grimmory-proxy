@@ -18,6 +18,7 @@ A high-performance Python and Docker proxy that translates the **[Grimmory API](
 - **High-Speed Background Sync**: Synchronizes catalog metadata and user reading progress (`read_progress`) into SQLite, providing sub-millisecond reader responses with zero upstream latency.
 - **Strict Multi-User Isolation**: Background catalog indexing uses a dedicated sync service account, while reading sessions, progress tracking, and shelves strictly respect individual user identities.
 - **Smart Page Calculation Engine**: Computes page counts using Calibre's ADE heuristic for novels (EPUB/MOBI/AZW), 1:1 image counting for CBZ/CBR manga, and PDF inspection, writing totals back to Grimmory.
+- **Taxonomy Browser & Metadata Rules Engine**: Browse normalized authors, tags, genres, moods, and publishers; configure user-ordered rewrite, removal, conditional add/remove, description cleanup, and age/content-rating rules with scheduled runs and optional Grimmory writeback.
 - **On-the-Fly Image Compression**: Optional WebP/JPEG transcoding with an in-memory LRU cache (`IMAGE_CACHE_TYPE=memory`) for zero SSD write wear.
 - **Modular Admin WebUI**: Password-protected dashboard with operational health stats, book query explorer, problematic file tracking, live streaming logs, and runtime settings management.
 

@@ -15,7 +15,6 @@ from app.config import settings
 from app.database import Database
 from app.models.internal import SyncStatus
 from app.services.mapper import (
-    CONTENT_RATING_RANK,
     extract_age_rating,
     extract_authors_data,
     extract_content_rating,
@@ -24,10 +23,12 @@ from app.services.mapper import (
     extract_publisher,
     extract_summary,
     extract_tags,
+    pick_higher_content_rating,
 )
 from app.services.memory import release_memory
 from app.services.metadata_rules import (
     build_catalog_author_variants_by_lib,
+    compile_rules,
     evaluate_book_rules,
     merge_writeback_into_upstream,
 )
@@ -95,12 +96,22 @@ def _merge_series_metadata(
         if cur_age is None or b_age_rating > cur_age:
             s_raw["ageRating"] = b_age_rating
     if b_content_rating is not None:
-        cur_content = s_raw.get("contentRating")
-        if cur_content is None or (
-            CONTENT_RATING_RANK.get(b_content_rating, -1)
-            > CONTENT_RATING_RANK.get(str(cur_content).strip().upper(), -1)
-        ):
-            s_raw["contentRating"] = b_content_rating
+        picked = pick_higher_content_rating(s_raw.get("contentRating"), b_content_rating)
+        if picked is not None:
+            s_raw["contentRating"] = picked
+
+
+def _extract_library_id(book: Dict[str, Any]) -> int:
+    """Extracts the library ID from a raw Grimmory book payload, defaulting to 1."""
+    lib_obj = book.get("library")
+    meta_obj = book.get("metadata")
+    raw_id = (
+        book.get("libraryId")
+        or (lib_obj.get("id") if isinstance(lib_obj, dict) else None)
+        or (meta_obj.get("libraryId") if isinstance(meta_obj, dict) else None)
+        or 1
+    )
+    return int(raw_id)
 
 
 def _is_audiobook(book: Dict[str, Any]) -> bool:
@@ -144,12 +155,7 @@ def detect_series_collisions(books_raw: List[Dict[str, Any]]) -> Set[Tuple[int, 
     for b in books_raw:
         meta = b.get("metadata") or {}
         pfile = b.get("primaryFile") or {}
-        lib_id = (
-            b.get("libraryId")
-            or (b.get("library", {}).get("id") if isinstance(b.get("library"), dict) else None)
-            or (b.get("metadata", {}).get("libraryId") if isinstance(b.get("metadata"), dict) else None)
-            or 1
-        )
+        lib_id = _extract_library_id(b)
         raw_series_name = meta.get("seriesName")
         has_explicit_series = bool(raw_series_name and str(raw_series_name).strip())
 
@@ -285,21 +291,11 @@ class SyncService:
                 else []
             )
             if enabled_rules:
-                needs_catalog_authors = any(
-                    str(r.get("match_type") or "").lower() == "matches_any_author"
-                    for r in enabled_rules
-                )
+                compiled_rules = compile_rules(enabled_rules)
+                needs_catalog_authors = any(cr.match_type == "matches_any_author" for cr in compiled_rules)
                 catalog_authors_by_lib = (
                     build_catalog_author_variants_by_lib(
-                        (
-                            int(
-                                raw_b.get("libraryId")
-                                or (raw_b.get("library", {}).get("id") if isinstance(raw_b.get("library"), dict) else None)
-                                or (raw_b.get("metadata", {}).get("libraryId") if isinstance(raw_b.get("metadata"), dict) else None)
-                                or 1
-                            ),
-                            raw_b,
-                        )
+                        (_extract_library_id(raw_b), raw_b)
                         for raw_b in books_raw
                     )
                     if needs_catalog_authors
@@ -307,18 +303,14 @@ class SyncService:
                 )
                 for idx, raw_b in enumerate(books_raw):
                     bid = int(raw_b["id"])
-                    lib_id = (
-                        raw_b.get("libraryId")
-                        or (raw_b.get("library", {}).get("id") if isinstance(raw_b.get("library"), dict) else None)
-                        or (raw_b.get("metadata", {}).get("libraryId") if isinstance(raw_b.get("metadata"), dict) else None)
-                        or 1
-                    )
+                    lib_id = _extract_library_id(raw_b)
                     upstream_snapshots[bid] = json.dumps(raw_b)
                     rule_res = evaluate_book_rules(
                         raw_b,
-                        int(lib_id),
+                        lib_id,
                         enabled_rules,
                         catalog_authors_by_lib=catalog_authors_by_lib,
+                        compiled_rules=compiled_rules,
                     )
                     if settings.metadata_rules_writeback_enabled and (
                         rule_res["writeback_metadata"] or rule_res["writeback_clear_flags"]
@@ -338,12 +330,7 @@ class SyncService:
             for b in books_raw:
                 meta = b.get("metadata") or {}
                 pfile = b.get("primaryFile") or {}
-                lib_id = (
-                    b.get("libraryId")
-                    or (b.get("library", {}).get("id") if isinstance(b.get("library"), dict) else None)
-                    or (b.get("metadata", {}).get("libraryId") if isinstance(b.get("metadata"), dict) else None)
-                    or 1
-                )
+                lib_id = _extract_library_id(b)
 
                 b_authors = extract_authors_data(b)
                 b_publisher = extract_publisher(b)

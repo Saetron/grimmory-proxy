@@ -3,8 +3,9 @@ import copy
 import json
 import logging
 import re
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 
 from app.clients.grimmory import grimmory_client
 from app.config import settings
@@ -21,6 +22,7 @@ from app.services.mapper import (
     extract_summary,
     extract_tags,
     parse_raw_json,
+    pick_higher_content_rating,
 )
 
 logger = logging.getLogger("grimmory_proxy.metadata_rules")
@@ -35,8 +37,10 @@ VALID_MATCH_TYPES = (
     "regex",
     "matches_book_authors",
     "matches_any_author",
+    "not_exists",
 )
-VALID_ACTIONS = ("alias", "remove", "copy_to", "move_to", "set_age_rating")
+VALID_ACTIONS = ("alias", "remove", "copy_to", "move_to", "add_to", "remove_from", "set_age_rating")
+CONDITIONAL_ACTIONS = ("add_to", "remove_from", "set_age_rating")
 VALID_AGE_RATING_MODES = ("max", "overwrite")
 
 _AUTHOR_PREFIX_RE = re.compile(r"^(?:author|artist|writer|creator|by)\s*:\s*", re.IGNORECASE)
@@ -49,6 +53,13 @@ _FIELD_PLURAL = {
     "mood": "moods",
     "publisher": "publishers",
 }
+
+
+def _split_target_values(target_value: Optional[str]) -> List[str]:
+    """Splits a comma-separated target value string into deduplicated non-empty strings."""
+    if not target_value:
+        return []
+    return _dedupe_strings([part.strip() for part in str(target_value).split(",")])
 
 
 def validate_rule_payload(data: Dict[str, Any], partial: bool = False) -> Dict[str, Any]:
@@ -85,7 +96,7 @@ def validate_rule_payload(data: Dict[str, Any], partial: bool = False) -> Dict[s
     if not partial or "match_pattern" in data:
         mp = str(data.get("match_pattern") or "").strip()
         if not mp:
-            if cleaned.get("match_type") in DYNAMIC_AUTHOR_MATCH_TYPES:
+            if cleaned.get("match_type") in (*DYNAMIC_AUTHOR_MATCH_TYPES, "not_exists"):
                 mp = "*"
             else:
                 raise ValueError("match_pattern cannot be empty")
@@ -177,6 +188,10 @@ def validate_rule_payload(data: Dict[str, Any], partial: bool = False) -> Dict[s
             raise ValueError(f"Invalid regular expression: {exc}") from exc
 
     effective_act = cleaned.get("action")
+    if effective_mt == "not_exists" and effective_act not in CONDITIONAL_ACTIONS:
+        raise ValueError(
+            "match_type 'not_exists' can only be used with conditional actions (add_to, remove_from, set_age_rating)"
+        )
     if effective_act == "alias":
         if not partial and not cleaned.get("target_value"):
             raise ValueError("target_value is required for alias action")
@@ -189,6 +204,11 @@ def validate_rule_payload(data: Dict[str, Any], partial: bool = False) -> Dict[s
             raise ValueError(f"target_field is required for {effective_act} action")
         if cleaned.get("target_field") and cleaned.get("source_field") and cleaned["target_field"] == cleaned["source_field"]:
             raise ValueError("target_field must differ from source_field for copy_to/move_to")
+    elif effective_act in ("add_to", "remove_from"):
+        if not partial and not cleaned.get("target_field"):
+            raise ValueError(f"target_field is required for {effective_act} action")
+        if (not partial or "target_value" in cleaned) and not _split_target_values(cleaned.get("target_value")):
+            raise ValueError(f"target_value is required for {effective_act} action")
     elif effective_act == "set_age_rating":
         if not partial and cleaned.get("age_rating") is None and cleaned.get("content_rating") is None:
             raise ValueError("age_rating or content_rating is required for set_age_rating action")
@@ -263,13 +283,15 @@ def _match_and_substitute(
     compiled_re: Optional[re.Pattern],
     target_value: Optional[str],
     dynamic_author_variants: Optional[Set[str]] = None,
+    pattern_lower: Optional[str] = None,
 ) -> Tuple[bool, str]:
+    pat_lower = pattern_lower if pattern_lower is not None else pattern.lower()
     if match_type in DYNAMIC_AUTHOR_MATCH_TYPES:
         matched = bool(dynamic_author_variants and _value_matches_author_set(value, dynamic_author_variants))
     elif match_type == "exact":
         matched = value == pattern
     elif match_type == "contains":
-        matched = pattern.lower() in value.lower()
+        matched = pat_lower in value.lower()
     elif match_type == "regex":
         if compiled_re is None:
             return False, value
@@ -281,7 +303,7 @@ def _match_and_substitute(
                 return True, target_value
     else:
         # case_insensitive (default)
-        matched = value.lower() == pattern.lower()
+        matched = value.lower() == pat_lower
 
     if not matched:
         return False, value
@@ -448,6 +470,7 @@ def _evaluate_description_rule(
     action: str,
     target_value: Optional[str],
     dynamic_author_variants: Optional[Set[str]] = None,
+    pattern_lower: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """Evaluates a single rule line-by-line against a book description."""
     if not description:
@@ -457,7 +480,7 @@ def _evaluate_description_rule(
     lines = normalized.split("\n")
     new_lines: List[str] = []
     matched_any = False
-    pat_lower = pattern.lower()
+    pat_lower = pattern_lower if pattern_lower is not None else pattern.lower()
 
     for line in lines:
         if match_type in DYNAMIC_AUTHOR_MATCH_TYPES:
@@ -500,12 +523,204 @@ def _evaluate_description_rule(
     return True, joined
 
 
+@dataclass(frozen=True, slots=True)
+class CompiledRule:
+    """Pre-normalized, pre-compiled representation of an enabled metadata rule."""
+
+    rule_id: Optional[int]
+    source_field: str
+    match_type: str
+    pattern: str
+    pattern_lower: str
+    action: str
+    target_field: Optional[str]
+    target_value: Optional[str]
+    target_values: Tuple[str, ...]
+    remove_set: FrozenSet[str]
+    compiled_re: Optional[re.Pattern]
+    age_rating: Optional[int]
+    content_rating: Optional[str]
+    age_rating_mode: str
+    library_id: Optional[int]
+    stop_on_match: bool
+
+
+def compile_rules(rules: Iterable[Dict[str, Any]]) -> List[CompiledRule]:
+    """Compiles and normalizes active metadata rules once for reuse across a catalog batch."""
+    compiled: List[CompiledRule] = []
+    for rule in rules:
+        if not rule.get("enabled", True):
+            continue
+        source_field = str(rule.get("source_field") or "").lower()
+        match_type = str(rule.get("match_type") or "case_insensitive").lower()
+        pattern = str(rule.get("match_pattern") or "")
+        action = str(rule.get("action") or "").lower()
+
+        if source_field not in VALID_FIELDS:
+            continue
+        if not pattern and match_type not in (*DYNAMIC_AUTHOR_MATCH_TYPES, "not_exists"):
+            continue
+        if match_type == "not_exists" and action not in CONDITIONAL_ACTIONS:
+            continue
+
+        target_field = str(rule.get("target_field") or "").lower() or None
+        target_value = rule.get("target_value")
+        target_values = tuple(_split_target_values(target_value)) if action in ("add_to", "remove_from") else ()
+        remove_set = frozenset(v.lower() for v in target_values) if action == "remove_from" else frozenset()
+
+        ar_raw = rule.get("age_rating")
+        age_rating: Optional[int] = None
+        if ar_raw is not None and not isinstance(ar_raw, bool) and ar_raw != "":
+            try:
+                age_rating = int(ar_raw)
+            except (ValueError, TypeError):
+                age_rating = None
+
+        cr_raw = rule.get("content_rating")
+        content_rating = str(cr_raw).strip().upper() if isinstance(cr_raw, str) and cr_raw.strip() else None
+
+        lib_raw = rule.get("library_id")
+        library_id = int(lib_raw) if lib_raw is not None else None
+        rid_raw = rule.get("id")
+        rule_id = int(rid_raw) if rid_raw is not None else None
+
+        compiled.append(
+            CompiledRule(
+                rule_id=rule_id,
+                source_field=source_field,
+                match_type=match_type,
+                pattern=pattern,
+                pattern_lower=pattern.lower(),
+                action=action,
+                target_field=target_field,
+                target_value=target_value,
+                target_values=target_values,
+                remove_set=remove_set,
+                compiled_re=_compile_rule_regex(rule),
+                age_rating=age_rating,
+                content_rating=content_rating,
+                age_rating_mode=str(rule.get("age_rating_mode") or "max").lower(),
+                library_id=library_id,
+                stop_on_match=bool(rule.get("stop_on_match")),
+            )
+        )
+    return compiled
+
+
+def _evaluate_not_exists(state: Dict[str, Any], crule: CompiledRule) -> bool:
+    pat_check = crule.pattern.strip()
+    pat_lower = pat_check.lower()
+    is_empty_check = pat_check in ("", "*")
+    sf = crule.source_field
+    if sf == "description":
+        return (not state["description"].strip()) if is_empty_check else (pat_lower not in state["description"].lower())
+    if sf == "publisher":
+        return (not state["publisher"].strip()) if is_empty_check else (state["publisher"].strip().lower() != pat_lower)
+    if sf == "author":
+        if is_empty_check:
+            return len(state["author"]) == 0
+        return not any(a["name"].strip().lower() == pat_lower for a in state["author"])
+    if is_empty_check:
+        return len(state[sf]) == 0
+    return not any(v.strip().lower() == pat_lower for v in state[sf])
+
+
+def _apply_conditional_action(state: Dict[str, Any], crule: CompiledRule) -> None:
+    action = crule.action
+    tf = crule.target_field
+    if action == "add_to" and tf and crule.target_values:
+        if tf == "author":
+            for v in crule.target_values:
+                state["author"].append({"name": v, "role": "writer"})
+            state["author"] = _dedupe_authors(state["author"])
+        elif tf == "publisher":
+            state["publisher"] = crule.target_values[0]
+        elif tf in ("tag", "genre", "mood"):
+            state[tf].extend(crule.target_values)
+            state[tf] = _dedupe_strings(state[tf])
+    elif action == "remove_from" and tf and crule.remove_set:
+        if tf == "author":
+            state["author"] = [a for a in state["author"] if a["name"].strip().lower() not in crule.remove_set]
+        elif tf == "publisher":
+            if state["publisher"].strip().lower() in crule.remove_set:
+                state["publisher"] = ""
+        elif tf in ("tag", "genre", "mood"):
+            state[tf] = [v for v in state[tf] if v.strip().lower() not in crule.remove_set]
+    elif action == "set_age_rating":
+        mode = crule.age_rating_mode
+        if crule.age_rating is not None:
+            if mode == "overwrite" or state["age_rating"] is None:
+                state["age_rating"] = crule.age_rating
+            else:
+                state["age_rating"] = max(state["age_rating"], crule.age_rating)
+        if crule.content_rating:
+            if mode == "overwrite" or state["content_rating"] is None:
+                state["content_rating"] = crule.content_rating
+            else:
+                state["content_rating"] = pick_higher_content_rating(state["content_rating"], crule.content_rating)
+
+
+def _canonicalize_book_raw(
+    raw_book: Dict[str, Any],
+    before: Dict[str, Any],
+    after: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Returns a deep-copied raw book dict with canonicalized rule-evaluated metadata."""
+    transformed = copy.deepcopy(raw_book) if isinstance(raw_book, dict) else {}
+    meta = transformed.get("metadata")
+    if not isinstance(meta, dict):
+        meta = {}
+        transformed["metadata"] = meta
+
+    meta["authors"] = list(after["authors"])
+    meta["tags"] = list(after["tags"])
+    meta["genres"] = list(after["genres"])
+    meta["moods"] = list(after["moods"])
+    if after["publisher"]:
+        meta["publisher"] = after["publisher"]
+    else:
+        meta.pop("publisher", None)
+    meta.pop("publishers", None)
+    meta.pop("imprint", None)
+
+    if after["description"] != before["description"]:
+        meta["description"] = after["description"]
+        for stale_desc_key in ("summary", "synopsis"):
+            meta.pop(stale_desc_key, None)
+        for stale_top_desc_key in ("description", "summary", "synopsis"):
+            transformed.pop(stale_top_desc_key, None)
+
+    if after["age_rating"] is not None:
+        meta["ageRating"] = after["age_rating"]
+    else:
+        meta.pop("ageRating", None)
+        meta.pop("age_rating", None)
+
+    if after["content_rating"] is not None:
+        meta["contentRating"] = after["content_rating"]
+        meta.pop("content_rating", None)
+    else:
+        meta.pop("contentRating", None)
+        meta.pop("content_rating", None)
+
+    for stale_meta_key in ("author", "tag", "keywords", "categories", "category", "genre", "mood"):
+        meta.pop(stale_meta_key, None)
+    for stale_top_key in (
+        "authors", "author", "tags", "tag", "keywords", "categories", "category",
+        "genres", "genre", "moods", "mood", "publisher", "publishers", "imprint",
+        "ageRating", "age_rating", "contentRating", "content_rating",
+    ):
+        transformed.pop(stale_top_key, None)
+    return transformed
+
+
 def evaluate_book_rules(
     raw_book: Dict[str, Any],
     library_id: int,
     rules: List[Dict[str, Any]],
     catalog_author_variants: Optional[Set[str]] = None,
     catalog_authors_by_lib: Optional[Dict[Optional[int], Set[str]]] = None,
+    compiled_rules: Optional[List[CompiledRule]] = None,
 ) -> Dict[str, Any]:
     """
     Evaluates ordered metadata rules against a single book's raw metadata dictionary.
@@ -531,32 +746,20 @@ def evaluate_book_rules(
         "content_rating": before_content,
     }
     matched_rule_ids: List[int] = []
+    lib_id_int = int(library_id)
+    active_rules = compiled_rules if compiled_rules is not None else compile_rules(rules)
 
-    for rule in rules:
-        if not rule.get("enabled", True):
-            continue
-        rule_lib = rule.get("library_id")
-        if rule_lib is not None and int(rule_lib) != int(library_id):
-            continue
-
-        source_field = str(rule.get("source_field") or "").lower()
-        match_type = str(rule.get("match_type") or "case_insensitive").lower()
-        pattern = str(rule.get("match_pattern") or "")
-        action = str(rule.get("action") or "").lower()
-        target_field = str(rule.get("target_field") or "").lower() or None
-        target_value = rule.get("target_value")
-        compiled_re = _compile_rule_regex(rule)
-
-        if source_field not in VALID_FIELDS or (not pattern and match_type not in DYNAMIC_AUTHOR_MATCH_TYPES):
+    for crule in active_rules:
+        if crule.library_id is not None and crule.library_id != lib_id_int:
             continue
 
         dynamic_author_variants: Optional[Set[str]] = None
-        if match_type == "matches_book_authors":
+        if crule.match_type == "matches_book_authors":
             author_names = [a["name"] for a in before_authors] + [a["name"] for a in state["author"]]
             dynamic_author_variants = build_author_variant_set(author_names)
-        elif match_type == "matches_any_author":
+        elif crule.match_type == "matches_any_author":
             if catalog_authors_by_lib is not None:
-                scope_key = int(rule_lib) if rule_lib is not None else None
+                scope_key = crule.library_id
                 dynamic_author_variants = catalog_authors_by_lib.get(scope_key, set())
             elif catalog_author_variants is not None:
                 dynamic_author_variants = catalog_author_variants
@@ -565,57 +768,67 @@ def evaluate_book_rules(
                 dynamic_author_variants = build_author_variant_set(author_names)
 
         matched_this_rule = False
+        sf = crule.source_field
+        mt = crule.match_type
+        action = crule.action
+        tf = crule.target_field
 
-        if source_field == "description":
+        if mt == "not_exists":
+            matched_this_rule = _evaluate_not_exists(state, crule)
+        elif sf == "description":
             matched_this_rule, state["description"] = _evaluate_description_rule(
                 state["description"],
-                match_type,
-                pattern,
-                compiled_re,
+                mt,
+                crule.pattern,
+                crule.compiled_re,
                 action,
-                target_value,
+                crule.target_value,
                 dynamic_author_variants=dynamic_author_variants,
+                pattern_lower=crule.pattern_lower,
             )
-        elif source_field == "publisher":
+        elif sf == "publisher":
             if state["publisher"]:
                 orig_pub = state["publisher"]
                 matched, substituted = _match_and_substitute(
                     orig_pub,
-                    match_type,
-                    pattern,
-                    compiled_re,
-                    target_value,
+                    mt,
+                    crule.pattern,
+                    crule.compiled_re,
+                    crule.target_value,
                     dynamic_author_variants=dynamic_author_variants,
+                    pattern_lower=crule.pattern_lower,
                 )
                 if matched:
                     matched_this_rule = True
-                    if action == "alias":
-                        if substituted:
-                            state["publisher"] = substituted
+                    if action == "alias" and substituted:
+                        state["publisher"] = substituted
                     elif action == "remove":
                         state["publisher"] = ""
                     elif action in ("copy_to", "move_to"):
                         if action == "move_to":
                             state["publisher"] = ""
                         val_to_push = substituted or orig_pub
-                        if target_field and val_to_push:
-                            if target_field == "author":
+                        if tf and val_to_push:
+                            if tf == "author":
                                 state["author"].append({"name": val_to_push, "role": "writer"})
                                 state["author"] = _dedupe_authors(state["author"])
-                            elif target_field == "publisher":
+                            elif tf == "publisher":
                                 state["publisher"] = val_to_push
                             else:
-                                state[target_field].append(val_to_push)
-                                state[target_field] = _dedupe_strings(state[target_field])
-                    elif action == "set_age_rating":
-                        pass
-        elif source_field == "author":
-            if match_type in DYNAMIC_AUTHOR_MATCH_TYPES:
+                                state[tf].append(val_to_push)
+                                state[tf] = _dedupe_strings(state[tf])
+        elif sf == "author":
+            if mt in DYNAMIC_AUTHOR_MATCH_TYPES:
                 continue
             new_authors: List[Dict[str, str]] = []
             for item in state["author"]:
                 matched, substituted = _match_and_substitute(
-                    item["name"], match_type, pattern, compiled_re, target_value
+                    item["name"],
+                    mt,
+                    crule.pattern,
+                    crule.compiled_re,
+                    crule.target_value,
+                    pattern_lower=crule.pattern_lower,
                 )
                 if not matched:
                     new_authors.append(item)
@@ -629,30 +842,31 @@ def evaluate_book_rules(
                 elif action in ("copy_to", "move_to"):
                     if action == "copy_to":
                         new_authors.append(item)
-                    if target_field and substituted:
-                        if target_field == "author":
+                    if tf and substituted:
+                        if tf == "author":
                             new_authors.append({"name": substituted, "role": item.get("role", "writer")})
-                        elif target_field == "publisher":
+                        elif tf == "publisher":
                             state["publisher"] = substituted
                         else:
-                            state[target_field].append(substituted)
-                elif action == "set_age_rating":
+                            state[tf].append(substituted)
+                elif action in CONDITIONAL_ACTIONS:
                     new_authors.append(item)
 
             if matched_this_rule:
                 state["author"] = _dedupe_authors(new_authors)
-                if target_field and target_field not in ("author", "publisher") and action in ("copy_to", "move_to"):
-                    state[target_field] = _dedupe_strings(state[target_field])
+                if tf and tf not in ("author", "publisher") and action in ("copy_to", "move_to"):
+                    state[tf] = _dedupe_strings(state[tf])
         else:
             new_vals: List[str] = []
-            for val in state[source_field]:
+            for val in state[sf]:
                 matched, substituted = _match_and_substitute(
                     val,
-                    match_type,
-                    pattern,
-                    compiled_re,
-                    target_value,
+                    mt,
+                    crule.pattern,
+                    crule.compiled_re,
+                    crule.target_value,
                     dynamic_author_variants=dynamic_author_variants,
+                    pattern_lower=crule.pattern_lower,
                 )
                 if not matched:
                     new_vals.append(val)
@@ -666,43 +880,30 @@ def evaluate_book_rules(
                 elif action in ("copy_to", "move_to"):
                     if action == "copy_to":
                         new_vals.append(val)
-                    if target_field and substituted:
-                        if target_field == "author":
+                    if tf and substituted:
+                        if tf == "author":
                             state["author"].append({"name": substituted, "role": "writer"})
-                        elif target_field == "publisher":
+                        elif tf == "publisher":
                             state["publisher"] = substituted
                         else:
-                            state[target_field].append(substituted)
-                elif action == "set_age_rating":
+                            state[tf].append(substituted)
+                elif action in CONDITIONAL_ACTIONS:
                     new_vals.append(val)
 
             if matched_this_rule:
-                state[source_field] = _dedupe_strings(new_vals)
-                if target_field and action in ("copy_to", "move_to"):
-                    if target_field == "author":
+                state[sf] = _dedupe_strings(new_vals)
+                if tf and action in ("copy_to", "move_to"):
+                    if tf == "author":
                         state["author"] = _dedupe_authors(state["author"])
-                    elif target_field != "publisher":
-                        state[target_field] = _dedupe_strings(state[target_field])
+                    elif tf != "publisher":
+                        state[tf] = _dedupe_strings(state[tf])
 
         if matched_this_rule:
-            if action == "set_age_rating":
-                mode = str(rule.get("age_rating_mode") or "max").lower()
-                if rule.get("age_rating") is not None:
-                    rule_age = int(rule["age_rating"])
-                    if mode == "overwrite" or state["age_rating"] is None:
-                        state["age_rating"] = rule_age
-                    else:
-                        state["age_rating"] = max(state["age_rating"], rule_age)
-                if rule.get("content_rating"):
-                    rule_content = str(rule["content_rating"]).strip().upper()
-                    if mode == "overwrite" or state["content_rating"] is None:
-                        state["content_rating"] = rule_content
-                    elif CONTENT_RATING_RANK.get(rule_content, -1) > CONTENT_RATING_RANK.get(state["content_rating"], -1):
-                        state["content_rating"] = rule_content
-
-            if rule.get("id") is not None:
-                matched_rule_ids.append(int(rule["id"]))
-            if rule.get("stop_on_match"):
+            if action in CONDITIONAL_ACTIONS:
+                _apply_conditional_action(state, crule)
+            if crule.rule_id is not None:
+                matched_rule_ids.append(crule.rule_id)
+            if crule.stop_on_match:
                 break
 
     before = {
@@ -726,52 +927,7 @@ def evaluate_book_rules(
         "content_rating": state["content_rating"],
     }
     changed = before != after
-
-    transformed = copy.deepcopy(raw_book) if isinstance(raw_book, dict) else {}
-    meta = transformed.get("metadata")
-    if not isinstance(meta, dict):
-        meta = {}
-        transformed["metadata"] = meta
-
-    # Write canonical transformed fields under metadata and strip stale fallback keys
-    meta["authors"] = list(after["authors"])
-    meta["tags"] = list(after["tags"])
-    meta["genres"] = list(after["genres"])
-    meta["moods"] = list(after["moods"])
-    if after["publisher"]:
-        meta["publisher"] = after["publisher"]
-    else:
-        meta.pop("publisher", None)
-    meta.pop("publishers", None)
-    meta.pop("imprint", None)
-    if after["description"] != before["description"]:
-        meta["description"] = after["description"]
-        for stale_desc_key in ("summary", "synopsis"):
-            meta.pop(stale_desc_key, None)
-        for stale_top_desc_key in ("description", "summary", "synopsis"):
-            transformed.pop(stale_top_desc_key, None)
-    if after["age_rating"] is not None:
-        meta["ageRating"] = after["age_rating"]
-    else:
-        meta.pop("ageRating", None)
-        meta.pop("age_rating", None)
-
-    if after["content_rating"] is not None:
-        meta["contentRating"] = after["content_rating"]
-        meta.pop("content_rating", None)
-    else:
-        meta.pop("contentRating", None)
-        meta.pop("content_rating", None)
-
-    for stale_meta_key in ("author", "tag", "keywords", "categories", "category", "genre", "mood"):
-        meta.pop(stale_meta_key, None)
-    for stale_top_key in (
-        "authors", "author", "tags", "tag", "keywords", "categories", "category",
-        "genres", "genre", "moods", "mood", "publisher", "publishers", "imprint",
-        "ageRating", "age_rating", "contentRating", "content_rating",
-    ):
-        transformed.pop(stale_top_key, None)
-
+    transformed = _canonicalize_book_raw(raw_book, before, after)
     writeback_meta, writeback_clear_flags = build_grimmory_writeback_payload(
         raw_book, before, after
     )
@@ -792,7 +948,7 @@ def _reaggregate_series_payload(
     book_payloads: List[Dict[str, Any]],
 ) -> Tuple[str, Optional[int]]:
     """
-    Rebuilds aggregated authors, tags, genres, moods, and ageRating on a series raw_json
+    Rebuilds aggregated authors, tags, genres, moods, publisher, and ratings on a series raw_json
     from its rule-evaluated books.
     """
     s_raw = parse_raw_json(series_raw_str)
@@ -821,12 +977,7 @@ def _reaggregate_series_payload(
         b_age = extract_age_rating(b_data)
         if b_age is not None:
             max_age = b_age if max_age is None else max(max_age, b_age)
-        b_content = extract_content_rating(b_data)
-        if b_content is not None:
-            if max_content is None:
-                max_content = b_content
-            elif CONTENT_RATING_RANK.get(b_content, -1) > CONTENT_RATING_RANK.get(max_content, -1):
-                max_content = b_content
+        max_content = pick_higher_content_rating(max_content, extract_content_rating(b_data))
 
     s_raw["authors"] = _dedupe_authors(agg_authors)
     s_raw["tags"] = _dedupe_strings(agg_tags)
@@ -874,6 +1025,9 @@ class MetadataRuleService:
         self.status["logs"].append(f"[{ts}] {msg}")
         if len(self.status["logs"]) > 200:
             self.status["logs"] = self.status["logs"][-200:]
+
+    def clear_logs(self) -> None:
+        self.status["logs"].clear()
 
     @property
     def is_running(self) -> bool:
@@ -942,12 +1096,10 @@ class MetadataRuleService:
         limit_samples: int = 50,
     ) -> Dict[str, Any]:
         rules = rules_override if rules_override is not None else await self.db.get_metadata_rules(enabled_only=True)
+        compiled = compile_rules(rules)
         books = await self.db.get_all_active_books_for_rules()
 
-        needs_catalog_authors = any(
-            r.get("enabled", True) and str(r.get("match_type") or "").lower() == "matches_any_author"
-            for r in rules
-        )
+        needs_catalog_authors = any(cr.match_type == "matches_any_author" for cr in compiled)
         parsed_books = [
             (
                 row,
@@ -967,12 +1119,13 @@ class MetadataRuleService:
         changes_by_rule: Dict[int, int] = {}
         sample_diffs: List[Dict[str, Any]] = []
 
-        for row, lib_id, source_raw in parsed_books:
+        for idx, (row, lib_id, source_raw) in enumerate(parsed_books, start=1):
             res = evaluate_book_rules(
                 source_raw,
                 lib_id,
                 rules,
                 catalog_authors_by_lib=catalog_authors_by_lib,
+                compiled_rules=compiled,
             )
 
             for rid in res["matched_rule_ids"]:
@@ -993,6 +1146,8 @@ class MetadataRuleService:
                         "after": res["after"],
                         "writeback_fields": wb_fields,
                     })
+            if idx % 200 == 0:
+                await asyncio.sleep(0)
 
         return {
             "total_books": len(books),
@@ -1065,44 +1220,44 @@ class MetadataRuleService:
 
             try:
                 rules = await self.db.get_metadata_rules(enabled_only=True)
+                compiled = compile_rules(rules)
                 books = await self.db.get_all_active_books_for_rules()
                 self.status["total_books"] = len(books)
 
-                needs_catalog_authors = any(
-                    r.get("enabled", True) and str(r.get("match_type") or "").lower() == "matches_any_author"
-                    for r in rules
-                )
-                catalog_authors_by_lib = (
-                    build_catalog_author_variants_by_lib(
-                        (
-                            int(r.get("library_id") or 1),
-                            parse_raw_json(r.get("upstream_raw_json")) or parse_raw_json(r.get("raw_json")),
-                        )
-                        for r in books
+                parsed_rows = [
+                    (
+                        row,
+                        int(row.get("library_id") or 1),
+                        str(row["series_id"]),
+                        (upstream_str := row.get("upstream_raw_json") or row.get("raw_json") or "{}"),
+                        parse_raw_json(upstream_str),
                     )
+                    for row in books
+                ]
+
+                needs_catalog_authors = any(cr.match_type == "matches_any_author" for cr in compiled)
+                catalog_authors_by_lib = (
+                    build_catalog_author_variants_by_lib((lib_id, up_dict) for _, lib_id, _, _, up_dict in parsed_rows)
                     if needs_catalog_authors
                     else None
                 )
 
                 book_updates: List[Tuple[str, str, Optional[int], int]] = []
-                series_books_map: Dict[str, Tuple[Optional[str], List[Dict[str, Any]]]] = {}
+                series_books_map: Dict[str, Tuple[Optional[str], Optional[int], List[Dict[str, Any]]]] = {}
                 writeback_queue: List[Tuple[int, Dict[str, Any], Dict[str, bool], Dict[str, Any]]] = []
                 modified_count = 0
 
-                for idx, row in enumerate(books, start=1):
+                for idx, (row, lib_id, sid, upstream_str, upstream_dict) in enumerate(parsed_rows, start=1):
                     bid = int(row["id"])
-                    lib_id = int(row.get("library_id") or 1)
-                    sid = str(row["series_id"])
                     self.status["processed_books"] = idx
                     self.status["current_book"] = row.get("name") or f"Book {bid}"
 
-                    upstream_str = row.get("upstream_raw_json") or row.get("raw_json") or "{}"
-                    upstream_dict = parse_raw_json(upstream_str)
                     res = evaluate_book_rules(
                         upstream_dict,
                         lib_id,
                         rules,
                         catalog_authors_by_lib=catalog_authors_by_lib,
+                        compiled_rules=compiled,
                     )
 
                     if res["changed"]:
@@ -1111,10 +1266,16 @@ class MetadataRuleService:
                     transformed_str = json.dumps(transformed)
                     age_rating = res["after"]["age_rating"]
 
-                    book_updates.append((transformed_str, upstream_str, age_rating, bid))
+                    if (
+                        row.get("raw_json") != transformed_str
+                        or row.get("age_rating") != age_rating
+                        or row.get("upstream_raw_json") != upstream_str
+                    ):
+                        book_updates.append((transformed_str, upstream_str, age_rating, bid))
+
                     if sid not in series_books_map:
-                        series_books_map[sid] = (row.get("series_raw_json"), [])
-                    series_books_map[sid][1].append(transformed)
+                        series_books_map[sid] = (row.get("series_raw_json"), row.get("series_age_rating"), [])
+                    series_books_map[sid][2].append(transformed)
 
                     if writeback and (res["writeback_metadata"] or res["writeback_clear_flags"]):
                         updated_up = merge_writeback_into_upstream(
@@ -1125,18 +1286,25 @@ class MetadataRuleService:
                         writeback_queue.append(
                             (bid, res["writeback_metadata"], res["writeback_clear_flags"], updated_up)
                         )
+                    if idx % 200 == 0:
+                        await asyncio.sleep(0)
 
                 self.status["modified_books"] = modified_count
                 series_updates: List[Tuple[str, Optional[int], str]] = []
-                for sid, (s_raw_str, b_payloads) in series_books_map.items():
+                for sid, (s_raw_str, row_series_age, b_payloads) in series_books_map.items():
                     new_s_raw_str, s_age = _reaggregate_series_payload(s_raw_str, b_payloads)
-                    series_updates.append((new_s_raw_str, s_age, sid))
+                    if new_s_raw_str != (s_raw_str or "") or s_age != row_series_age:
+                        series_updates.append((new_s_raw_str, s_age, sid))
 
-                self.status["current_book"] = "Saving updated metadata & rebuilding taxonomy tables..."
-                await self.db.apply_book_rule_updates(book_updates, series_updates)
-                self._log(
-                    f"Applied rules locally across {len(books)} books ({modified_count} modified, {len(series_updates)} series updated)"
-                )
+                if book_updates or series_updates:
+                    self.status["current_book"] = "Saving updated metadata & rebuilding taxonomy tables..."
+                    await self.db.apply_book_rule_updates(book_updates, series_updates)
+                    self._log(
+                        f"Applied rules locally across {len(books)} books "
+                        f"({modified_count} rule-modified, {len(book_updates)} book rows & {len(series_updates)} series rows updated)"
+                    )
+                else:
+                    self._log(f"Catalog already up to date across {len(books)} books (0 local DB updates needed)")
 
                 written = 0
                 errors = 0
