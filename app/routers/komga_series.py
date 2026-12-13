@@ -35,6 +35,7 @@ def get_series_router(db: Database) -> APIRouter:
         publishers: Optional[List[str]] = None,
         authors: Optional[List[Any]] = None,
         series_status: Optional[List[str]] = None,
+        age_ratings: Optional[List[int]] = None,
         page: int = 0,
         size: int = 20,
         sort: str = "title,asc",
@@ -98,6 +99,7 @@ def get_series_router(db: Database) -> APIRouter:
             publishers=publishers,
             authors=authors,
             series_status=series_status,
+            age_ratings=age_ratings,
             offset=0 if unpaged else page * size,
             limit=size,
             sort_by=sort_by,
@@ -128,6 +130,7 @@ def get_series_router(db: Database) -> APIRouter:
             publishers=filters.get("publishers"),
             authors=filters.get("authors"),
             series_status=filters.get("series_status"),
+            age_ratings=filters.get("age_ratings"),
             page=page,
             size=size,
             sort=sort,
@@ -165,6 +168,7 @@ def get_series_router(db: Database) -> APIRouter:
             publishers=filters.get("publishers"),
             authors=filters.get("authors"),
             series_status=filters.get("series_status"),
+            age_ratings=filters.get("age_ratings"),
             page=page,
             size=size,
             sort=sort,
@@ -188,6 +192,7 @@ def get_series_router(db: Database) -> APIRouter:
             publishers=filters.get("publishers"),
             authors=filters.get("authors"),
             series_status=filters.get("series_status"),
+            age_ratings=filters.get("age_ratings"),
             page=page,
             size=size,
             sort="lastmodified,desc",
@@ -211,6 +216,7 @@ def get_series_router(db: Database) -> APIRouter:
             publishers=filters.get("publishers"),
             authors=filters.get("authors"),
             series_status=filters.get("series_status"),
+            age_ratings=filters.get("age_ratings"),
             page=page,
             size=size,
             sort="created,desc",
@@ -234,6 +240,7 @@ def get_series_router(db: Database) -> APIRouter:
             publishers=filters.get("publishers"),
             authors=filters.get("authors"),
             series_status=filters.get("series_status"),
+            age_ratings=filters.get("age_ratings"),
             page=page,
             size=size,
             sort="lastmodified,desc",
@@ -258,6 +265,7 @@ def get_series_router(db: Database) -> APIRouter:
             publishers=filters.get("publishers"),
             authors=filters.get("authors"),
             series_status=filters.get("series_status"),
+            age_ratings=filters.get("age_ratings"),
         )
 
     @router.post("/api/v1/series/list/alphabetical-groups")
@@ -284,6 +292,7 @@ def get_series_router(db: Database) -> APIRouter:
             publishers=filters.get("publishers"),
             authors=filters.get("authors"),
             series_status=filters.get("series_status"),
+            age_ratings=filters.get("age_ratings"),
         )
 
     @router.get("/api/v1/series/genres")

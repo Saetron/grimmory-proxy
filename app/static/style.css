@@ -656,3 +656,90 @@ code {
   border: 1px solid rgba(161, 161, 170, 0.25);
 }
 
+/* Metadata Rules & Taxonomy UI */
+.tab-bar {
+  display: flex;
+  gap: 0.5rem;
+  border-bottom: 1px solid var(--color-border);
+  margin-bottom: 1.25rem;
+  padding-bottom: 0.5rem;
+  flex-wrap: wrap;
+}
+.tab-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--color-text-muted);
+  padding: 0.45rem 0.9rem;
+  border-radius: var(--radius-md);
+  font-weight: 600;
+  font-size: 0.85rem;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.tab-btn:hover {
+  color: var(--color-text-strong);
+  background: rgba(255, 255, 255, 0.04);
+}
+.tab-btn.active {
+  color: var(--color-primary);
+  background: var(--color-primary-light);
+  border-color: rgba(249, 115, 22, 0.35);
+}
+.rule-row {
+  transition: background-color 0.12s ease, opacity 0.12s ease;
+}
+.rule-row.dragging {
+  opacity: 0.45;
+}
+.rule-row.drag-over {
+  border-top: 2px solid var(--color-primary);
+}
+.drag-handle {
+  cursor: grab;
+  color: var(--color-text-muted);
+  user-select: none;
+  font-size: 1rem;
+  padding: 0 0.25rem;
+}
+.chip-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.15rem 0.5rem;
+  border-radius: var(--radius-full);
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-secondary);
+}
+.chip-pill-primary {
+  background: var(--color-primary-light);
+  border-color: rgba(249, 115, 22, 0.35);
+  color: #fb923c;
+}
+.chip-pill-success {
+  background: var(--color-success-bg);
+  border-color: var(--color-success-border);
+  color: #4ade80;
+}
+.chip-pill-danger {
+  background: var(--color-danger-bg);
+  border-color: var(--color-danger-border);
+  color: #f87171;
+}
+.chip-btn {
+  cursor: pointer;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-secondary);
+  border-radius: var(--radius-sm);
+  padding: 0.2rem 0.5rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+.chip-btn:hover {
+  border-color: var(--color-primary);
+  color: var(--color-primary);
+}
+

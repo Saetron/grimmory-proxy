@@ -1,0 +1,356 @@
+{% extends "base.html" %}
+
+{% block title %}Taxonomy & Metadata Rules - Grimmory Proxy Admin{% endblock %}
+
+{% block content %}
+<div style="max-width: 1200px; margin: 0 auto;">
+  <!-- Header -->
+  <div style="margin-bottom: 1.5rem; display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 1rem;">
+    <div>
+      <h1 style="font-size: 1.5rem; font-weight: 800; color: var(--color-text-strong); display: flex; align-items: center; gap: 0.6rem;">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"></path>
+          <line x1="7" y1="7" x2="7.01" y2="7"></line>
+        </svg>
+        <span>Taxonomy &amp; Metadata Rules</span>
+      </h1>
+      <p style="color: var(--color-text-muted); font-size: 0.875rem; margin-top: 0.25rem;">
+        Browse normalized authors, tags, genres, and moods; define user-ordered rewrite, removal, description-line cleanup, and age-rating rules; and choose proxy-only or Grimmory writeback mode.
+      </p>
+    </div>
+  </div>
+
+  <!-- Feedback Banner -->
+  <div id="meta-feedback-banner" style="display: none; margin-bottom: 1.25rem; padding: 0.85rem 1.15rem; border-radius: var(--radius-md); font-size: 0.875rem; font-weight: 500;"></div>
+
+  <!-- KPI Summary Cards -->
+  <div class="stats-grid" style="margin-bottom: 1.5rem;">
+    <div class="stat-card">
+      <div class="stat-header">
+        <div class="stat-title">Authors</div>
+      </div>
+      <div class="stat-value" id="kpi-authors">{{ "{:,}".format(summary.authors_count) }}</div>
+      <div class="stat-desc">Distinct normalized authors</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-header">
+        <div class="stat-title">Tags</div>
+      </div>
+      <div class="stat-value" id="kpi-tags">{{ "{:,}".format(summary.tags_count) }}</div>
+      <div class="stat-desc">Distinct normalized tags</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-header">
+        <div class="stat-title">Genres</div>
+      </div>
+      <div class="stat-value" id="kpi-genres">{{ "{:,}".format(summary.genres_count) }}</div>
+      <div class="stat-desc">Distinct normalized genres</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-header">
+        <div class="stat-title">Moods</div>
+      </div>
+      <div class="stat-value" id="kpi-moods">{{ "{:,}".format(summary.moods_count) }}</div>
+      <div class="stat-desc">Distinct Grimmory moods</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-header">
+        <div class="stat-title">Active Rules</div>
+      </div>
+      <div class="stat-value" id="kpi-rules" style="color: var(--color-primary);">{{ summary.rules_enabled }} / {{ summary.rules_total }}</div>
+      <div class="stat-desc"><span id="kpi-rated">{{ "{:,}".format(summary.rated_series_count) }}</span> series age-rated</div>
+    </div>
+  </div>
+
+  <!-- Execution & Writeback Mode Panel -->
+  <div class="panel-card" style="margin-bottom: 1.5rem;">
+    <div class="panel-header">
+      <div class="panel-title">
+        <span>Rule Engine &amp; Grimmory Writeback Mode</span>
+      </div>
+      <span id="meta-job-badge" class="status-badge {{ 'status-running' if job_status.is_running else 'status-idle' }}">
+        {{ 'RUNNING' if job_status.is_running else 'IDLE' }}
+      </span>
+    </div>
+
+    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; margin-bottom: 1rem;">
+      <div class="form-group" style="margin-bottom: 0;">
+        <label for="cfg-rules-enabled">Auto-Apply During Catalog Sync</label>
+        <select id="cfg-rules-enabled" class="form-control">
+          <option value="true" {% if metadata_rules_enabled %}selected{% endif %}>Enabled (Apply rules automatically on sync)</option>
+          <option value="false" {% if not metadata_rules_enabled %}selected{% endif %}>Disabled (Manual run only)</option>
+        </select>
+      </div>
+      <div class="form-group" style="margin-bottom: 0;">
+        <label for="cfg-writeback-enabled">Modification Scope</label>
+        <select id="cfg-writeback-enabled" class="form-control">
+          <option value="false" {% if not metadata_rules_writeback_enabled %}selected{% endif %}>Proxy-Side Only (Safe — keeps Grimmory untouched)</option>
+          <option value="true" {% if metadata_rules_writeback_enabled %}selected{% endif %}>Write Back to Grimmory (Syncs authors, tags, genres, moods upstream)</option>
+        </select>
+      </div>
+      <div style="display: flex; align-items: flex-end;">
+        <button type="button" id="btn-save-meta-config" class="btn btn-secondary">Save Mode Settings</button>
+      </div>
+    </div>
+
+    <div class="action-buttons" style="margin-top: 0.75rem;">
+      <button type="button" id="btn-preview-rules" class="btn btn-ghost">Preview Changes (Dry Run)</button>
+      <button type="button" id="btn-apply-local" class="btn btn-primary">Apply Rules Locally (Proxy Only)</button>
+      <button type="button" id="btn-apply-writeback" class="btn btn-danger-ghost">Apply &amp; Write Back to Grimmory</button>
+    </div>
+
+    <!-- Live Job Status Box -->
+    <div id="meta-job-box" class="live-job-status" style="{% if not job_status.is_running and not job_status.last_run_at and not job_status.logs %}display: none;{% endif %}">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem; flex-wrap: wrap; gap: 0.5rem;">
+        <div style="font-weight: 700; color: var(--color-text-strong);" id="meta-job-current">{{ job_status.current_book }}</div>
+        <div style="font-size: 0.8rem; color: var(--color-text-muted);" id="meta-job-counts">
+          Processed: {{ job_status.processed_books }} / {{ job_status.total_books }} | Modified: {{ job_status.modified_books }} | Written Back: {{ job_status.written_back_books }} | Errors: {{ job_status.error_count }}
+        </div>
+      </div>
+      <div class="progress-bar-container" style="margin-bottom: 0.75rem;">
+        {% set pct = (job_status.processed_books / job_status.total_books * 100) if job_status.total_books > 0 else 0 %}
+        <div id="meta-job-bar" class="progress-bar" style="width: {{ pct }}%;"></div>
+      </div>
+      <div id="meta-job-logs" class="log-terminal" style="max-height: 150px;">{% if job_status.logs %}{{ job_status.logs | join('\n') }}{% endif %}</div>
+    </div>
+  </div>
+
+  <!-- Tabs -->
+  <div class="tab-bar">
+    <button type="button" class="tab-btn active" data-tab="rules">Rules &amp; Evaluation Order</button>
+    <button type="button" class="tab-btn" data-tab="taxonomy">Taxonomy Browser</button>
+  </div>
+
+  <!-- Tab 1: Rules & Evaluation Order -->
+  <div id="tab-panel-rules">
+    <div style="display: grid; grid-template-columns: 1.55fr 1fr; gap: 1.25rem; align-items: start;" class="meta-rules-grid">
+      <!-- Ordered Rules Table -->
+      <div class="panel-card">
+        <div class="panel-header">
+          <div>
+            <div class="panel-title">Ordered Rule Pipeline</div>
+            <p style="font-size: 0.78rem; color: var(--color-text-muted); margin-top: 0.2rem;">
+              Rules evaluate strictly top-to-bottom. Put age-rating rules above tag removals when tagging drives ratings. Drag rows or use arrows to reorder.
+            </p>
+          </div>
+          <button type="button" id="btn-new-rule" class="btn btn-sm btn-secondary">+ New Rule</button>
+        </div>
+
+        <div class="table-responsive" style="overflow-x: auto;">
+          <table class="data-table" style="width: 100%;">
+            <thead>
+              <tr>
+                <th style="width: 66px;">Order</th>
+                <th>Rule</th>
+                <th>Match</th>
+                <th>Action</th>
+                <th style="width: 70px;">On</th>
+                <th style="width: 120px;">Controls</th>
+              </tr>
+            </thead>
+            <tbody id="rules-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Create / Edit Rule Form -->
+      <div class="panel-card">
+        <div class="panel-header">
+          <div class="panel-title" id="rule-form-title">Create Metadata Rule</div>
+          <button type="button" id="btn-reset-rule-form" class="btn btn-sm btn-ghost" style="display: none;">Cancel Edit</button>
+        </div>
+        <form id="rule-form">
+          <input type="hidden" id="rule-id" value="">
+
+          <div class="form-group">
+            <label for="rule-name">Rule Name (optional)</label>
+            <input type="text" id="rule-name" class="form-control" placeholder="e.g. Mark 18+ from NSFW tag">
+          </div>
+
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem;">
+            <div class="form-group">
+              <label for="rule-source-field">Source Field</label>
+              <select id="rule-source-field" class="form-control">
+                <option value="tag">Tag</option>
+                <option value="genre">Genre</option>
+                <option value="mood">Mood</option>
+                <option value="author">Author</option>
+                <option value="description">Description (Lines)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="rule-match-type">Match Type</label>
+              <select id="rule-match-type" class="form-control">
+                <option value="case_insensitive">Case-Insensitive Exact</option>
+                <option value="exact">Case-Sensitive Exact</option>
+                <option value="contains">Contains Substring</option>
+                <option value="regex">Regex (supports \1 groups)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="rule-match-pattern">Match Pattern</label>
+            <input type="text" id="rule-match-pattern" class="form-control" required placeholder="e.g. nsfw or ^Sci[- ]?Fi$">
+            <span id="hint-match-pattern" style="font-size: 0.74rem; color: var(--color-text-muted);"></span>
+          </div>
+
+          <div class="form-group">
+            <label for="rule-action">Action</label>
+            <select id="rule-action" class="form-control">
+              <option value="alias">Alias / Rewrite</option>
+              <option value="remove">Remove Matched Value</option>
+              <option value="move_to">Move to Another Field</option>
+              <option value="copy_to">Copy to Another Field</option>
+              <option value="set_age_rating">Set Age Rating (Komga)</option>
+            </select>
+          </div>
+
+          <div id="group-target-field" class="form-group" style="display: none;">
+            <label for="rule-target-field">Target Field</label>
+            <select id="rule-target-field" class="form-control">
+              <option value="genre">Genre</option>
+              <option value="tag">Tag</option>
+              <option value="mood">Mood</option>
+              <option value="author">Author</option>
+            </select>
+          </div>
+
+          <div id="group-target-value" class="form-group">
+            <label for="rule-target-value" id="label-target-value">Replacement Value</label>
+            <input type="text" id="rule-target-value" class="form-control" placeholder="e.g. Science Fiction">
+            <span id="hint-target-value" style="font-size: 0.74rem; color: var(--color-text-muted);"></span>
+          </div>
+
+          <div id="group-age-rating" style="display: none;">
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem;">
+              <div class="form-group">
+                <label for="rule-age-rating">Age Rating (0+)</label>
+                <input type="number" id="rule-age-rating" class="form-control" min="0" placeholder="18">
+              </div>
+              <div class="form-group">
+                <label for="rule-age-mode">Rating Mode</label>
+                <select id="rule-age-mode" class="form-control">
+                  <option value="max">Keep Highest (max)</option>
+                  <option value="overwrite">Overwrite</option>
+                </select>
+              </div>
+            </div>
+            <div style="display: flex; gap: 0.35rem; flex-wrap: wrap; margin-bottom: 0.9rem;">
+              <button type="button" class="chip-btn age-preset-btn" data-age="0">0+</button>
+              <button type="button" class="chip-btn age-preset-btn" data-age="6">6+</button>
+              <button type="button" class="chip-btn age-preset-btn" data-age="12">12+</button>
+              <button type="button" class="chip-btn age-preset-btn" data-age="13">13+</button>
+              <button type="button" class="chip-btn age-preset-btn" data-age="16">16+</button>
+              <button type="button" class="chip-btn age-preset-btn" data-age="18">18+</button>
+            </div>
+          </div>
+
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem;">
+            <div class="form-group">
+              <label for="rule-library-id">Library Scope</label>
+              <select id="rule-library-id" class="form-control">
+                <option value="">All Libraries</option>
+                {% for lib in libraries %}
+                  <option value="{{ lib.id }}">{{ lib.name }}</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="rule-stop-on-match">Stop After Match</label>
+              <select id="rule-stop-on-match" class="form-control">
+                <option value="false">Continue Evaluating</option>
+                <option value="true">Stop Further Rules</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer;">
+              <input type="checkbox" id="rule-enabled" checked>
+              <span>Rule Enabled</span>
+            </label>
+          </div>
+
+          <button type="submit" id="btn-save-rule" class="btn btn-primary" style="width: 100%;">Save Rule</button>
+        </form>
+      </div>
+    </div>
+
+    <!-- Dry-Run Preview Results -->
+    <div id="preview-panel" class="panel-card" style="margin-top: 1.25rem; display: none;">
+      <div class="panel-header">
+        <div class="panel-title">Dry-Run Preview</div>
+        <div id="preview-summary-text" style="font-size: 0.82rem; color: var(--color-text-muted);"></div>
+      </div>
+      <div id="preview-diffs-list" style="display: flex; flex-direction: column; gap: 0.75rem;"></div>
+    </div>
+  </div>
+
+  <!-- Tab 2: Taxonomy Browser -->
+  <div id="tab-panel-taxonomy" style="display: none;">
+    <div class="panel-card">
+      <div class="panel-header" style="flex-wrap: wrap; gap: 0.75rem;">
+        <div style="display: flex; gap: 0.4rem; flex-wrap: wrap;" id="tax-kind-pills">
+          <button type="button" class="tab-btn active" data-kind="tag">Tags</button>
+          <button type="button" class="tab-btn" data-kind="genre">Genres</button>
+          <button type="button" class="tab-btn" data-kind="mood">Moods</button>
+          <button type="button" class="tab-btn" data-kind="author">Authors</button>
+        </div>
+
+        <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;">
+          <select id="tax-library-filter" class="form-control" style="width: auto; min-width: 150px;">
+            <option value="">All Libraries</option>
+            {% for lib in libraries %}
+              <option value="{{ lib.id }}">{{ lib.name }}</option>
+            {% endfor %}
+          </select>
+          <select id="tax-sort" class="form-control" style="width: auto;">
+            <option value="count_desc">Most Used First</option>
+            <option value="name_asc">Name (A-Z)</option>
+          </select>
+          <input type="search" id="tax-search" class="form-control" style="width: 210px;" placeholder="Filter taxonomy...">
+        </div>
+      </div>
+
+      <div class="table-responsive" style="overflow-x: auto;">
+        <table class="data-table" style="width: 100%;">
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th id="tax-role-col" style="display: none;">Role</th>
+              <th style="width: 110px;">Books</th>
+              <th style="width: 320px;">Quick Create Rule</th>
+            </tr>
+          </thead>
+          <tbody id="tax-tbody"></tbody>
+        </table>
+      </div>
+
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 1rem;">
+        <div id="tax-page-info" style="font-size: 0.8rem; color: var(--color-text-muted);"></div>
+        <div style="display: flex; gap: 0.5rem;">
+          <button type="button" id="tax-prev-btn" class="btn btn-sm btn-ghost">Previous</button>
+          <button type="button" id="tax-next-btn" class="btn btn-sm btn-ghost">Next</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<style>
+@media (max-width: 920px) {
+  .meta-rules-grid {
+    grid-template-columns: 1fr !important;
+  }
+}
+</style>
+{% endblock %}
+
+{% block scripts %}
+<script>
+window.INITIAL_RULES = {{ rules | tojson }};
+window.INITIAL_JOB_STATUS = {{ job_status | tojson }};
+</script>
+<script src="/static/metadata.js?v={{ app_version }}"></script>
+{% endblock %}

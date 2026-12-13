@@ -290,6 +290,18 @@ def extract_filter_params(request: Request, body: Optional[Any] = None) -> Dict[
             if parsed not in authors:
                 authors.append(parsed)
 
+    # 8b. Extract Age Ratings
+    age_rating_keys = {"age_rating", "agerating", "age_ratings", "ageratings", "age_rating[]", "age_ratings[]"}
+    raw_age_ratings = _extract_string_filter_list(request, body, age_rating_keys, dict_keys=("value", "ageRating"))
+    age_ratings: List[int] = []
+    for item in raw_age_ratings:
+        try:
+            val_int = int(str(item).strip())
+            if val_int >= 0 and val_int not in age_ratings:
+                age_ratings.append(val_int)
+        except (ValueError, TypeError):
+            pass
+
     # 9. Extract Unpaged Flag
     unpaged = False
     if "unpaged" in request.query_params:
@@ -308,6 +320,7 @@ def extract_filter_params(request: Request, body: Optional[Any] = None) -> Dict[
         "tags": tags,
         "publishers": publishers,
         "authors": authors,
+        "age_ratings": age_ratings,
         "unpaged": unpaged,
     }
 

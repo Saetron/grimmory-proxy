@@ -203,19 +203,38 @@ def get_metadata_router(db: Database) -> APIRouter:
         return build_pageable(content, page, size if not is_unpaged else total, total, unpaged=is_unpaged)
 
     @router.get("/api/v1/age-ratings", response_model=List[str])
-    async def get_age_ratings_v1(user: UserSession = Depends(AuthService.require_user)) -> List[str]:
-        return []
+    async def get_age_ratings_v1(
+        request: Request,
+        library_id: Optional[List[int]] = Query(None),
+        collection_id: Optional[str] = Query(None),
+        user: UserSession = Depends(AuthService.require_user),
+    ) -> List[str]:
+        parsed_libs = parse_library_ids_param(request, library_id)
+        effective_libs = resolve_effective_library_ids(user, parsed_libs)
+        if effective_libs is not None and len(effective_libs) == 0:
+            return []
+        ratings = await db.get_all_age_ratings(library_ids=effective_libs)
+        return [str(r) for r in ratings]
 
     @router.get("/api/v2/age-ratings", response_model=PageableDto[int])
     async def get_age_ratings_v2(
         request: Request,
+        library_id: Optional[List[int]] = Query(None),
+        collection_id: Optional[List[str]] = Query(None),
         unpaged: bool = Query(False),
         page: int = Query(0, ge=0),
         size: int = Query(20, ge=1),
         user: UserSession = Depends(AuthService.require_user),
     ) -> PageableDto[int]:
         is_unpaged = is_unpaged_request(request, unpaged)
-        return build_pageable([], page, size if not is_unpaged else 0, 0, unpaged=is_unpaged)
+        parsed_libs = parse_library_ids_param(request, library_id)
+        effective_libs = resolve_effective_library_ids(user, parsed_libs)
+        if effective_libs is not None and len(effective_libs) == 0:
+            return build_pageable([], page, size, 0, unpaged=is_unpaged)
+        ratings = await db.get_all_age_ratings(library_ids=effective_libs)
+        total = len(ratings)
+        content = ratings if is_unpaged else ratings[page * size : (page + 1) * size]
+        return build_pageable(content, page, size if not is_unpaged else total, total, unpaged=is_unpaged)
 
     @router.get("/api/v1/sharing-labels", response_model=List[str])
     async def get_sharing_labels_v1(user: UserSession = Depends(AuthService.require_user)) -> List[str]:

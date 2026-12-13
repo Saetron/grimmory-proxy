@@ -1,11 +1,13 @@
 import asyncio
+import copy
 import hashlib
+import json
 import logging
 import re
 import unicodedata
 from collections import defaultdict
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 import aiosqlite
 
 from app.clients.grimmory import grimmory_client
@@ -13,14 +15,20 @@ from app.config import settings
 from app.database import Database
 from app.models.internal import SyncStatus
 from app.services.mapper import (
+    extract_age_rating,
     extract_authors_data,
     extract_genres,
+    extract_moods,
     extract_publisher,
     extract_summary,
     extract_tags,
 )
 from app.services.memory import release_memory
+from app.services.metadata_rules import evaluate_book_rules, merge_writeback_into_upstream
 from app.services.page_calculator import PageCalculator
+
+if TYPE_CHECKING:
+    from app.services.metadata_rules import MetadataRuleService
 
 logger = logging.getLogger("grimmory_proxy.sync")
 
@@ -43,11 +51,13 @@ def _merge_series_metadata(
     b_authors: List[Dict[str, Any]],
     b_genres: List[str],
     b_tags: List[str],
+    b_moods: List[str],
     b_publisher: Optional[str],
     b_summary: Optional[str],
     released_str: Optional[str],
     has_explicit_series: bool,
     series_total_val: Optional[int],
+    b_age_rating: Optional[int] = None,
 ) -> None:
     """Merge book-level metadata into an existing aggregated series raw_json dict."""
     if has_explicit_series:
@@ -65,6 +75,7 @@ def _merge_series_metadata(
 
     _merge_ci_strings(s_raw.setdefault("genres", []), b_genres)
     _merge_ci_strings(s_raw.setdefault("tags", []), b_tags)
+    _merge_ci_strings(s_raw.setdefault("moods", []), b_moods)
 
     if not s_raw.get("publisher") and b_publisher:
         s_raw["publisher"] = b_publisher
@@ -72,6 +83,10 @@ def _merge_series_metadata(
         s_raw["summary"] = b_summary
     if released_str and (not s_raw.get("releaseDate") or released_str < s_raw["releaseDate"]):
         s_raw["releaseDate"] = released_str
+    if b_age_rating is not None:
+        cur_age = s_raw.get("ageRating")
+        if cur_age is None or b_age_rating > cur_age:
+            s_raw["ageRating"] = b_age_rating
 
 
 def _is_audiobook(book: Dict[str, Any]) -> bool:
@@ -143,9 +158,15 @@ def detect_series_collisions(books_raw: List[Dict[str, Any]]) -> Set[Tuple[int, 
 
 
 class SyncService:
-    def __init__(self, db: Database, page_calculator: PageCalculator):
+    def __init__(
+        self,
+        db: Database,
+        page_calculator: PageCalculator,
+        metadata_rule_service: Optional["MetadataRuleService"] = None,
+    ):
         self.db = db
         self.page_calculator = page_calculator
+        self.metadata_rule_service = metadata_rule_service
         self.status = SyncStatus()
         self._background_task: asyncio.Task | None = None
         self._lock = asyncio.Lock()
@@ -241,7 +262,33 @@ class SyncService:
             self.status.current_phase = "processing_series_and_books"
             series_dict: Dict[str, Dict[str, Any]] = {}
             book_records: List[Dict[str, Any]] = []
-            author_records: set = set()
+            upstream_snapshots: Dict[int, str] = {}
+            writeback_queue: List[Tuple[int, Dict[str, Any], Dict[str, bool], Dict[str, Any]]] = []
+
+            enabled_rules = (
+                await self.db.get_metadata_rules(enabled_only=True)
+                if settings.metadata_rules_enabled
+                else []
+            )
+            if enabled_rules:
+                for idx, raw_b in enumerate(books_raw):
+                    bid = int(raw_b["id"])
+                    lib_id = (
+                        raw_b.get("libraryId")
+                        or (raw_b.get("library", {}).get("id") if isinstance(raw_b.get("library"), dict) else None)
+                        or (raw_b.get("metadata", {}).get("libraryId") if isinstance(raw_b.get("metadata"), dict) else None)
+                        or 1
+                    )
+                    upstream_snapshots[bid] = json.dumps(raw_b)
+                    rule_res = evaluate_book_rules(raw_b, int(lib_id), enabled_rules)
+                    if settings.metadata_rules_writeback_enabled and rule_res["writeback_metadata"]:
+                        updated_up = merge_writeback_into_upstream(
+                            raw_b, rule_res["writeback_metadata"]
+                        )
+                        writeback_queue.append(
+                            (bid, rule_res["writeback_metadata"], rule_res["writeback_clear_flags"], updated_up)
+                        )
+                    books_raw[idx] = rule_res["transformed_raw"]
 
             colliding_series_keys = detect_series_collisions(books_raw)
 
@@ -259,6 +306,8 @@ class SyncService:
                 b_publisher = extract_publisher(b)
                 b_genres = extract_genres(b)
                 b_tags = extract_tags(b)
+                b_moods = extract_moods(b)
+                b_age_rating = extract_age_rating(b)
                 b_summary = extract_summary(b)
                 b_lang = meta.get("language") or b.get("language") or "en"
 
@@ -307,6 +356,24 @@ class SyncService:
                     series_total_val = None
 
                 if series_id not in series_dict:
+                    s_raw_init: Dict[str, Any] = {
+                        "name": series_name,
+                        "libraryId": lib_id,
+                        "slug": series_slug,
+                        "publisher": b_publisher,
+                        "genres": list(b_genres),
+                        "tags": list(b_tags),
+                        "moods": list(b_moods),
+                        "authors": list(b_authors),
+                        "summary": b_summary,
+                        "releaseDate": released_str,
+                        "language": b_lang,
+                        "hasExplicitSeries": has_explicit_series,
+                        "standaloneBookId": b["id"] if not has_explicit_series else None,
+                        "seriesTotal": series_total_val,
+                    }
+                    if b_age_rating is not None:
+                        s_raw_init["ageRating"] = b_age_rating
                     series_dict[series_id] = {
                         "id": series_id,
                         "library_id": lib_id,
@@ -314,23 +381,10 @@ class SyncService:
                         "slug": series_slug,
                         "sort_title": series_name,
                         "books_count": 0,
+                        "age_rating": b_age_rating,
                         "created": b.get("addedOn"),
                         "last_modified": b.get("addedOn"),
-                        "raw_json": {
-                            "name": series_name,
-                            "libraryId": lib_id,
-                            "slug": series_slug,
-                            "publisher": b_publisher,
-                            "genres": list(b_genres),
-                            "tags": list(b_tags),
-                            "authors": list(b_authors),
-                            "summary": b_summary,
-                            "releaseDate": released_str,
-                            "language": b_lang,
-                            "hasExplicitSeries": has_explicit_series,
-                            "standaloneBookId": b["id"] if not has_explicit_series else None,
-                            "seriesTotal": series_total_val,
-                        },
+                        "raw_json": s_raw_init,
                     }
                 else:
                     _merge_series_metadata(
@@ -338,17 +392,17 @@ class SyncService:
                         b_authors,
                         b_genres,
                         b_tags,
+                        b_moods,
                         b_publisher,
                         b_summary,
                         released_str,
                         has_explicit_series,
                         series_total_val,
+                        b_age_rating=b_age_rating,
                     )
+                    series_dict[series_id]["age_rating"] = series_dict[series_id]["raw_json"].get("ageRating")
 
                 series_dict[series_id]["books_count"] += 1
-
-                for a in b_authors:
-                    author_records.add((a["name"], a.get("role", "writer")))
 
                 book_records.append({
                     "id": b["id"],
@@ -364,11 +418,14 @@ class SyncService:
                     "released": released_str,
                     "created": b.get("addedOn"),
                     "last_modified": b.get("addedOn"),
+                    "age_rating": b_age_rating,
+                    "upstream_raw_json": upstream_snapshots.get(int(b["id"])),
                     "raw_json": b,
                 })
 
             # Release raw list now that book_records and series_dict are constructed
             books_raw.clear()
+            upstream_snapshots.clear()
 
             # Finalize series status (ENDED for standalone books or when books_count == seriesTotal; ONGOING otherwise)
             for s in series_dict.values():
@@ -398,6 +455,19 @@ class SyncService:
 
             # Prune any empty series
             await self.db.cleanup_empty_series()
+
+            # Rebuild normalized taxonomy summary counts (authors, tags, genres, moods)
+            await self.db.rebuild_taxonomy_tables(from_books_raw=False)
+
+            # Optional Grimmory metadata writeback when enabled
+            if settings.metadata_rules_writeback_enabled and writeback_queue:
+                from app.services.metadata_rules import MetadataRuleService
+
+                wb_svc = self.metadata_rule_service or MetadataRuleService(self.db)
+                written, wb_errs = await wb_svc.push_writebacks(writeback_queue)
+                self._log(f"Grimmory metadata writeback: {written} updated, {wb_errs} failed")
+                logger.info(f"Grimmory metadata writeback: {written} updated, {wb_errs} failed")
+            writeback_queue.clear()
 
             # Record sync timestamp
             now_str = datetime.now(timezone.utc).isoformat()

@@ -175,6 +175,24 @@
           </select>
           <span style="font-size: 0.75rem; color: var(--color-text-muted);">Whether to automatically sync the catalog upon application boot.</span>
         </div>
+
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="metadata_rules_enabled">Apply Metadata Rules on Sync</label>
+          <select id="metadata_rules_enabled" name="metadata_rules_enabled" class="form-control">
+            <option value="true" {% if settings.metadata_rules_enabled %}selected{% endif %}>Enabled (Apply configured rules during sync)</option>
+            <option value="false" {% if not settings.metadata_rules_enabled %}selected{% endif %}>Disabled</option>
+          </select>
+          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Runs taxonomy alias, removal, move/copy, and age-rating rules on synced books.</span>
+        </div>
+
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="metadata_rules_writeback_enabled">Grimmory Writeback Mode</label>
+          <select id="metadata_rules_writeback_enabled" name="metadata_rules_writeback_enabled" class="form-control">
+            <option value="false" {% if not settings.metadata_rules_writeback_enabled %}selected{% endif %}>Proxy-Side Only (Recommended — never modifies Grimmory)</option>
+            <option value="true" {% if settings.metadata_rules_writeback_enabled %}selected{% endif %}>Sync Changes Back to Grimmory</option>
+          </select>
+          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Controls whether rule edits to authors, tags, genres, and moods are written back upstream.</span>
+        </div>
       </div>
     </div>
 

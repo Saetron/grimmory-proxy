@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from app.clients.grimmory import grimmory_client
 from app.config import settings
 from app.database import Database
+from app.routers.admin_metadata import get_admin_metadata_router
 from app.routers.admin_webui import get_admin_router
 from app.routers.komga_auth import router as auth_router
 from app.routers.komga_authors import get_authors_router
@@ -25,6 +26,7 @@ from app.routers.komga_series import get_series_router
 from app.routers.koreader import get_koreader_router
 from app.services.log_buffer import proxy_log_handler
 from app.services.mapper import parse_raw_json
+from app.services.metadata_rules import MetadataRuleService
 from app.services.page_calculator import PageCalculator
 from app.services.sync import SyncService
 from app.services.user_sync import user_sync_service
@@ -42,7 +44,8 @@ logger = logging.getLogger("grimmory_proxy.main")
 db = Database(db_path=settings.database_path)
 user_sync_service.set_db(db)
 page_calculator = PageCalculator(db=db)
-sync_service = SyncService(db=db, page_calculator=page_calculator)
+metadata_rule_service = MetadataRuleService(db=db)
+sync_service = SyncService(db=db, page_calculator=page_calculator, metadata_rule_service=metadata_rule_service)
 
 
 @asynccontextmanager
@@ -125,6 +128,7 @@ app.include_router(get_authors_router(db))
 app.include_router(get_metadata_router(db))
 app.include_router(get_koreader_router(db))
 app.include_router(get_admin_router(db, page_calculator, sync_service, user_sync_service))
+app.include_router(get_admin_metadata_router(db, metadata_rule_service))
 
 
 def _safe_grimmory_redirect(path_suffix: str, query: str = "") -> RedirectResponse:

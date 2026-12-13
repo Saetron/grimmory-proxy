@@ -292,10 +292,19 @@ class GrimmoryClient:
 
     # ---------------- Metadata & Progress Updates ----------------
 
-    async def update_book_metadata(self, book_id: int, metadata: Dict[str, Any], token: Optional[str] = None) -> Dict[str, Any]:
+    async def update_book_metadata(
+        self,
+        book_id: int,
+        metadata: Dict[str, Any],
+        token: Optional[str] = None,
+        clear_flags: Optional[Dict[str, bool]] = None,
+    ) -> Dict[str, Any]:
         """Write metadata back to Grimmory preserving all other fields."""
         url = f"/api/v1/books/{book_id}/metadata?replaceMode=REPLACE_WHEN_PROVIDED"
-        resp, _ = await self._request_with_auth("PUT", url, token=token, retry_always=True, json={"metadata": metadata})
+        payload: Dict[str, Any] = {"metadata": metadata}
+        if clear_flags:
+            payload["clearFlags"] = clear_flags
+        resp, _ = await self._request_with_auth("PUT", url, token=token, retry_always=True, json=payload)
         resp.raise_for_status()
         return resp.json()
 

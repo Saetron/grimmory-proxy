@@ -1,0 +1,605 @@
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import sqlite3
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from app.clients.grimmory import grimmory_client
+from app.config import settings
+from app.database import Database
+from app.main import app, db as app_db
+from app.models.internal import UserSession
+from app.services.auth import AuthService
+from app.services.metadata_rules import (
+    MetadataRuleService,
+    evaluate_book_rules,
+    validate_rule_payload,
+)
+from app.services.page_calculator import PageCalculator
+from app.services.sync import SyncService
+
+
+def _admin_session(user_id: int = 8801, token: str = "tok_meta_admin") -> UserSession:
+    return UserSession(
+        user_id=user_id,
+        username="meta_admin",
+        token=token,
+        is_admin=True,
+        assigned_library_ids=[],
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+
+
+def _user_session(user_id: int = 8802, token: str = "tok_meta_user") -> UserSession:
+    return UserSession(
+        user_id=user_id,
+        username="meta_user",
+        token=token,
+        is_admin=False,
+        assigned_library_ids=[],
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+
+
+def test_validate_rule_payload_checks():
+    with pytest.raises(ValueError):
+        validate_rule_payload({"source_field": "tag", "match_type": "regex", "match_pattern": "[unclosed", "action": "remove"})
+    with pytest.raises(ValueError):
+        validate_rule_payload({"source_field": "tag", "match_type": "exact", "match_pattern": "x", "action": "alias"})
+    with pytest.raises(ValueError):
+        validate_rule_payload({"source_field": "tag", "match_type": "exact", "match_pattern": "x", "action": "move_to", "target_field": "tag"})
+    with pytest.raises(ValueError):
+        validate_rule_payload({"source_field": "tag", "match_type": "exact", "match_pattern": "x", "action": "set_age_rating"})
+
+    ok = validate_rule_payload({
+        "name": "Regex Author Flip",
+        "source_field": "author",
+        "match_type": "regex",
+        "match_pattern": r"^([^,]+),\s*(.+)$",
+        "action": "alias",
+        "target_value": r"\2 \1",
+    })
+    assert ok["source_field"] == "author"
+    assert ok["match_type"] == "regex"
+
+
+def test_evaluate_book_rules_actions_and_user_defined_order():
+    raw_book = {
+        "id": 10,
+        "metadata": {
+            "title": "Test Book",
+            "authors": [{"name": "Tolkien, J.R.R.", "role": "writer"}],
+            "tags": ["Sci-Fi", "nsfw", "calibre", "Dark Fantasy"],
+            "genres": ["Fantasy"],
+            "moods": ["tense", "gritty"],
+        },
+    }
+
+    # Order A: set_age_rating BEFORE removing "nsfw" -> ageRating=18 AND nsfw removed
+    rules_order_a = [
+        {"id": 1, "enabled": True, "source_field": "author", "match_type": "regex", "match_pattern": r"^([^,]+),\s*(.+)$", "action": "alias", "target_value": r"\2 \1"},
+        {"id": 2, "enabled": True, "source_field": "tag", "match_type": "case_insensitive", "match_pattern": "sci-fi", "action": "alias", "target_value": "Science Fiction"},
+        {"id": 3, "enabled": True, "source_field": "tag", "match_type": "case_insensitive", "match_pattern": "nsfw", "action": "set_age_rating", "age_rating": 18, "age_rating_mode": "max"},
+        {"id": 4, "enabled": True, "source_field": "tag", "match_type": "case_insensitive", "match_pattern": "nsfw", "action": "remove"},
+        {"id": 5, "enabled": True, "source_field": "tag", "match_type": "exact", "match_pattern": "calibre", "action": "remove"},
+        {"id": 6, "enabled": True, "source_field": "tag", "match_type": "case_insensitive", "match_pattern": "Dark Fantasy", "action": "move_to", "target_field": "genre"},
+        {"id": 7, "enabled": True, "source_field": "mood", "match_type": "contains", "match_pattern": "grit", "action": "copy_to", "target_field": "tag", "target_value": "Gritty Tone"},
+    ]
+
+    res_a = evaluate_book_rules(raw_book, library_id=1, rules=rules_order_a)
+    assert res_a["changed"] is True
+    assert res_a["after"]["authors"] == [{"name": "J.R.R. Tolkien", "role": "writer"}]
+    assert res_a["after"]["tags"] == ["Science Fiction", "Gritty Tone"]
+    assert res_a["after"]["genres"] == ["Fantasy", "Dark Fantasy"]
+    assert res_a["after"]["moods"] == ["tense", "gritty"]
+    assert res_a["after"]["age_rating"] == 18
+    assert res_a["matched_rule_ids"] == [1, 2, 3, 4, 5, 6, 7]
+
+    # Order B: remove "nsfw" BEFORE set_age_rating -> nsfw removed, ageRating stays None
+    rules_order_b = [rules_order_a[3], rules_order_a[2]]
+    res_b = evaluate_book_rules(raw_book, library_id=1, rules=rules_order_b)
+    assert "nsfw" not in res_b["after"]["tags"]
+    assert res_b["after"]["age_rating"] is None
+
+
+def test_evaluate_book_rules_library_scope_stop_on_match_and_age_modes():
+    raw_book = {
+        "id": 11,
+        "metadata": {
+            "tags": ["16+", "12+"],
+            "genres": ["Action"],
+        },
+    }
+    rules = [
+        {"id": 1, "enabled": True, "library_id": 99, "source_field": "tag", "match_type": "exact", "match_pattern": "16+", "action": "remove"},
+        {"id": 2, "enabled": True, "library_id": None, "source_field": "tag", "match_type": "exact", "match_pattern": "16+", "action": "set_age_rating", "age_rating": 16, "age_rating_mode": "max"},
+        {"id": 3, "enabled": True, "library_id": None, "source_field": "tag", "match_type": "exact", "match_pattern": "12+", "action": "set_age_rating", "age_rating": 12, "age_rating_mode": "max", "stop_on_match": True},
+        {"id": 4, "enabled": True, "library_id": None, "source_field": "genre", "match_type": "exact", "match_pattern": "Action", "action": "remove"},
+    ]
+    res = evaluate_book_rules(raw_book, library_id=1, rules=rules)
+    # Rule 1 skipped due to library_id=99, rule 2 sets 16, rule 3 keeps 16 (max) & stops, rule 4 never runs
+    assert res["after"]["age_rating"] == 16
+    assert "16+" in res["after"]["tags"]
+    assert res["after"]["genres"] == ["Action"]
+
+    # Overwrite mode lowers 16 to 12
+    rules_overwrite = [rules[1], {**rules[2], "age_rating_mode": "overwrite", "stop_on_match": False}]
+    res_ov = evaluate_book_rules(raw_book, library_id=1, rules=rules_overwrite)
+    assert res_ov["after"]["age_rating"] == 12
+
+
+@pytest.mark.asyncio
+async def test_taxonomy_tables_backfill_and_reapply_reversibility(tmp_path):
+    db_file = tmp_path / "tax_backfill.db"
+    # Simulate an existing DB prior to taxonomy tables backfill
+    conn = sqlite3.connect(str(db_file))
+    conn.executescript("""
+        CREATE TABLE libraries (id INTEGER PRIMARY KEY, name TEXT NOT NULL, root TEXT, organization_mode TEXT, raw_json TEXT, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE series (id TEXT PRIMARY KEY, library_id INTEGER NOT NULL, name TEXT NOT NULL, slug TEXT NOT NULL, sort_title TEXT, books_count INTEGER DEFAULT 0, created TEXT, last_modified TEXT, release_date TEXT, raw_json TEXT, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE books (id INTEGER PRIMARY KEY, series_id TEXT NOT NULL, library_id INTEGER NOT NULL, name TEXT NOT NULL, number REAL DEFAULT 1.0, book_type TEXT, file_path TEXT, file_size_kb INTEGER DEFAULT 0, page_count INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0, released TEXT, koreader_hash TEXT, created TEXT, last_modified TEXT, release_date TEXT, raw_json TEXT, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+    """)
+    conn.execute("INSERT INTO libraries (id, name) VALUES (1, 'Manga')")
+    conn.execute("INSERT INTO series (id, library_id, name, slug, books_count, raw_json) VALUES ('1-s', 1, 'Demo Series', 's', 1, '{}')")
+    raw_b = json.dumps({
+        "id": 100,
+        "metadata": {
+            "title": "Demo Vol 1",
+            "authors": [{"name": "Author A", "role": "writer"}],
+            "tags": ["Sci-Fi", "trash-tag"],
+            "genres": ["Action"],
+            "moods": ["intense"],
+        },
+    })
+    conn.execute("INSERT INTO books (id, series_id, library_id, name, raw_json) VALUES (100, '1-s', 1, 'Demo Vol 1', ?)", (raw_b,))
+    conn.commit()
+    conn.close()
+
+    db = Database(str(db_file))
+    await db.connect()
+
+    summary = await db.get_taxonomy_summary()
+    assert summary["authors_count"] == 1
+    assert summary["tags_count"] == 2
+    assert summary["genres_count"] == 1
+    assert summary["moods_count"] == 1
+
+    # Add rules, apply locally
+    r1 = await db.create_metadata_rule({
+        "name": "Alias Sci-Fi",
+        "source_field": "tag",
+        "match_type": "case_insensitive",
+        "match_pattern": "sci-fi",
+        "action": "alias",
+        "target_value": "Science Fiction",
+    })
+    r2 = await db.create_metadata_rule({
+        "name": "Remove trash",
+        "source_field": "tag",
+        "match_type": "exact",
+        "match_pattern": "trash-tag",
+        "action": "remove",
+    })
+
+    svc = MetadataRuleService(db)
+    res = await svc.apply_all_rules(writeback=False)
+    assert res["modified_books"] == 1
+
+    tags, total_tags = await db.get_taxonomy_items("tag")
+    assert total_tags == 1
+    assert tags[0]["name"] == "Science Fiction"
+
+    # Delete rules and re-apply locally -> cleanly restores original upstream tags!
+    await db.delete_metadata_rule(r1["id"])
+    await db.delete_metadata_rule(r2["id"])
+    await svc.apply_all_rules(writeback=False)
+
+    tags_restored, total_restored = await db.get_taxonomy_items("tag")
+    assert total_restored == 2
+    assert {t["name"] for t in tags_restored} == {"Sci-Fi", "trash-tag"}
+
+
+@pytest.mark.asyncio
+async def test_sync_integration_proxy_only_vs_grimmory_writeback_and_age_rating_api(tmp_path, monkeypatch):
+    db_file = tmp_path / "sync_rules.db"
+    db = Database(str(db_file))
+    await db.connect()
+
+    # Create user-ordered rules: age rating before removal of '18+'
+    await db.create_metadata_rule({
+        "name": "Rate 18+",
+        "position": 0,
+        "source_field": "tag",
+        "match_type": "case_insensitive",
+        "match_pattern": "18+",
+        "action": "set_age_rating",
+        "age_rating": 18,
+        "age_rating_mode": "max",
+    })
+    await db.create_metadata_rule({
+        "name": "Strip 18+ tag",
+        "position": 1,
+        "source_field": "tag",
+        "match_type": "case_insensitive",
+        "match_pattern": "18+",
+        "action": "remove",
+    })
+    await db.create_metadata_rule({
+        "name": "Mood dark -> tag Dark",
+        "position": 2,
+        "source_field": "mood",
+        "match_type": "case_insensitive",
+        "match_pattern": "dark",
+        "action": "copy_to",
+        "target_field": "tag",
+        "target_value": "Dark",
+    })
+
+    remote_books = [
+        {
+            "id": 501,
+            "libraryId": 1,
+            "addedOn": "2026-01-01T00:00:00Z",
+            "primaryFile": {"bookType": "CBZ", "fileName": "berserk-1.cbz", "fileSizeKb": 1024},
+            "metadata": {
+                "title": "Berserk Vol 1",
+                "seriesName": "Berserk",
+                "seriesNumber": 1,
+                "pageCount": 200,
+                "authors": [{"name": "Kentaro Miura", "role": "writer"}],
+                "tags": ["18+", "Seinen"],
+                "genres": ["Action"],
+                "moods": ["dark"],
+            },
+        }
+    ]
+
+    writeback_calls = []
+
+    async def fake_get_libraries():
+        return [{"id": 1, "name": "Comics", "paths": [{"path": "/comics"}]}]
+
+    async def fake_get_library_books(lib_id):
+        return [json.loads(json.dumps(b)) for b in remote_books]
+
+    async def fake_update_book_metadata(book_id, metadata, token=None, clear_flags=None):
+        writeback_calls.append({"book_id": book_id, "metadata": metadata, "clear_flags": clear_flags})
+        return {"id": book_id, "metadata": metadata}
+
+    monkeypatch.setattr(grimmory_client, "get_libraries", fake_get_libraries)
+    monkeypatch.setattr(grimmory_client, "get_library_books", fake_get_library_books)
+    monkeypatch.setattr(grimmory_client, "update_book_metadata", fake_update_book_metadata)
+    monkeypatch.setattr(settings, "metadata_rules_enabled", True)
+    monkeypatch.setattr(settings, "metadata_rules_writeback_enabled", False)
+
+    rule_svc = MetadataRuleService(db)
+    sync_svc = SyncService(db, PageCalculator(db), metadata_rule_service=rule_svc)
+
+    # 1. Proxy-side only sync: zero writebacks to Grimmory
+    await sync_svc.sync_all_metadata()
+    assert len(writeback_calls) == 0
+
+    series_list, total = await db.get_series_list(age_ratings=[18])
+    assert total == 1
+    assert series_list[0]["name"] == "Berserk"
+    assert series_list[0]["age_rating"] == 18
+
+    ratings = await db.get_all_age_ratings()
+    assert ratings == [18]
+
+    tags_list, _ = await db.get_taxonomy_items("tag")
+    assert {t["name"] for t in tags_list} == {"Seinen", "Dark"}
+
+    # 2. Enable writeback and run apply_all_rules(writeback=True)
+    await rule_svc.apply_all_rules(writeback=True)
+    assert len(writeback_calls) == 1
+    assert writeback_calls[0]["book_id"] == 501
+    assert writeback_calls[0]["metadata"]["tags"] == ["Seinen", "Dark"]
+
+
+@pytest.mark.asyncio
+async def test_admin_metadata_api_and_komga_age_rating_endpoints(monkeypatch):
+    await app_db.connect()
+    AuthService.cache_session(_admin_session())
+    AuthService.cache_session(_user_session())
+    admin_headers = {"Authorization": "Bearer tok_meta_admin"}
+    user_headers = {"Authorization": "Bearer tok_meta_user"}
+
+    lib_id = 777
+    await app_db.upsert_libraries([{"id": lib_id, "name": "Rule Test Lib", "paths": []}])
+    await app_db.upsert_series_batch([{
+        "id": "777-test-series",
+        "library_id": lib_id,
+        "name": "Rule Test Series",
+        "slug": "test-series",
+        "books_count": 1,
+        "raw_json": json.dumps({"name": "Rule Test Series", "tags": ["adult"], "genres": ["Drama"]}),
+    }])
+    await app_db.upsert_books_batch([{
+        "id": 77701,
+        "series_id": "777-test-series",
+        "library_id": lib_id,
+        "name": "Rule Test Book",
+        "number": 1.0,
+        "page_count": 50,
+        "raw_json": json.dumps({
+            "id": 77701,
+            "metadata": {
+                "title": "Rule Test Book",
+                "authors": ["Test Author"],
+                "tags": ["adult"],
+                "genres": ["Drama"],
+                "moods": ["somber"],
+            },
+        }),
+    }])
+    await app_db.rebuild_taxonomy_tables(from_books_raw=False)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # Security checks
+        anon = await client.get("/admin/api/metadata/rules")
+        assert anon.status_code == 401
+        assert "www-authenticate" not in anon.headers
+        non_admin = await client.get("/admin/api/metadata/rules", headers=user_headers)
+        assert non_admin.status_code == 403
+
+        # HTML page renders for admin
+        page_res = await client.get("/metadata", headers={"Cookie": "admin_session=tok_meta_admin"})
+        assert page_res.status_code == 200
+        assert "Taxonomy &amp; Metadata Rules" in page_res.text
+
+        # Invalid regex rejected with 400
+        bad_res = await client.post(
+            "/admin/api/metadata/rules",
+            headers=admin_headers,
+            json={"source_field": "tag", "match_type": "regex", "match_pattern": "(unclosed", "action": "remove"},
+        )
+        assert bad_res.status_code == 400
+
+        # Create two rules and verify reorder changes evaluation outcome
+        r_rate = await client.post(
+            "/admin/api/metadata/rules",
+            headers=admin_headers,
+            json={
+                "name": "Adult -> 18+",
+                "source_field": "tag",
+                "match_type": "case_insensitive",
+                "match_pattern": "adult",
+                "action": "set_age_rating",
+                "age_rating": 18,
+            },
+        )
+        assert r_rate.status_code == 201
+        r_rate_id = r_rate.json()["rule"]["id"]
+
+        r_rm = await client.post(
+            "/admin/api/metadata/rules",
+            headers=admin_headers,
+            json={
+                "name": "Remove adult tag",
+                "source_field": "tag",
+                "match_type": "case_insensitive",
+                "match_pattern": "adult",
+                "action": "remove",
+            },
+        )
+        assert r_rm.status_code == 201
+        r_rm_id = r_rm.json()["rule"]["id"]
+
+        # Preview dry run
+        prev = await client.post("/admin/api/metadata/rules/preview", headers=admin_headers, json={"limit": 10})
+        assert prev.status_code == 200
+        assert prev.json()["affected_books"] >= 1
+
+        # Apply sync locally (proxy-only)
+        app_res = await client.post(
+            "/admin/api/metadata/rules/apply",
+            headers=admin_headers,
+            json={"writeback": False, "sync": True},
+        )
+        assert app_res.status_code == 200
+        assert app_res.json()["mode"] == "local"
+
+        # Komga age-rating endpoints and series filter now return 18!
+        ar_v1 = await client.get(f"/api/v1/age-ratings?library_id={lib_id}", headers=admin_headers)
+        assert ar_v1.status_code == 200
+        assert "18" in ar_v1.json()
+
+        ar_v2 = await client.get(f"/api/v2/age-ratings?library_id={lib_id}", headers=admin_headers)
+        assert ar_v2.status_code == 200
+        assert 18 in ar_v2.json()["content"]
+
+        s_filter = await client.post(
+            "/api/v1/series/list",
+            headers=admin_headers,
+            json={"condition": {"allOf": [{"libraryId": {"operator": "is", "value": str(lib_id)}}, {"ageRating": {"operator": "is", "value": 18}}]}},
+        )
+        assert s_filter.status_code == 200
+        assert any(s["id"] == "777-test-series" for s in s_filter.json()["content"])
+
+        # Reorder: put remove BEFORE rate, re-apply -> age_rating cleared on 777-test-series
+        reord = await client.post(
+            "/admin/api/metadata/rules/reorder",
+            headers=admin_headers,
+            json={"rule_ids": [r_rm_id, r_rate_id]},
+        )
+        assert reord.status_code == 200
+        ordered_ids = [r["id"] for r in reord.json()["rules"]]
+        assert ordered_ids.index(r_rm_id) < ordered_ids.index(r_rate_id)
+
+        await client.post(
+            "/admin/api/metadata/rules/apply",
+            headers=admin_headers,
+            json={"writeback": False, "sync": True},
+        )
+        s_after = await client.get("/api/v1/series/777-test-series", headers=admin_headers)
+        assert s_after.status_code == 200
+        assert s_after.json()["metadata"]["ageRating"] is None
+
+        # Writeback guard when writeback disabled and confirm_writeback=False
+        monkeypatch.setattr(settings, "metadata_rules_writeback_enabled", False)
+        blocked_wb = await client.post(
+            "/admin/api/metadata/rules/apply",
+            headers=admin_headers,
+            json={"writeback": True, "confirm_writeback": False},
+        )
+        assert blocked_wb.status_code == 400
+
+        # Taxonomy endpoint returns mood
+        tax_moods = await client.get(f"/admin/api/metadata/taxonomy?kind=mood&library_id={lib_id}", headers=admin_headers)
+        assert tax_moods.status_code == 200
+        assert any(m["name"] == "somber" for m in tax_moods.json()["items"])
+
+        # Cleanup created rules
+        await client.delete(f"/admin/api/metadata/rules/{r_rate_id}", headers=admin_headers)
+        await client.delete(f"/admin/api/metadata/rules/{r_rm_id}", headers=admin_headers)
+
+
+def test_metadata_ui_xss_safety():
+    """Ensure metadata.html and metadata.js do not use inline onclick string interpolation."""
+    root = Path(__file__).resolve().parent.parent
+    for rel in ("app/templates/metadata.html", "app/static/metadata.js"):
+        txt = (root / rel).read_text(encoding="utf-8")
+        assert "onclick=" not in txt, rel
+
+
+def test_description_line_removal_rewrite_and_ordering():
+    with pytest.raises(ValueError):
+        validate_rule_payload({
+            "source_field": "description",
+            "match_type": "contains",
+            "match_pattern": "Source:",
+            "action": "move_to",
+            "target_field": "tag",
+        })
+    with pytest.raises(ValueError):
+        validate_rule_payload({
+            "source_field": "tag",
+            "match_type": "exact",
+            "match_pattern": "x",
+            "action": "copy_to",
+            "target_field": "description",
+        })
+
+    raw_book = {
+        "id": 200,
+        "metadata": {
+            "title": "Sample Manga",
+            "description": (
+                "An epic adventure begins.\r\n\r\n\r\n"
+                "Warning: Contains mature themes (18+)\r\n"
+                "Source: MangaUpdates\r\n"
+                "  [Scanlated by ExampleGroup]  \r\n"
+                "Status: Ongoing"
+            ),
+        },
+    }
+
+    rules_rate_then_remove = [
+        {"id": 1, "enabled": True, "source_field": "description", "match_type": "contains", "match_pattern": "18+", "action": "set_age_rating", "age_rating": 18},
+        {"id": 2, "enabled": True, "source_field": "description", "match_type": "contains", "match_pattern": "18+", "action": "remove"},
+        {"id": 3, "enabled": True, "source_field": "description", "match_type": "contains", "match_pattern": "Source:", "action": "remove"},
+        {"id": 4, "enabled": True, "source_field": "description", "match_type": "regex", "match_pattern": r"^\s*\[Scanlated by .*\]\s*$", "action": "remove"},
+        {"id": 5, "enabled": True, "source_field": "description", "match_type": "regex", "match_pattern": r"^Status:\s*(.+)$", "action": "alias", "target_value": r"Publication: \1"},
+    ]
+
+    res = evaluate_book_rules(raw_book, library_id=1, rules=rules_rate_then_remove)
+    assert res["changed"] is True
+    assert res["after"]["age_rating"] == 18
+    assert res["after"]["description"] == "An epic adventure begins.\n\nPublication: Ongoing"
+    assert res["writeback_metadata"] == {"description": "An epic adventure begins.\n\nPublication: Ongoing"}
+    assert res["writeback_clear_flags"] == {}
+
+    # Reversed order (remove before set_age_rating) -> line removed, age rating not set
+    res_rev = evaluate_book_rules(raw_book, library_id=1, rules=[rules_rate_then_remove[1], rules_rate_then_remove[0]])
+    assert res_rev["after"]["age_rating"] is None
+    assert "Warning:" not in res_rev["after"]["description"]
+
+    # Emptying description triggers clearFlags.description = True
+    single_line_book = {"id": 201, "metadata": {"description": "Source: Only Line"}}
+    res_empty = evaluate_book_rules(
+        single_line_book,
+        library_id=1,
+        rules=[{"id": 10, "enabled": True, "source_field": "description", "match_type": "exact", "match_pattern": "Source: Only Line", "action": "remove"}],
+    )
+    assert res_empty["after"]["description"] == ""
+    assert res_empty["writeback_metadata"] == {"description": ""}
+    assert res_empty["writeback_clear_flags"] == {"description": True}
+
+
+@pytest.mark.asyncio
+async def test_description_rules_series_summary_reapply_reversibility_and_writeback(tmp_path, monkeypatch):
+    db_file = tmp_path / "desc_rules.db"
+    db = Database(str(db_file))
+    await db.connect()
+
+    await db.upsert_libraries([{"id": 1, "name": "Novels", "paths": []}])
+    await db.upsert_series_batch([{
+        "id": "1-novel",
+        "library_id": 1,
+        "name": "Test Novel",
+        "slug": "test-novel",
+        "books_count": 1,
+        "raw_json": json.dumps({"name": "Test Novel", "summary": "Line 1\nTrash Footer"}),
+    }])
+    await db.upsert_books_batch([{
+        "id": 901,
+        "series_id": "1-novel",
+        "library_id": 1,
+        "name": "Test Novel Vol. 1",
+        "number": 1.0,
+        "page_count": 100,
+        "raw_json": json.dumps({
+            "id": 901,
+            "metadata": {
+                "title": "Test Novel Vol. 1",
+                "description": "Line 1\nTrash Footer",
+            },
+        }),
+    }])
+
+    rule = await db.create_metadata_rule({
+        "name": "Remove Trash Footer",
+        "source_field": "description",
+        "match_type": "case_insensitive",
+        "match_pattern": "trash footer",
+        "action": "remove",
+    })
+
+    writeback_calls = []
+
+    async def fake_update_book_metadata(book_id, metadata, token=None, clear_flags=None):
+        writeback_calls.append({"book_id": book_id, "metadata": metadata, "clear_flags": clear_flags})
+        return {"id": book_id, "metadata": metadata}
+
+    monkeypatch.setattr(grimmory_client, "update_book_metadata", fake_update_book_metadata)
+
+    svc = MetadataRuleService(db)
+
+    # 1. Proxy-side only apply: updates book & series summary locally, no Grimmory call
+    await svc.apply_all_rules(writeback=False)
+    assert len(writeback_calls) == 0
+    s_row = await db.get_series_by_id("1-novel")
+    assert json.loads(s_row["raw_json"])["summary"] == "Line 1"
+
+    # 2. Delete rule & re-apply locally: restores original upstream description
+    await db.delete_metadata_rule(rule["id"])
+    await svc.apply_all_rules(writeback=False)
+    s_restored = await db.get_series_by_id("1-novel")
+    assert json.loads(s_restored["raw_json"])["summary"] == "Line 1\nTrash Footer"
+
+    # 3. Re-create rule & apply with writeback=True: pushes description to Grimmory
+    await db.create_metadata_rule({
+        "name": "Remove Trash Footer",
+        "source_field": "description",
+        "match_type": "contains",
+        "match_pattern": "Trash Footer",
+        "action": "remove",
+    })
+    await svc.apply_all_rules(writeback=True)
+    assert len(writeback_calls) == 1
+    assert writeback_calls[0]["book_id"] == 901
+    assert writeback_calls[0]["metadata"] == {"description": "Line 1"}
+

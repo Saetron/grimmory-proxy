@@ -38,6 +38,8 @@ CONFIG_FIELDS: List[str] = [
     "image_cache_type",
     "image_cache_memory_max_items",
     "image_cache_disk_dir",
+    "metadata_rules_enabled",
+    "metadata_rules_writeback_enabled",
 ]
 
 
@@ -142,6 +144,16 @@ class Settings(BaseSettings):
     user_sync_interval_minutes: int = Field(
         default=5,
         description="Interval in minutes between background user read status sync cycles (0 to disable)",
+    )
+
+    # Metadata Taxonomy & Rule Engine
+    metadata_rules_enabled: bool = Field(
+        default=True,
+        description="Apply configured metadata rules automatically during catalog sync",
+    )
+    metadata_rules_writeback_enabled: bool = Field(
+        default=False,
+        description="When enabled, write rule-modified authors, tags, genres, and moods back to Grimmory (default: false = proxy-side only)",
     )
 
     # Storage and paths

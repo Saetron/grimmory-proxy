@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS series (
     created TEXT,
     last_modified TEXT,
     release_date TEXT,
+    age_rating INTEGER,
     raw_json TEXT,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (library_id) REFERENCES libraries (id) ON DELETE CASCADE
@@ -61,6 +62,8 @@ CREATE TABLE IF NOT EXISTS books (
     created TEXT,
     last_modified TEXT,
     release_date TEXT,
+    age_rating INTEGER,
+    upstream_raw_json TEXT,
     raw_json TEXT,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (series_id) REFERENCES series (id) ON DELETE CASCADE,
@@ -129,6 +132,79 @@ CREATE TABLE IF NOT EXISTS authors (
     role TEXT NOT NULL DEFAULT 'writer',
     count INTEGER DEFAULT 1,
     PRIMARY KEY (library_id, name, role)
+);
+
+CREATE TABLE IF NOT EXISTS tags (
+    library_id INTEGER NOT NULL DEFAULT 1,
+    name TEXT NOT NULL,
+    count INTEGER DEFAULT 1,
+    PRIMARY KEY (library_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS genres (
+    library_id INTEGER NOT NULL DEFAULT 1,
+    name TEXT NOT NULL,
+    count INTEGER DEFAULT 1,
+    PRIMARY KEY (library_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS moods (
+    library_id INTEGER NOT NULL DEFAULT 1,
+    name TEXT NOT NULL,
+    count INTEGER DEFAULT 1,
+    PRIMARY KEY (library_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS book_authors (
+    book_id INTEGER NOT NULL,
+    library_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'writer',
+    PRIMARY KEY (book_id, name, role),
+    FOREIGN KEY (book_id) REFERENCES books (id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS book_tags (
+    book_id INTEGER NOT NULL,
+    library_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (book_id, name),
+    FOREIGN KEY (book_id) REFERENCES books (id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS book_genres (
+    book_id INTEGER NOT NULL,
+    library_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (book_id, name),
+    FOREIGN KEY (book_id) REFERENCES books (id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS book_moods (
+    book_id INTEGER NOT NULL,
+    library_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (book_id, name),
+    FOREIGN KEY (book_id) REFERENCES books (id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS metadata_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    position INTEGER NOT NULL DEFAULT 0,
+    source_field TEXT NOT NULL,
+    match_type TEXT NOT NULL DEFAULT 'case_insensitive',
+    match_pattern TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target_field TEXT,
+    target_value TEXT,
+    age_rating INTEGER,
+    age_rating_mode TEXT NOT NULL DEFAULT 'max',
+    library_id INTEGER,
+    stop_on_match INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS sync_state (
@@ -202,6 +278,18 @@ CREATE INDEX IF NOT EXISTS idx_series_created ON series(created);
 CREATE INDEX IF NOT EXISTS idx_series_last_modified ON series(last_modified);
 CREATE INDEX IF NOT EXISTS idx_read_progress_user_date ON read_progress(user_id, read_date DESC);
 CREATE INDEX IF NOT EXISTS idx_authors_name ON authors(name);
+CREATE INDEX IF NOT EXISTS idx_tags_name ON tags(name);
+CREATE INDEX IF NOT EXISTS idx_genres_name ON genres(name);
+CREATE INDEX IF NOT EXISTS idx_moods_name ON moods(name);
+CREATE INDEX IF NOT EXISTS idx_book_authors_name ON book_authors(name);
+CREATE INDEX IF NOT EXISTS idx_book_authors_lib_name ON book_authors(library_id, name);
+CREATE INDEX IF NOT EXISTS idx_book_tags_name ON book_tags(name);
+CREATE INDEX IF NOT EXISTS idx_book_tags_lib_name ON book_tags(library_id, name);
+CREATE INDEX IF NOT EXISTS idx_book_genres_name ON book_genres(name);
+CREATE INDEX IF NOT EXISTS idx_book_genres_lib_name ON book_genres(library_id, name);
+CREATE INDEX IF NOT EXISTS idx_book_moods_name ON book_moods(name);
+CREATE INDEX IF NOT EXISTS idx_book_moods_lib_name ON book_moods(library_id, name);
+CREATE INDEX IF NOT EXISTS idx_metadata_rules_position ON metadata_rules(position ASC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
 """
 
@@ -456,7 +544,18 @@ class Database:
                 await db.execute("CREATE INDEX IF NOT EXISTS idx_series_release_date ON series(release_date)")
             except Exception:
                 pass
+            for alter_sql in (
+                "ALTER TABLE books ADD COLUMN age_rating INTEGER",
+                "ALTER TABLE books ADD COLUMN upstream_raw_json TEXT",
+                "ALTER TABLE series ADD COLUMN age_rating INTEGER",
+            ):
+                try:
+                    await db.execute(alter_sql)
+                except Exception:
+                    pass
             for idx_sql in (
+                "CREATE INDEX IF NOT EXISTS idx_books_age_rating ON books(age_rating)",
+                "CREATE INDEX IF NOT EXISTS idx_series_age_rating ON series(age_rating)",
                 "CREATE INDEX IF NOT EXISTS idx_books_deleted_series ON books(deleted, series_id, number)",
                 "CREATE INDEX IF NOT EXISTS idx_books_deleted_library ON books(deleted, library_id)",
                 "CREATE INDEX IF NOT EXISTS idx_books_released ON books(released)",
@@ -469,6 +568,21 @@ class Database:
                     await db.execute(idx_sql)
                 except Exception:
                     pass
+            try:
+                chk_tax = await db.execute("SELECT 1 FROM sync_state WHERE key = 'taxonomy_tables_backfilled_v1'")
+                if not await chk_tax.fetchone():
+                    has_books_cur = await db.execute("SELECT 1 FROM books WHERE deleted = 0 LIMIT 1")
+                    if await has_books_cur.fetchone():
+                        try:
+                            await db.execute(
+                                "UPDATE books SET upstream_raw_json = raw_json WHERE upstream_raw_json IS NULL AND raw_json IS NOT NULL"
+                            )
+                        except Exception:
+                            pass
+                        await self._rebuild_taxonomy_tables_conn(db, from_books_raw=True)
+                    await db.execute("INSERT OR REPLACE INTO sync_state (key, value) VALUES ('taxonomy_tables_backfilled_v1', 'true')")
+            except Exception as e:
+                logger.debug(f"Taxonomy tables backfill: {e}")
             try:
                 chk_rel = await db.execute("SELECT 1 FROM sync_state WHERE key = 'series_release_date_backfilled_v1'")
                 if not await chk_rel.fetchone():
@@ -699,14 +813,32 @@ class Database:
                 if isinstance(raw_val, str):
                     raw_str = raw_val
                     rel_date = s.get("release_date")
-                    if rel_date is None and '"releaseDate"' in raw_str:
+                    age_rating = s.get("age_rating")
+                    if (rel_date is None and '"releaseDate"' in raw_str) or (age_rating is None and '"ageRating"' in raw_str):
                         try:
-                            rel_date = json.loads(raw_str).get("releaseDate") or None
+                            parsed_s = json.loads(raw_str)
+                            if rel_date is None:
+                                rel_date = parsed_s.get("releaseDate") or None
+                            if age_rating is None:
+                                age_rating = parsed_s.get("ageRating")
                         except Exception:
-                            rel_date = None
+                            pass
                 else:
                     raw_str = json.dumps(raw_val)
                     rel_date = s.get("release_date") or (raw_val.get("releaseDate") if isinstance(raw_val, dict) else None) or None
+                    age_rating = s.get("age_rating")
+                    if age_rating is None and isinstance(raw_val, dict):
+                        age_rating = raw_val.get("ageRating")
+
+                if age_rating is not None and not isinstance(age_rating, bool):
+                    try:
+                        age_rating = int(age_rating)
+                        if age_rating < 0:
+                            age_rating = None
+                    except (ValueError, TypeError):
+                        age_rating = None
+                else:
+                    age_rating = None
 
                 params.append((
                     s["id"],
@@ -718,14 +850,15 @@ class Database:
                     s.get("created"),
                     s.get("last_modified"),
                     rel_date,
+                    age_rating,
                     raw_str,
                 ))
 
             async def _op(db, rows=params):
                 await db.executemany(
                     """
-                    INSERT INTO series (id, library_id, name, slug, sort_title, books_count, created, last_modified, release_date, raw_json, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    INSERT INTO series (id, library_id, name, slug, sort_title, books_count, created, last_modified, release_date, age_rating, raw_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                     ON CONFLICT(id) DO UPDATE SET
                         name = excluded.name,
                         slug = excluded.slug,
@@ -733,6 +866,7 @@ class Database:
                         books_count = excluded.books_count,
                         last_modified = excluded.last_modified,
                         release_date = COALESCE(excluded.release_date, series.release_date),
+                        age_rating = excluded.age_rating,
                         raw_json = excluded.raw_json,
                         updated_at = CURRENT_TIMESTAMP
                     """,
@@ -752,6 +886,7 @@ class Database:
         publishers: Optional[List[str]] = None,
         authors: Optional[List[Any]] = None,
         series_status: Optional[List[str]] = None,
+        age_ratings: Optional[List[int]] = None,
     ) -> Optional[Tuple[str, List[Any]]]:
         conditions = []
         params: List[Any] = []
@@ -842,6 +977,13 @@ class Database:
             )
             params.extend([s.upper() for s in series_status])
 
+        if age_ratings:
+            placeholders = ",".join("?" for _ in age_ratings)
+            conditions.append(
+                f"COALESCE(age_rating, CAST(json_extract(raw_json, '$.ageRating') AS INTEGER)) IN ({placeholders})"
+            )
+            params.extend([int(r) for r in age_ratings])
+
         where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         return where_clause, params
 
@@ -855,6 +997,7 @@ class Database:
         publishers: Optional[List[str]] = None,
         authors: Optional[List[Any]] = None,
         series_status: Optional[List[str]] = None,
+        age_ratings: Optional[List[int]] = None,
         offset: int = 0,
         limit: int = 20,
         sort_by: str = "name",
@@ -871,6 +1014,7 @@ class Database:
             publishers=publishers,
             authors=authors,
             series_status=series_status,
+            age_ratings=age_ratings,
         )
         if built is None:
             return [], 0
@@ -955,6 +1099,7 @@ class Database:
         publishers: Optional[List[str]] = None,
         authors: Optional[List[Any]] = None,
         series_status: Optional[List[str]] = None,
+        age_ratings: Optional[List[int]] = None,
     ) -> List[Dict[str, Any]]:
         built = self._build_series_where_clause(
             library_ids=library_ids,
@@ -964,6 +1109,7 @@ class Database:
             publishers=publishers,
             authors=authors,
             series_status=series_status,
+            age_ratings=age_ratings,
         )
         if built is None:
             return []
@@ -1150,21 +1296,56 @@ class Database:
     async def upsert_books_batch(self, books: List[Dict[str, Any]]) -> None:
         if not books:
             return
-        from app.services.mapper import extract_authors_data, parse_raw_json
+        from app.services.mapper import (
+            extract_age_rating,
+            extract_authors_data,
+            extract_genres,
+            extract_moods,
+            extract_tags,
+            parse_raw_json,
+        )
 
         chunk_size = 1000
         for i in range(0, len(books), chunk_size):
             chunk = books[i : i + chunk_size]
             book_rows = []
+            book_ids = []
             author_records = set()
+            book_author_rows = []
+            book_tag_rows = []
+            book_genre_rows = []
+            book_mood_rows = []
 
             for b in chunk:
                 b_raw = b.get("raw_json")
                 raw_str = b_raw if isinstance(b_raw, str) else json.dumps(b_raw or {})
+                b_up = b.get("upstream_raw_json")
+                if b_up is not None:
+                    up_str = b_up if isinstance(b_up, str) else json.dumps(b_up)
+                else:
+                    up_str = raw_str if b_raw is not None else None
+                b_data = parse_raw_json(b_raw)
+                b_age = b.get("age_rating")
+                if b_age is None:
+                    b_age = extract_age_rating(b_data)
+                if b_age is not None and not isinstance(b_age, bool):
+                    try:
+                        b_age = int(b_age)
+                        if b_age < 0:
+                            b_age = None
+                    except (ValueError, TypeError):
+                        b_age = None
+                else:
+                    b_age = None
+
+                bid = b["id"]
+                lib_id = b.get("library_id", 1)
+                is_deleted = bool(b.get("deleted", 0))
+                book_ids.append(bid)
                 book_rows.append((
-                    b["id"],
+                    bid,
                     b["series_id"],
-                    b["library_id"],
+                    lib_id,
                     b["name"],
                     b.get("number", 1.0),
                     b.get("book_type"),
@@ -1175,18 +1356,41 @@ class Database:
                     b.get("released"),
                     b.get("created"),
                     b.get("last_modified"),
+                    b_age,
+                    up_str,
                     raw_str,
                 ))
-                b_data = parse_raw_json(b_raw)
-                for a in extract_authors_data(b_data):
-                    if a.get("name"):
-                        author_records.add((b.get("library_id", 1), a["name"], a.get("role", "writer")))
+                if not is_deleted:
+                    seen_a = set()
+                    for a in extract_authors_data(b_data):
+                        if a.get("name"):
+                            role = a.get("role", "writer") or "writer"
+                            key = (a["name"].lower(), role.lower())
+                            if key not in seen_a:
+                                seen_a.add(key)
+                                author_records.add((lib_id, a["name"], role))
+                                book_author_rows.append((bid, lib_id, a["name"], role))
+                    for t in extract_tags(b_data):
+                        book_tag_rows.append((bid, lib_id, t))
+                    for g in extract_genres(b_data):
+                        book_genre_rows.append((bid, lib_id, g))
+                    for m in extract_moods(b_data):
+                        book_mood_rows.append((bid, lib_id, m))
 
-            async def _op(db, b_rows=book_rows, a_rows=list(author_records)):
+            async def _op(
+                db,
+                b_rows=book_rows,
+                b_ids=book_ids,
+                a_rows=list(author_records),
+                ba_rows=book_author_rows,
+                bt_rows=book_tag_rows,
+                bg_rows=book_genre_rows,
+                bm_rows=book_mood_rows,
+            ):
                 await db.executemany(
                     """
-                    INSERT INTO books (id, series_id, library_id, name, number, book_type, file_path, file_size_kb, page_count, deleted, released, created, last_modified, raw_json, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    INSERT INTO books (id, series_id, library_id, name, number, book_type, file_path, file_size_kb, page_count, deleted, released, created, last_modified, age_rating, upstream_raw_json, raw_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                     ON CONFLICT(id) DO UPDATE SET
                         series_id = excluded.series_id,
                         library_id = excluded.library_id,
@@ -1199,11 +1403,37 @@ class Database:
                         deleted = excluded.deleted,
                         released = excluded.released,
                         last_modified = excluded.last_modified,
+                        age_rating = excluded.age_rating,
+                        upstream_raw_json = COALESCE(excluded.upstream_raw_json, books.upstream_raw_json),
                         raw_json = excluded.raw_json,
                         updated_at = CURRENT_TIMESTAMP
                     """,
                     b_rows,
                 )
+                if b_ids:
+                    ph = ",".join("?" for _ in b_ids)
+                    for tbl in ("book_authors", "book_tags", "book_genres", "book_moods"):
+                        await db.execute(f"DELETE FROM {tbl} WHERE book_id IN ({ph})", b_ids)
+                if ba_rows:
+                    await db.executemany(
+                        "INSERT OR IGNORE INTO book_authors (book_id, library_id, name, role) VALUES (?, ?, ?, ?)",
+                        ba_rows,
+                    )
+                if bt_rows:
+                    await db.executemany(
+                        "INSERT OR IGNORE INTO book_tags (book_id, library_id, name) VALUES (?, ?, ?)",
+                        bt_rows,
+                    )
+                if bg_rows:
+                    await db.executemany(
+                        "INSERT OR IGNORE INTO book_genres (book_id, library_id, name) VALUES (?, ?, ?)",
+                        bg_rows,
+                    )
+                if bm_rows:
+                    await db.executemany(
+                        "INSERT OR IGNORE INTO book_moods (book_id, library_id, name) VALUES (?, ?, ?)",
+                        bm_rows,
+                    )
                 if a_rows:
                     try:
                         await db.executemany(
@@ -3065,3 +3295,419 @@ class Database:
                 seen.add(a["name"].lower())
                 names.append(a["name"])
         return names, total
+
+    # ---------------- Taxonomy & Metadata Rules Operations ----------------
+
+    @staticmethod
+    async def _rebuild_taxonomy_tables_conn(db: aiosqlite.Connection, from_books_raw: bool = False) -> None:
+        """Recomputes normalized taxonomy link and summary tables on an open write connection."""
+        if from_books_raw:
+            from app.services.mapper import (
+                extract_authors_data,
+                extract_genres,
+                extract_moods,
+                extract_tags,
+                parse_raw_json,
+            )
+
+            for tbl in ("book_authors", "book_tags", "book_genres", "book_moods"):
+                await db.execute(f"DELETE FROM {tbl}")
+
+            cursor = await db.execute("SELECT id, library_id, raw_json FROM books WHERE deleted = 0")
+            while True:
+                rows = await cursor.fetchmany(1000)
+                if not rows:
+                    break
+                ba_rows = []
+                bt_rows = []
+                bg_rows = []
+                bm_rows = []
+                for bid, lib_id, raw_str in rows:
+                    lib = lib_id or 1
+                    b_data = parse_raw_json(raw_str)
+                    seen_a = set()
+                    for a in extract_authors_data(b_data):
+                        if a.get("name"):
+                            role = a.get("role", "writer") or "writer"
+                            key = (a["name"].lower(), role.lower())
+                            if key not in seen_a:
+                                seen_a.add(key)
+                                ba_rows.append((bid, lib, a["name"], role))
+                    for t in extract_tags(b_data):
+                        bt_rows.append((bid, lib, t))
+                    for g in extract_genres(b_data):
+                        bg_rows.append((bid, lib, g))
+                    for m in extract_moods(b_data):
+                        bm_rows.append((bid, lib, m))
+                if ba_rows:
+                    await db.executemany(
+                        "INSERT OR IGNORE INTO book_authors (book_id, library_id, name, role) VALUES (?, ?, ?, ?)",
+                        ba_rows,
+                    )
+                if bt_rows:
+                    await db.executemany(
+                        "INSERT OR IGNORE INTO book_tags (book_id, library_id, name) VALUES (?, ?, ?)",
+                        bt_rows,
+                    )
+                if bg_rows:
+                    await db.executemany(
+                        "INSERT OR IGNORE INTO book_genres (book_id, library_id, name) VALUES (?, ?, ?)",
+                        bg_rows,
+                    )
+                if bm_rows:
+                    await db.executemany(
+                        "INSERT OR IGNORE INTO book_moods (book_id, library_id, name) VALUES (?, ?, ?)",
+                        bm_rows,
+                    )
+        else:
+            for tbl in ("book_authors", "book_tags", "book_genres", "book_moods"):
+                await db.execute(
+                    f"DELETE FROM {tbl} WHERE book_id NOT IN (SELECT id FROM books WHERE deleted = 0)"
+                )
+
+        await db.execute("DELETE FROM authors")
+        await db.execute(
+            """
+            INSERT INTO authors (library_id, name, role, count)
+            SELECT library_id, name, role, COUNT(*)
+            FROM book_authors
+            GROUP BY library_id, name, role
+            """
+        )
+
+        for link_tbl, sum_tbl in (("book_tags", "tags"), ("book_genres", "genres"), ("book_moods", "moods")):
+            await db.execute(f"DELETE FROM {sum_tbl}")
+            await db.execute(
+                f"""
+                INSERT INTO {sum_tbl} (library_id, name, count)
+                SELECT library_id, name, COUNT(*)
+                FROM {link_tbl}
+                GROUP BY library_id, name
+                """
+            )
+
+    async def rebuild_taxonomy_tables(self, from_books_raw: bool = False) -> None:
+        async def _op(db):
+            await self._rebuild_taxonomy_tables_conn(db, from_books_raw=from_books_raw)
+
+        await self._execute_write_with_retry(_op, "rebuild_taxonomy_tables")
+
+    async def get_taxonomy_items(
+        self,
+        kind: str,
+        library_id: Optional[int] = None,
+        search: Optional[str] = None,
+        sort: str = "count_desc",
+        offset: int = 0,
+        limit: int = 50,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        table_map = {
+            "author": ("authors", True),
+            "tag": ("tags", False),
+            "genre": ("genres", False),
+            "mood": ("moods", False),
+        }
+        if kind not in table_map:
+            raise ValueError(f"Unsupported taxonomy kind: {kind}")
+
+        table_name, has_role = table_map[kind]
+        clauses: List[str] = ["name IS NOT NULL", "TRIM(name) != ''"]
+        params: List[Any] = []
+        if library_id is not None:
+            clauses.append("library_id = ?")
+            params.append(library_id)
+        if search:
+            clauses.append("name LIKE ?")
+            params.append(f"%{search}%")
+
+        where_sql = f"WHERE {' AND '.join(clauses)}"
+        group_cols = "name, role" if has_role else "name"
+        select_cols = "name, role, SUM(count) as count" if has_role else "name, SUM(count) as count"
+        order_sql = (
+            "name COLLATE NOCASE ASC"
+            if sort == "name_asc"
+            else "count DESC, name COLLATE NOCASE ASC"
+        )
+
+        count_q = f"SELECT COUNT(*) as total FROM (SELECT {group_cols} FROM {table_name} {where_sql} GROUP BY {group_cols})"
+        data_q = (
+            f"SELECT {select_cols} FROM {table_name} {where_sql} "
+            f"GROUP BY {group_cols} ORDER BY {order_sql} LIMIT ? OFFSET ?"
+        )
+
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            cur_c = await db.execute(count_q, params)
+            c_row = await cur_c.fetchone()
+            total = c_row["total"] if c_row else 0
+
+            cur_d = await db.execute(data_q, params + [limit, offset])
+            rows = await cur_d.fetchall()
+            items = []
+            for r in rows:
+                entry: Dict[str, Any] = {"name": r["name"], "count": r["count"]}
+                if has_role:
+                    entry["role"] = r["role"]
+                items.append(entry)
+            return items, total
+
+    async def get_taxonomy_summary(self) -> Dict[str, int]:
+        async with self.get_db() as db:
+            async def _scalar(sql: str) -> int:
+                cur = await db.execute(sql)
+                row = await cur.fetchone()
+                return int(row[0]) if row and row[0] is not None else 0
+
+            return {
+                "authors_count": await _scalar("SELECT COUNT(DISTINCT LOWER(name)) FROM authors"),
+                "tags_count": await _scalar("SELECT COUNT(DISTINCT LOWER(name)) FROM tags"),
+                "genres_count": await _scalar("SELECT COUNT(DISTINCT LOWER(name)) FROM genres"),
+                "moods_count": await _scalar("SELECT COUNT(DISTINCT LOWER(name)) FROM moods"),
+                "rated_series_count": await _scalar(
+                    "SELECT COUNT(*) FROM series WHERE COALESCE(age_rating, CAST(json_extract(raw_json, '$.ageRating') AS INTEGER)) IS NOT NULL"
+                ),
+                "rated_books_count": await _scalar(
+                    "SELECT COUNT(*) FROM books WHERE deleted = 0 AND COALESCE(age_rating, CAST(json_extract(raw_json, '$.metadata.ageRating') AS INTEGER)) IS NOT NULL"
+                ),
+                "rules_total": await _scalar("SELECT COUNT(*) FROM metadata_rules"),
+                "rules_enabled": await _scalar("SELECT COUNT(*) FROM metadata_rules WHERE enabled = 1"),
+            }
+
+    async def get_all_age_ratings(self, library_ids: Optional[List[int]] = None) -> List[int]:
+        clauses = ["rating IS NOT NULL"]
+        sub_clauses: List[str] = []
+        params: List[Any] = []
+        if library_ids is not None:
+            if len(library_ids) == 0:
+                return []
+            ph = ",".join("?" for _ in library_ids)
+            sub_clauses.append(f"library_id IN ({ph})")
+            params.extend(library_ids)
+
+        where_sub = f"WHERE {' AND '.join(sub_clauses)}" if sub_clauses else ""
+        query = f"""
+            SELECT DISTINCT rating FROM (
+                SELECT COALESCE(age_rating, CAST(json_extract(raw_json, '$.ageRating') AS INTEGER)) AS rating
+                FROM series
+                {where_sub}
+            )
+            WHERE {' AND '.join(clauses)}
+            ORDER BY rating ASC
+        """
+        async with self.get_db() as db:
+            cursor = await db.execute(query, params)
+            rows = await cursor.fetchall()
+            ratings: List[int] = []
+            for r in rows:
+                if r[0] is not None:
+                    try:
+                        val = int(r[0])
+                        if val >= 0:
+                            ratings.append(val)
+                    except (ValueError, TypeError):
+                        pass
+            return sorted(set(ratings))
+
+    @staticmethod
+    def _row_to_rule(row: aiosqlite.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["enabled"] = bool(d.get("enabled", 1))
+        d["stop_on_match"] = bool(d.get("stop_on_match", 0))
+        return d
+
+    async def get_metadata_rules(self, enabled_only: bool = False) -> List[Dict[str, Any]]:
+        where_sql = "WHERE enabled = 1" if enabled_only else ""
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                f"SELECT * FROM metadata_rules {where_sql} ORDER BY position ASC, id ASC"
+            )
+            rows = await cursor.fetchall()
+            return [self._row_to_rule(r) for r in rows]
+
+    async def get_metadata_rule(self, rule_id: int) -> Optional[Dict[str, Any]]:
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute("SELECT * FROM metadata_rules WHERE id = ?", (rule_id,))
+            row = await cursor.fetchone()
+            return self._row_to_rule(row) if row else None
+
+    async def create_metadata_rule(self, rule: Dict[str, Any]) -> Dict[str, Any]:
+        created_rule: Optional[Dict[str, Any]] = None
+
+        async def _op(db):
+            nonlocal created_rule
+            pos = rule.get("position")
+            if pos is None:
+                cur = await db.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM metadata_rules")
+                row = await cur.fetchone()
+                pos = int(row[0]) if row else 0
+
+            cur = await db.execute(
+                """
+                INSERT INTO metadata_rules (
+                    name, enabled, position, source_field, match_type, match_pattern,
+                    action, target_field, target_value, age_rating, age_rating_mode,
+                    library_id, stop_on_match
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rule.get("name", ""),
+                    1 if rule.get("enabled", True) else 0,
+                    int(pos),
+                    rule["source_field"],
+                    rule.get("match_type", "case_insensitive"),
+                    rule["match_pattern"],
+                    rule["action"],
+                    rule.get("target_field"),
+                    rule.get("target_value"),
+                    rule.get("age_rating"),
+                    rule.get("age_rating_mode", "max"),
+                    rule.get("library_id"),
+                    1 if rule.get("stop_on_match", False) else 0,
+                ),
+            )
+            new_id = cur.lastrowid
+            db.row_factory = aiosqlite.Row
+            r_cur = await db.execute("SELECT * FROM metadata_rules WHERE id = ?", (new_id,))
+            row = await r_cur.fetchone()
+            created_rule = self._row_to_rule(row) if row else None
+
+        await self._execute_write_with_retry(_op, "create_metadata_rule")
+        return created_rule  # type: ignore[return-value]
+
+    async def update_metadata_rule(self, rule_id: int, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        updated_rule: Optional[Dict[str, Any]] = None
+        allowed = (
+            "name", "enabled", "position", "source_field", "match_type", "match_pattern",
+            "action", "target_field", "target_value", "age_rating", "age_rating_mode",
+            "library_id", "stop_on_match",
+        )
+
+        async def _op(db):
+            nonlocal updated_rule
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute("SELECT * FROM metadata_rules WHERE id = ?", (rule_id,))
+            existing = await cur.fetchone()
+            if not existing:
+                return
+
+            set_clauses = []
+            params: List[Any] = []
+            for key in allowed:
+                if key in updates:
+                    val = updates[key]
+                    if key in ("enabled", "stop_on_match"):
+                        val = 1 if val else 0
+                    set_clauses.append(f"{key} = ?")
+                    params.append(val)
+
+            if set_clauses:
+                set_clauses.append("updated_at = CURRENT_TIMESTAMP")
+                params.append(rule_id)
+                await db.execute(
+                    f"UPDATE metadata_rules SET {', '.join(set_clauses)} WHERE id = ?",
+                    params,
+                )
+
+            cur2 = await db.execute("SELECT * FROM metadata_rules WHERE id = ?", (rule_id,))
+            row2 = await cur2.fetchone()
+            updated_rule = self._row_to_rule(row2) if row2 else None
+
+        await self._execute_write_with_retry(_op, "update_metadata_rule")
+        return updated_rule
+
+    async def delete_metadata_rule(self, rule_id: int) -> bool:
+        deleted = False
+
+        async def _op(db):
+            nonlocal deleted
+            cur = await db.execute("DELETE FROM metadata_rules WHERE id = ?", (rule_id,))
+            deleted = (cur.rowcount or 0) > 0
+
+        await self._execute_write_with_retry(_op, "delete_metadata_rule")
+        return deleted
+
+    async def reorder_metadata_rules(self, rule_ids: List[int]) -> List[Dict[str, Any]]:
+        async def _op(db):
+            cur = await db.execute("SELECT id FROM metadata_rules ORDER BY position ASC, id ASC")
+            existing_ids = [int(r[0]) for r in await cur.fetchall()]
+            ordered: List[int] = []
+            seen = set()
+            for rid in rule_ids:
+                if rid in existing_ids and rid not in seen:
+                    seen.add(rid)
+                    ordered.append(rid)
+            for rid in existing_ids:
+                if rid not in seen:
+                    seen.add(rid)
+                    ordered.append(rid)
+
+            await db.executemany(
+                "UPDATE metadata_rules SET position = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                [(idx, rid) for idx, rid in enumerate(ordered)],
+            )
+
+        await self._execute_write_with_retry(_op, "reorder_metadata_rules")
+        return await self.get_metadata_rules(enabled_only=False)
+
+    async def get_all_active_books_for_rules(self) -> List[Dict[str, Any]]:
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                """
+                SELECT b.id, b.series_id, b.library_id, b.name, b.raw_json, b.upstream_raw_json, b.age_rating,
+                       s.raw_json AS series_raw_json, s.age_rating AS series_age_rating
+                FROM books b
+                LEFT JOIN series s ON s.id = b.series_id
+                WHERE b.deleted = 0
+                ORDER BY b.series_id ASC, b.number ASC, b.id ASC
+                """
+            )
+            rows = await cursor.fetchall()
+            return [dict(r) for r in rows]
+
+    async def apply_book_rule_updates(
+        self,
+        book_updates: List[Tuple[str, str, Optional[int], int]],
+        series_updates: List[Tuple[str, Optional[int], str]],
+    ) -> None:
+        """
+        Applies evaluated raw_json, upstream_raw_json, and age_rating updates to books and series,
+        then rebuilds normalized taxonomy link & summary tables.
+        """
+        async def _op(db):
+            chunk_size = 500
+            for i in range(0, len(book_updates), chunk_size):
+                chunk = book_updates[i : i + chunk_size]
+                await db.executemany(
+                    """
+                    UPDATE books
+                    SET raw_json = ?, upstream_raw_json = ?, age_rating = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                    """,
+                    chunk,
+                )
+            for i in range(0, len(series_updates), chunk_size):
+                chunk = series_updates[i : i + chunk_size]
+                await db.executemany(
+                    """
+                    UPDATE series
+                    SET raw_json = ?, age_rating = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                    """,
+                    chunk,
+                )
+            await self._rebuild_taxonomy_tables_conn(db, from_books_raw=True)
+
+        await self._execute_write_with_retry(_op, "apply_book_rule_updates")
+
+    async def update_book_upstream_raw_json(self, book_id: int, upstream_raw_json: str) -> None:
+        async def _op(db):
+            await db.execute(
+                "UPDATE books SET upstream_raw_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (upstream_raw_json, book_id),
+            )
+
+        await self._execute_write_with_retry(_op, "update_book_upstream_raw_json")

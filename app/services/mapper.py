@@ -160,6 +160,29 @@ def extract_tags(data: Dict[str, Any]) -> List[str]:
     return _extract_string_list(data, ("tags", "tag", "keywords", "categories"))
 
 
+def extract_moods(data: Dict[str, Any]) -> List[str]:
+    return _extract_string_list(data, ("moods", "mood"))
+
+
+def extract_age_rating(data: Dict[str, Any]) -> Optional[int]:
+    """Extracts an integer age rating from book or metadata dict if valid (>= 0)."""
+    if not isinstance(data, dict):
+        return None
+    meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    for container in (meta, data):
+        for key in ("ageRating", "age_rating"):
+            val = container.get(key)
+            if val is None or isinstance(val, bool) or val == "":
+                continue
+            try:
+                parsed = int(val)
+                if parsed >= 0:
+                    return parsed
+            except (ValueError, TypeError):
+                continue
+    return None
+
+
 def extract_summary(data: Dict[str, Any]) -> str:
     if not isinstance(data, dict):
         return ""
@@ -463,7 +486,15 @@ class KomgaMapper:
         language = raw.get("language") or record.get("language") or "en"
         reading_direction = raw.get("readingDirection") or "LEFT_TO_RIGHT"
         series_status = raw.get("status") or "ONGOING"
-        age_rating = raw.get("ageRating")
+        raw_age = record.get("age_rating") if record.get("age_rating") is not None else raw.get("ageRating")
+        age_rating: Optional[int] = None
+        if raw_age is not None and not isinstance(raw_age, bool) and raw_age != "":
+            try:
+                parsed_age = int(raw_age)
+                if parsed_age >= 0:
+                    age_rating = parsed_age
+            except (ValueError, TypeError):
+                age_rating = None
 
         meta = SeriesMetadataDto(
             status=series_status,
