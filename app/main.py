@@ -61,12 +61,14 @@ async def lifespan(app: FastAPI):
     # Start background sync tasks
     sync_task = asyncio.create_task(sync_service.start_background_loop())
     user_sync_task = asyncio.create_task(user_sync_service.start_background_loop())
+    metadata_rules_task = asyncio.create_task(metadata_rule_service.start_background_loop())
 
     yield
 
     logger.info("Shutting down Grimmory Proxy...")
     sync_task.cancel()
     user_sync_task.cancel()
+    metadata_rules_task.cancel()
     from app.services.reading_sessions import reading_session_tracker
     await reading_session_tracker.flush_all()
     await db.checkpoint("TRUNCATE")
@@ -127,7 +129,15 @@ app.include_router(get_collections_router(db))
 app.include_router(get_authors_router(db))
 app.include_router(get_metadata_router(db))
 app.include_router(get_koreader_router(db))
-app.include_router(get_admin_router(db, page_calculator, sync_service, user_sync_service))
+app.include_router(
+    get_admin_router(
+        db,
+        page_calculator,
+        sync_service,
+        user_sync_service,
+        metadata_rule_service=metadata_rule_service,
+    )
+)
 app.include_router(get_admin_metadata_router(db, metadata_rule_service))
 
 

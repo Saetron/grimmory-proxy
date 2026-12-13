@@ -155,6 +155,13 @@ CREATE TABLE IF NOT EXISTS moods (
     PRIMARY KEY (library_id, name)
 );
 
+CREATE TABLE IF NOT EXISTS publishers (
+    library_id INTEGER NOT NULL DEFAULT 1,
+    name TEXT NOT NULL,
+    count INTEGER DEFAULT 1,
+    PRIMARY KEY (library_id, name)
+);
+
 CREATE TABLE IF NOT EXISTS book_authors (
     book_id INTEGER NOT NULL,
     library_id INTEGER NOT NULL,
@@ -181,6 +188,14 @@ CREATE TABLE IF NOT EXISTS book_genres (
 );
 
 CREATE TABLE IF NOT EXISTS book_moods (
+    book_id INTEGER NOT NULL,
+    library_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (book_id, name),
+    FOREIGN KEY (book_id) REFERENCES books (id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS book_publishers (
     book_id INTEGER NOT NULL,
     library_id INTEGER NOT NULL,
     name TEXT NOT NULL,
@@ -282,6 +297,7 @@ CREATE INDEX IF NOT EXISTS idx_authors_name ON authors(name);
 CREATE INDEX IF NOT EXISTS idx_tags_name ON tags(name);
 CREATE INDEX IF NOT EXISTS idx_genres_name ON genres(name);
 CREATE INDEX IF NOT EXISTS idx_moods_name ON moods(name);
+CREATE INDEX IF NOT EXISTS idx_publishers_name ON publishers(name);
 CREATE INDEX IF NOT EXISTS idx_book_authors_name ON book_authors(name);
 CREATE INDEX IF NOT EXISTS idx_book_authors_lib_name ON book_authors(library_id, name);
 CREATE INDEX IF NOT EXISTS idx_book_tags_name ON book_tags(name);
@@ -290,6 +306,8 @@ CREATE INDEX IF NOT EXISTS idx_book_genres_name ON book_genres(name);
 CREATE INDEX IF NOT EXISTS idx_book_genres_lib_name ON book_genres(library_id, name);
 CREATE INDEX IF NOT EXISTS idx_book_moods_name ON book_moods(name);
 CREATE INDEX IF NOT EXISTS idx_book_moods_lib_name ON book_moods(library_id, name);
+CREATE INDEX IF NOT EXISTS idx_book_publishers_name ON book_publishers(name);
+CREATE INDEX IF NOT EXISTS idx_book_publishers_lib_name ON book_publishers(library_id, name);
 CREATE INDEX IF NOT EXISTS idx_metadata_rules_position ON metadata_rules(position ASC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
 """
@@ -628,6 +646,15 @@ class Database:
                     await db.execute("INSERT OR REPLACE INTO sync_state (key, value) VALUES ('taxonomy_tables_backfilled_v2', 'true')")
             except Exception as e:
                 logger.debug(f"Taxonomy tables backfill: {e}")
+            try:
+                chk_pub = await db.execute("SELECT 1 FROM sync_state WHERE key = 'publishers_table_backfilled_v1'")
+                if not await chk_pub.fetchone():
+                    has_books_cur = await db.execute("SELECT 1 FROM books WHERE deleted = 0 LIMIT 1")
+                    if await has_books_cur.fetchone():
+                        await self._rebuild_taxonomy_tables_conn(db, from_books_raw=True)
+                    await db.execute("INSERT OR REPLACE INTO sync_state (key, value) VALUES ('publishers_table_backfilled_v1', 'true')")
+            except Exception as e:
+                logger.debug(f"Publishers taxonomy table backfill: {e}")
             try:
                 chk_rel = await db.execute("SELECT 1 FROM sync_state WHERE key = 'series_release_date_backfilled_v1'")
                 if not await chk_rel.fetchone():
@@ -1346,6 +1373,7 @@ class Database:
             extract_authors_data,
             extract_genres,
             extract_moods,
+            extract_publisher,
             extract_tags,
             parse_raw_json,
         )
@@ -1360,6 +1388,7 @@ class Database:
             book_tag_rows = []
             book_genre_rows = []
             book_mood_rows = []
+            book_publisher_rows = []
 
             for b in chunk:
                 b_raw = b.get("raw_json")
@@ -1421,6 +1450,8 @@ class Database:
                         book_genre_rows.append((bid, lib_id, g))
                     for m in extract_moods(b_data):
                         book_mood_rows.append((bid, lib_id, m))
+                    if pub := extract_publisher(b_data):
+                        book_publisher_rows.append((bid, lib_id, pub))
 
             async def _op(
                 db,
@@ -1431,6 +1462,7 @@ class Database:
                 bt_rows=book_tag_rows,
                 bg_rows=book_genre_rows,
                 bm_rows=book_mood_rows,
+                bp_rows=book_publisher_rows,
             ):
                 await db.executemany(
                     """
@@ -1457,7 +1489,7 @@ class Database:
                 )
                 if b_ids:
                     ph = ",".join("?" for _ in b_ids)
-                    for tbl in ("book_authors", "book_tags", "book_genres", "book_moods"):
+                    for tbl in ("book_authors", "book_tags", "book_genres", "book_moods", "book_publishers"):
                         await db.execute(f"DELETE FROM {tbl} WHERE book_id IN ({ph})", b_ids)
                 if ba_rows:
                     await db.executemany(
@@ -1478,6 +1510,11 @@ class Database:
                     await db.executemany(
                         "INSERT OR IGNORE INTO book_moods (book_id, library_id, name) VALUES (?, ?, ?)",
                         bm_rows,
+                    )
+                if bp_rows:
+                    await db.executemany(
+                        "INSERT OR IGNORE INTO book_publishers (book_id, library_id, name) VALUES (?, ?, ?)",
+                        bp_rows,
                     )
                 if a_rows:
                     try:
@@ -3366,11 +3403,12 @@ class Database:
                 extract_authors_data,
                 extract_genres,
                 extract_moods,
+                extract_publisher,
                 extract_tags,
                 parse_raw_json,
             )
 
-            for tbl in ("book_authors", "book_tags", "book_genres", "book_moods"):
+            for tbl in ("book_authors", "book_tags", "book_genres", "book_moods", "book_publishers"):
                 await db.execute(f"DELETE FROM {tbl}")
 
             cursor = await db.execute("SELECT id, library_id, raw_json FROM books WHERE deleted = 0")
@@ -3382,6 +3420,7 @@ class Database:
                 bt_rows = []
                 bg_rows = []
                 bm_rows = []
+                bp_rows = []
                 for bid, lib_id, raw_str in rows:
                     lib = lib_id or 1
                     b_data = parse_raw_json(raw_str)
@@ -3399,6 +3438,8 @@ class Database:
                         bg_rows.append((bid, lib, g))
                     for m in extract_moods(b_data):
                         bm_rows.append((bid, lib, m))
+                    if pub := extract_publisher(b_data):
+                        bp_rows.append((bid, lib, pub))
                 if ba_rows:
                     await db.executemany(
                         "INSERT OR IGNORE INTO book_authors (book_id, library_id, name, role) VALUES (?, ?, ?, ?)",
@@ -3419,8 +3460,13 @@ class Database:
                         "INSERT OR IGNORE INTO book_moods (book_id, library_id, name) VALUES (?, ?, ?)",
                         bm_rows,
                     )
+                if bp_rows:
+                    await db.executemany(
+                        "INSERT OR IGNORE INTO book_publishers (book_id, library_id, name) VALUES (?, ?, ?)",
+                        bp_rows,
+                    )
         else:
-            for tbl in ("book_authors", "book_tags", "book_genres", "book_moods"):
+            for tbl in ("book_authors", "book_tags", "book_genres", "book_moods", "book_publishers"):
                 await db.execute(
                     f"DELETE FROM {tbl} WHERE book_id NOT IN (SELECT id FROM books WHERE deleted = 0)"
                 )
@@ -3435,7 +3481,12 @@ class Database:
             """
         )
 
-        for link_tbl, sum_tbl in (("book_tags", "tags"), ("book_genres", "genres"), ("book_moods", "moods")):
+        for link_tbl, sum_tbl in (
+            ("book_tags", "tags"),
+            ("book_genres", "genres"),
+            ("book_moods", "moods"),
+            ("book_publishers", "publishers"),
+        ):
             await db.execute(f"DELETE FROM {sum_tbl}")
             await db.execute(
                 f"""
@@ -3466,6 +3517,7 @@ class Database:
             "tag": ("tags", False),
             "genre": ("genres", False),
             "mood": ("moods", False),
+            "publisher": ("publishers", False),
         }
         if kind not in table_map:
             raise ValueError(f"Unsupported taxonomy kind: {kind}")
@@ -3523,6 +3575,7 @@ class Database:
                 "tags_count": await _scalar("SELECT COUNT(DISTINCT LOWER(name)) FROM tags"),
                 "genres_count": await _scalar("SELECT COUNT(DISTINCT LOWER(name)) FROM genres"),
                 "moods_count": await _scalar("SELECT COUNT(DISTINCT LOWER(name)) FROM moods"),
+                "publishers_count": await _scalar("SELECT COUNT(DISTINCT LOWER(name)) FROM publishers"),
                 "rated_series_count": await _scalar(
                     "SELECT COUNT(*) FROM series WHERE COALESCE(age_rating, CAST(json_extract(raw_json, '$.ageRating') AS INTEGER)) IS NOT NULL"
                 ),

@@ -15,7 +15,7 @@
         <span>Taxonomy &amp; Metadata Rules</span>
       </h1>
       <p style="color: var(--color-text-muted); font-size: 0.875rem; margin-top: 0.25rem;">
-        Browse normalized authors, tags, genres, and moods; define user-ordered rewrite, removal, description-line cleanup, and age/content-rating rules; and choose proxy-only or Grimmory writeback mode.
+        Browse normalized authors, tags, genres, moods, and publishers; define user-ordered rewrite, removal, description-line cleanup, and age/content-rating rules; and choose proxy-only, sync-triggered, or scheduled execution.
       </p>
     </div>
   </div>
@@ -55,6 +55,13 @@
     </div>
     <div class="stat-card">
       <div class="stat-header">
+        <div class="stat-title">Publishers</div>
+      </div>
+      <div class="stat-value" id="kpi-publishers">{{ "{:,}".format(summary.publishers_count) }}</div>
+      <div class="stat-desc">Distinct normalized publishers</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-header">
         <div class="stat-title">Active Rules</div>
       </div>
       <div class="stat-value" id="kpi-rules" style="color: var(--color-primary);">{{ summary.rules_enabled }} / {{ summary.rules_total }}</div>
@@ -73,7 +80,7 @@
       </span>
     </div>
 
-    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; margin-bottom: 1rem;">
+    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 1rem; margin-bottom: 1rem;">
       <div class="form-group" style="margin-bottom: 0;">
         <label for="cfg-rules-enabled">Auto-Apply During Catalog Sync</label>
         <select id="cfg-rules-enabled" class="form-control">
@@ -85,12 +92,17 @@
         <label for="cfg-writeback-enabled">Modification Scope</label>
         <select id="cfg-writeback-enabled" class="form-control">
           <option value="false" {% if not metadata_rules_writeback_enabled %}selected{% endif %}>Proxy-Side Only (Safe — keeps Grimmory untouched)</option>
-          <option value="true" {% if metadata_rules_writeback_enabled %}selected{% endif %}>Write Back to Grimmory (Syncs authors, tags, genres/categories, moods, descriptions, age &amp; content ratings)</option>
+          <option value="true" {% if metadata_rules_writeback_enabled %}selected{% endif %}>Write Back to Grimmory (Syncs authors, tags, genres/categories, moods, publishers, descriptions, age &amp; content ratings)</option>
         </select>
       </div>
-      <div style="display: flex; align-items: flex-end;">
-        <button type="button" id="btn-save-meta-config" class="btn btn-secondary">Save Mode Settings</button>
+      <div class="form-group" style="margin-bottom: 0;">
+        <label for="cfg-rules-interval">Scheduled Rule Interval (Minutes)</label>
+        <input type="number" id="cfg-rules-interval" class="form-control" min="0" value="{{ metadata_rules_interval_minutes }}" placeholder="0 = disabled">
       </div>
+    </div>
+    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 0.75rem;">
+      <span id="meta-schedule-info" style="font-size: 0.8rem; color: var(--color-text-muted);"></span>
+      <button type="button" id="btn-save-meta-config" class="btn btn-secondary">Save Mode Settings</button>
     </div>
 
     <div class="action-buttons" style="margin-top: 0.75rem;">
@@ -177,6 +189,7 @@
                 <option value="tag">Tag</option>
                 <option value="genre">Genre</option>
                 <option value="mood">Mood</option>
+                <option value="publisher">Publisher</option>
                 <option value="author">Author</option>
                 <option value="description">Description (Lines)</option>
               </select>
@@ -221,6 +234,7 @@
               <option value="genre">Genre</option>
               <option value="tag">Tag</option>
               <option value="mood">Mood</option>
+              <option value="publisher">Publisher</option>
               <option value="author">Author</option>
             </select>
           </div>
@@ -319,6 +333,7 @@
           <button type="button" class="tab-btn active" data-kind="tag">Tags</button>
           <button type="button" class="tab-btn" data-kind="genre">Genres</button>
           <button type="button" class="tab-btn" data-kind="mood">Moods</button>
+          <button type="button" class="tab-btn" data-kind="publisher">Publishers</button>
           <button type="button" class="tab-btn" data-kind="author">Authors</button>
         </div>
 

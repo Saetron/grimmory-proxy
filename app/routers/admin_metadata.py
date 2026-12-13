@@ -16,6 +16,7 @@ logger = logging.getLogger("grimmory_proxy.admin_metadata")
 class MetadataConfigRequest(BaseModel):
     metadata_rules_enabled: Optional[bool] = None
     metadata_rules_writeback_enabled: Optional[bool] = None
+    metadata_rules_interval_minutes: Optional[int] = None
 
 
 class MetadataRuleReorderRequest(BaseModel):
@@ -55,6 +56,7 @@ def get_admin_metadata_router(
                 "tags_count": 0,
                 "genres_count": 0,
                 "moods_count": 0,
+                "publishers_count": 0,
                 "rated_series_count": 0,
                 "rated_books_count": 0,
                 "rules_total": 0,
@@ -83,6 +85,7 @@ def get_admin_metadata_router(
                 "job_status": metadata_rule_service.get_status(),
                 "metadata_rules_enabled": settings.metadata_rules_enabled,
                 "metadata_rules_writeback_enabled": settings.metadata_rules_writeback_enabled,
+                "metadata_rules_interval_minutes": settings.metadata_rules_interval_minutes,
                 "app_version": settings.app_version,
                 "grimmory_url": settings.grimmory_url,
                 "grimmory_public_url": settings.public_grimmory_url,
@@ -98,6 +101,7 @@ def get_admin_metadata_router(
             "config": {
                 "metadata_rules_enabled": settings.metadata_rules_enabled,
                 "metadata_rules_writeback_enabled": settings.metadata_rules_writeback_enabled,
+                "metadata_rules_interval_minutes": settings.metadata_rules_interval_minutes,
             },
             "job_status": metadata_rule_service.get_status(),
         }
@@ -113,15 +117,26 @@ def get_admin_metadata_router(
             updates["metadata_rules_enabled"] = payload.metadata_rules_enabled
         if payload.metadata_rules_writeback_enabled is not None:
             updates["metadata_rules_writeback_enabled"] = payload.metadata_rules_writeback_enabled
+        if payload.metadata_rules_interval_minutes is not None:
+            if payload.metadata_rules_interval_minutes < 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="metadata_rules_interval_minutes must be >= 0",
+                )
+            updates["metadata_rules_interval_minutes"] = int(payload.metadata_rules_interval_minutes)
         if updates:
             settings.save_config_file(updates)
+            if "metadata_rules_interval_minutes" in updates:
+                metadata_rule_service.notify_schedule_changed()
             logger.info(f"Admin '{user.username}' updated metadata rules config: {updates}")
         return {
             "success": True,
             "config": {
                 "metadata_rules_enabled": settings.metadata_rules_enabled,
                 "metadata_rules_writeback_enabled": settings.metadata_rules_writeback_enabled,
+                "metadata_rules_interval_minutes": settings.metadata_rules_interval_minutes,
             },
+            "job_status": metadata_rule_service.get_status(),
         }
 
     @router.get("/admin/api/metadata/taxonomy")
@@ -135,8 +150,8 @@ def get_admin_metadata_router(
         size: int = Query(50, ge=1, le=200),
     ) -> Dict[str, Any]:
         await require_admin_session(request)
-        if kind not in ("author", "tag", "genre", "mood"):
-            raise HTTPException(status_code=400, detail="kind must be one of: author, tag, genre, mood")
+        if kind not in ("author", "tag", "genre", "mood", "publisher"):
+            raise HTTPException(status_code=400, detail="kind must be one of: author, tag, genre, mood, publisher")
         if sort not in ("count_desc", "name_asc"):
             sort = "count_desc"
         items, total = await db.get_taxonomy_items(

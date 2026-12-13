@@ -506,6 +506,12 @@ async function saveRuleForm(e) {
 async function saveMetaConfig() {
   const rulesEnabled = document.getElementById("cfg-rules-enabled").value === "true";
   const writebackEnabled = document.getElementById("cfg-writeback-enabled").value === "true";
+  const intervalRaw = document.getElementById("cfg-rules-interval").value.trim();
+  const intervalMinutes = intervalRaw === "" ? 0 : Number(intervalRaw);
+  if (!Number.isInteger(intervalMinutes) || intervalMinutes < 0) {
+    showMetaBanner("Scheduled rule interval must be a non-negative integer (0 or more minutes).", "danger");
+    return;
+  }
   try {
     const res = await fetch("/admin/api/metadata/config", {
       method: "POST",
@@ -513,16 +519,23 @@ async function saveMetaConfig() {
       body: JSON.stringify({
         metadata_rules_enabled: rulesEnabled,
         metadata_rules_writeback_enabled: writebackEnabled,
+        metadata_rules_interval_minutes: intervalMinutes,
       }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Failed to save settings");
-    showMetaBanner(
-      writebackEnabled
-        ? "Saved: Metadata rules will sync changes back to Grimmory."
-        : "Saved: Metadata rules set to Proxy-Side Only mode.",
-      "success"
-    );
+    if (data.job_status) {
+      updateJobStatusBox(data.job_status);
+    } else {
+      updateScheduleInfo({ interval_minutes: intervalMinutes });
+    }
+    const modeMsg = writebackEnabled
+      ? "Metadata rules will sync changes back to Grimmory."
+      : "Metadata rules set to Proxy-Side Only mode.";
+    const schedMsg = intervalMinutes > 0
+      ? ` Scheduled every ${intervalMinutes} min.`
+      : " Periodic schedule disabled.";
+    showMetaBanner(`Saved: ${modeMsg}${schedMsg}`, "success");
   } catch (err) {
     showMetaBanner("Failed to save config: " + err.message, "danger");
   }
@@ -571,6 +584,7 @@ async function runPreview() {
         ["Tags", diff.before.tags || [], diff.after.tags || []],
         ["Genres", diff.before.genres || [], diff.after.genres || []],
         ["Moods", diff.before.moods || [], diff.after.moods || []],
+        ["Publisher", diff.before.publisher ? [diff.before.publisher] : [], diff.after.publisher ? [diff.after.publisher] : []],
         ["Age Rating", diff.before.age_rating !== null && diff.before.age_rating !== undefined ? [String(diff.before.age_rating)] : [], diff.after.age_rating !== null && diff.after.age_rating !== undefined ? [String(diff.after.age_rating)] : []],
         ["Content Rating", diff.before.content_rating ? [diff.before.content_rating] : [], diff.after.content_rating ? [diff.after.content_rating] : []],
       ];
@@ -616,7 +630,7 @@ async function runPreview() {
 async function applyRules(writeback) {
   if (writeback) {
     const ok = confirm(
-      "This will apply active rules and WRITE modified authors, tags, genres (categories), moods, descriptions, and age & content ratings back to your upstream Grimmory server. Continue?"
+      "This will apply active rules and WRITE modified authors, tags, genres (categories), moods, publishers, descriptions, and age & content ratings back to your upstream Grimmory server. Continue?"
     );
     if (!ok) return;
   }
@@ -646,7 +660,23 @@ async function applyRules(writeback) {
   }
 }
 
+function updateScheduleInfo(st) {
+  const infoEl = document.getElementById("meta-schedule-info");
+  if (!infoEl) return;
+  const intervalInput = document.getElementById("cfg-rules-interval");
+  const interval = st && st.interval_minutes !== undefined
+    ? Number(st.interval_minutes)
+    : Number(intervalInput ? intervalInput.value : 0);
+  if (interval > 0) {
+    const nextStr = st && st.next_run_at ? ` · next run: ${new Date(st.next_run_at).toLocaleString()}` : "";
+    infoEl.textContent = `Periodic schedule: Every ${interval} min${nextStr}`;
+  } else {
+    infoEl.textContent = "Periodic schedule: Disabled (0 min)";
+  }
+}
+
 function updateJobStatusBox(st) {
+  updateScheduleInfo(st);
   const box = document.getElementById("meta-job-box");
   const badge = document.getElementById("meta-job-badge");
   const cur = document.getElementById("meta-job-current");
@@ -713,8 +743,11 @@ async function refreshSummary() {
     document.getElementById("kpi-tags").textContent = (s.tags_count || 0).toLocaleString();
     document.getElementById("kpi-genres").textContent = (s.genres_count || 0).toLocaleString();
     document.getElementById("kpi-moods").textContent = (s.moods_count || 0).toLocaleString();
+    const kpiPub = document.getElementById("kpi-publishers");
+    if (kpiPub) kpiPub.textContent = (s.publishers_count || 0).toLocaleString();
     document.getElementById("kpi-rules").textContent = `${s.rules_enabled || 0} / ${s.rules_total || 0}`;
     document.getElementById("kpi-rated").textContent = (s.rated_series_count || 0).toLocaleString();
+    if (data.job_status) updateJobStatusBox(data.job_status);
   } catch (_) {}
 }
 
@@ -817,6 +850,7 @@ function switchTab(tabName) {
 document.addEventListener("DOMContentLoaded", () => {
   renderRulesTable();
   updateActionFieldVisibility();
+  updateScheduleInfo(window.INITIAL_JOB_STATUS || {});
   if (window.INITIAL_JOB_STATUS && window.INITIAL_JOB_STATUS.is_running) {
     startJobPolling();
   }

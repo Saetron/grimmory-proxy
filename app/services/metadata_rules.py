@@ -3,7 +3,7 @@ import copy
 import json
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from app.clients.grimmory import grimmory_client
@@ -17,6 +17,7 @@ from app.services.mapper import (
     extract_content_rating,
     extract_genres,
     extract_moods,
+    extract_publisher,
     extract_summary,
     extract_tags,
     parse_raw_json,
@@ -24,8 +25,8 @@ from app.services.mapper import (
 
 logger = logging.getLogger("grimmory_proxy.metadata_rules")
 
-VALID_TAXONOMY_FIELDS = ("author", "tag", "genre", "mood")
-VALID_FIELDS = ("author", "tag", "genre", "mood", "description")
+VALID_TAXONOMY_FIELDS = ("author", "tag", "genre", "mood", "publisher")
+VALID_FIELDS = ("author", "tag", "genre", "mood", "publisher", "description")
 DYNAMIC_AUTHOR_MATCH_TYPES = ("matches_book_authors", "matches_any_author")
 VALID_MATCH_TYPES = (
     "exact",
@@ -46,6 +47,7 @@ _FIELD_PLURAL = {
     "tag": "tags",
     "genre": "genres",
     "mood": "moods",
+    "publisher": "publishers",
 }
 
 
@@ -362,6 +364,14 @@ def build_grimmory_writeback_payload(
         if not new_desc:
             clear_flags["description"] = True
 
+    if before.get("publisher", "") != after.get("publisher", ""):
+        new_pub = after.get("publisher", "")
+        if new_pub:
+            payload_meta["publisher"] = new_pub
+        else:
+            payload_meta["publisher"] = ""
+            clear_flags["publisher"] = True
+
     if before.get("age_rating") != after.get("age_rating"):
         if after.get("age_rating") is not None:
             payload_meta["ageRating"] = after["age_rating"]
@@ -408,6 +418,11 @@ def merge_writeback_into_upstream(
             up_meta.pop("synopsis", None)
             for top_k in ("description", "summary", "synopsis"):
                 updated_up.pop(top_k, None)
+        elif k == "publisher":
+            up_meta.pop("publishers", None)
+            up_meta.pop("imprint", None)
+            for top_p in ("publisher", "publishers", "imprint"):
+                updated_up.pop(top_p, None)
     if writeback_clear_flags and writeback_clear_flags.get("ageRating"):
         up_meta.pop("ageRating", None)
         up_meta.pop("age_rating", None)
@@ -418,6 +433,10 @@ def merge_writeback_into_upstream(
         up_meta.pop("content_rating", None)
         updated_up.pop("contentRating", None)
         updated_up.pop("content_rating", None)
+    if writeback_clear_flags and writeback_clear_flags.get("publisher"):
+        for pub_k in ("publisher", "publishers", "imprint"):
+            up_meta.pop(pub_k, None)
+            updated_up.pop(pub_k, None)
     return updated_up
 
 
@@ -496,6 +515,7 @@ def evaluate_book_rules(
     before_tags = extract_tags(raw_book)
     before_genres = extract_genres(raw_book)
     before_moods = extract_moods(raw_book)
+    before_publisher = extract_publisher(raw_book)
     before_description = extract_summary(raw_book)
     before_age = extract_age_rating(raw_book)
     before_content = extract_content_rating(raw_book)
@@ -505,6 +525,7 @@ def evaluate_book_rules(
         "tag": list(before_tags),
         "genre": list(before_genres),
         "mood": list(before_moods),
+        "publisher": before_publisher,
         "description": before_description,
         "age_rating": before_age,
         "content_rating": before_content,
@@ -555,6 +576,39 @@ def evaluate_book_rules(
                 target_value,
                 dynamic_author_variants=dynamic_author_variants,
             )
+        elif source_field == "publisher":
+            if state["publisher"]:
+                orig_pub = state["publisher"]
+                matched, substituted = _match_and_substitute(
+                    orig_pub,
+                    match_type,
+                    pattern,
+                    compiled_re,
+                    target_value,
+                    dynamic_author_variants=dynamic_author_variants,
+                )
+                if matched:
+                    matched_this_rule = True
+                    if action == "alias":
+                        if substituted:
+                            state["publisher"] = substituted
+                    elif action == "remove":
+                        state["publisher"] = ""
+                    elif action in ("copy_to", "move_to"):
+                        if action == "move_to":
+                            state["publisher"] = ""
+                        val_to_push = substituted or orig_pub
+                        if target_field and val_to_push:
+                            if target_field == "author":
+                                state["author"].append({"name": val_to_push, "role": "writer"})
+                                state["author"] = _dedupe_authors(state["author"])
+                            elif target_field == "publisher":
+                                state["publisher"] = val_to_push
+                            else:
+                                state[target_field].append(val_to_push)
+                                state[target_field] = _dedupe_strings(state[target_field])
+                    elif action == "set_age_rating":
+                        pass
         elif source_field == "author":
             if match_type in DYNAMIC_AUTHOR_MATCH_TYPES:
                 continue
@@ -578,6 +632,8 @@ def evaluate_book_rules(
                     if target_field and substituted:
                         if target_field == "author":
                             new_authors.append({"name": substituted, "role": item.get("role", "writer")})
+                        elif target_field == "publisher":
+                            state["publisher"] = substituted
                         else:
                             state[target_field].append(substituted)
                 elif action == "set_age_rating":
@@ -585,7 +641,7 @@ def evaluate_book_rules(
 
             if matched_this_rule:
                 state["author"] = _dedupe_authors(new_authors)
-                if target_field and target_field != "author" and action in ("copy_to", "move_to"):
+                if target_field and target_field not in ("author", "publisher") and action in ("copy_to", "move_to"):
                     state[target_field] = _dedupe_strings(state[target_field])
         else:
             new_vals: List[str] = []
@@ -613,6 +669,8 @@ def evaluate_book_rules(
                     if target_field and substituted:
                         if target_field == "author":
                             state["author"].append({"name": substituted, "role": "writer"})
+                        elif target_field == "publisher":
+                            state["publisher"] = substituted
                         else:
                             state[target_field].append(substituted)
                 elif action == "set_age_rating":
@@ -623,7 +681,7 @@ def evaluate_book_rules(
                 if target_field and action in ("copy_to", "move_to"):
                     if target_field == "author":
                         state["author"] = _dedupe_authors(state["author"])
-                    else:
+                    elif target_field != "publisher":
                         state[target_field] = _dedupe_strings(state[target_field])
 
         if matched_this_rule:
@@ -652,6 +710,7 @@ def evaluate_book_rules(
         "tags": before_tags,
         "genres": before_genres,
         "moods": before_moods,
+        "publisher": before_publisher,
         "description": before_description,
         "age_rating": before_age,
         "content_rating": before_content,
@@ -661,6 +720,7 @@ def evaluate_book_rules(
         "tags": state["tag"],
         "genres": state["genre"],
         "moods": state["mood"],
+        "publisher": state["publisher"],
         "description": state["description"],
         "age_rating": state["age_rating"],
         "content_rating": state["content_rating"],
@@ -678,6 +738,12 @@ def evaluate_book_rules(
     meta["tags"] = list(after["tags"])
     meta["genres"] = list(after["genres"])
     meta["moods"] = list(after["moods"])
+    if after["publisher"]:
+        meta["publisher"] = after["publisher"]
+    else:
+        meta.pop("publisher", None)
+    meta.pop("publishers", None)
+    meta.pop("imprint", None)
     if after["description"] != before["description"]:
         meta["description"] = after["description"]
         for stale_desc_key in ("summary", "synopsis"):
@@ -701,8 +767,8 @@ def evaluate_book_rules(
         meta.pop(stale_meta_key, None)
     for stale_top_key in (
         "authors", "author", "tags", "tag", "keywords", "categories", "category",
-        "genres", "genre", "moods", "mood", "ageRating", "age_rating",
-        "contentRating", "content_rating",
+        "genres", "genre", "moods", "mood", "publisher", "publishers", "imprint",
+        "ageRating", "age_rating", "contentRating", "content_rating",
     ):
         transformed.pop(stale_top_key, None)
 
@@ -734,6 +800,7 @@ def _reaggregate_series_payload(
     agg_tags: List[str] = []
     agg_genres: List[str] = []
     agg_moods: List[str] = []
+    agg_publisher = ""
     agg_summary = ""
     max_age: Optional[int] = None
     max_content: Optional[str] = None
@@ -743,6 +810,10 @@ def _reaggregate_series_payload(
         agg_tags.extend(extract_tags(b_data))
         agg_genres.extend(extract_genres(b_data))
         agg_moods.extend(extract_moods(b_data))
+        if not agg_publisher:
+            b_pub = extract_publisher(b_data)
+            if b_pub:
+                agg_publisher = b_pub
         if not agg_summary:
             b_sum = extract_summary(b_data)
             if b_sum:
@@ -761,6 +832,7 @@ def _reaggregate_series_payload(
     s_raw["tags"] = _dedupe_strings(agg_tags)
     s_raw["genres"] = _dedupe_strings(agg_genres)
     s_raw["moods"] = _dedupe_strings(agg_moods)
+    s_raw["publisher"] = agg_publisher
     s_raw["summary"] = agg_summary
     if max_age is not None:
         s_raw["ageRating"] = max_age
@@ -781,6 +853,7 @@ class MetadataRuleService:
         self.db = db
         self._lock = asyncio.Lock()
         self._task: Optional[asyncio.Task] = None
+        self._schedule_event = asyncio.Event()
         self.status: Dict[str, Any] = {
             "is_running": False,
             "mode": "idle",
@@ -791,6 +864,7 @@ class MetadataRuleService:
             "error_count": 0,
             "current_book": "-",
             "last_run_at": None,
+            "next_run_at": None,
             "error_message": None,
             "logs": [],
         }
@@ -808,8 +882,59 @@ class MetadataRuleService:
     def get_status(self) -> Dict[str, Any]:
         snap = dict(self.status)
         snap["is_running"] = self.is_running or bool(self.status.get("is_running"))
+        snap["interval_minutes"] = max(0, int(settings.metadata_rules_interval_minutes or 0))
         snap["logs"] = list(self.status["logs"])
         return snap
+
+    def notify_schedule_changed(self) -> None:
+        """Wakes up the background interval scheduler so a changed interval takes effect immediately."""
+        self._schedule_event.set()
+
+    async def start_background_loop(self) -> None:
+        """Periodically executes enabled metadata rules according to METADATA_RULES_INTERVAL_MINUTES."""
+        while True:
+            try:
+                self._schedule_event.clear()
+                interval_minutes = max(0, int(settings.metadata_rules_interval_minutes or 0))
+                if interval_minutes <= 0:
+                    self.status["next_run_at"] = None
+                    await self._schedule_event.wait()
+                    continue
+
+                self.status["next_run_at"] = (
+                    datetime.now(timezone.utc) + timedelta(minutes=interval_minutes)
+                ).isoformat()
+                try:
+                    await asyncio.wait_for(self._schedule_event.wait(), timeout=interval_minutes * 60)
+                    # Woken early because schedule configuration changed
+                    continue
+                except asyncio.TimeoutError:
+                    pass
+
+                if max(0, int(settings.metadata_rules_interval_minutes or 0)) <= 0:
+                    continue
+                if self.is_running or self.status.get("is_running"):
+                    logger.info("Scheduled metadata rules run skipped: a rule job is already running")
+                    continue
+
+                enabled_rules = await self.db.get_metadata_rules(enabled_only=True)
+                if not enabled_rules:
+                    self._log("Scheduled metadata rules interval elapsed (no enabled rules; skipping).")
+                    continue
+
+                writeback = bool(settings.metadata_rules_writeback_enabled)
+                self._log(
+                    f"Scheduled metadata rules interval elapsed ({interval_minutes} min); "
+                    f"running (writeback={writeback})..."
+                )
+                await self.apply_all_rules(writeback=writeback, token=None)
+            except asyncio.CancelledError:
+                self.status["next_run_at"] = None
+                logger.info("Background metadata rules scheduler cancelled")
+                break
+            except Exception as exc:
+                logger.error(f"Error in background metadata rules scheduler: {exc}")
+                await asyncio.sleep(30)
 
     async def preview_rules(
         self,

@@ -8041,6 +8041,17 @@
               }
             ],
             "title": "Metadata Rules Writeback Enabled"
+          },
+          "metadata_rules_interval_minutes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Metadata Rules Interval Minutes"
           }
         },
         "type": "object",

@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added **Matches Book's Authors**, **Matches Any Catalog Author**, and a one-click **Strip Author Tags** action to `/metadata` (`app/templates/metadata.html`, `app/static/metadata.js`).
 - **Grimmory Content Rating Mapping**:
   - Extended `set_age_rating` metadata rules, DB schema (`metadata_rules.content_rating` migration), `MetadataRuleService`, `SyncService` series aggregation, and `/metadata` Admin UI so rules can map **Content Rating** (`EVERYONE`, `TEEN`, `MATURE`, `ADULT`, `EXPLICIT`) alongside or independently of numeric **Age Rating** (`0+`) with `max` / `overwrite` modes, preview diffs, and Grimmory `contentRating` writeback (`clearFlags` supported).
+- **Publisher Field Support in Taxonomy & Metadata Rules**:
+  - Added `publishers` and `book_publishers` normalized taxonomy tables (with automatic `publishers_table_backfilled_v1` backfill migration), Publisher KPI summary card, and **Publishers** tab in the `/metadata` Taxonomy Browser (`GET /admin/api/metadata/taxonomy?kind=publisher`).
+  - Added `publisher` as a source and target field in `MetadataRuleService` (`alias`, `remove`, `copy_to`, `move_to`, `set_age_rating`), series `publisher` re-aggregation, Preview diffs, and Grimmory `metadata.publisher` writeback (`clearFlags.publisher` supported).
+- **Scheduled Metadata Rule Execution Interval**:
+  - Added `metadata_rules_interval_minutes` (`0` = disabled) configuration setting (`app/config.py`), a `MetadataRuleService.start_background_loop()` scheduler started in FastAPI lifespan (`app/main.py`), and live schedule controls on `/metadata` and `/settings`.
 
 ### Fixed
 - **Metadata Rules Table Layout & Button Wrapping**:

@@ -40,6 +40,7 @@ CONFIG_FIELDS: List[str] = [
     "image_cache_disk_dir",
     "metadata_rules_enabled",
     "metadata_rules_writeback_enabled",
+    "metadata_rules_interval_minutes",
 ]
 
 
@@ -52,7 +53,10 @@ def _cast_setting_value(field_name: str, value: Any, current_val: Any) -> Any:
         return bool(value)
     if isinstance(current_val, int):
         try:
-            return int(value)
+            parsed_int = int(value)
+            if field_name == "metadata_rules_interval_minutes":
+                return max(0, parsed_int)
+            return parsed_int
         except (ValueError, TypeError):
             return current_val
     if isinstance(current_val, float):
@@ -153,7 +157,11 @@ class Settings(BaseSettings):
     )
     metadata_rules_writeback_enabled: bool = Field(
         default=False,
-        description="When enabled, write rule-modified authors, tags, genres, and moods back to Grimmory (default: false = proxy-side only)",
+        description="When enabled, write rule-modified authors, tags, genres, moods, publishers, descriptions, and age/content ratings back to Grimmory (default: false = proxy-side only)",
+    )
+    metadata_rules_interval_minutes: int = Field(
+        default=0,
+        description="Interval in minutes for automatic periodic execution of metadata rules (0 to disable)",
     )
 
     # Storage and paths

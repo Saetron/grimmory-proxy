@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1197,6 +1198,308 @@ async def test_content_rating_db_migration_sync_series_aggregation_and_writeback
             f"/admin/api/metadata/rules/{created['id']}",
             headers={"Authorization": "Bearer tok_meta_admin"},
         )
+
+
+@pytest.mark.asyncio
+async def test_publisher_rules_alias_remove_move_rating_and_writeback(tmp_path, monkeypatch):
+    from app.services.metadata_rules import merge_writeback_into_upstream
+
+    # Validate publisher as source_field and target_field
+    pub_alias_rule = validate_rule_payload({
+        "source_field": "publisher",
+        "match_type": "case_insensitive",
+        "match_pattern": "viz media llc",
+        "action": "alias",
+        "target_value": "VIZ Media",
+    })
+    assert pub_alias_rule["source_field"] == "publisher"
+
+    raw_book = {
+        "id": 960,
+        "metadata": {
+            "title": "Publisher Test Book",
+            "publisher": "Viz Media LLC",
+            "tags": ["imprint: Shonen Jump"],
+        },
+    }
+    rules = [
+        {**pub_alias_rule, "id": 1},
+        {
+            "id": 2,
+            "enabled": True,
+            "source_field": "publisher",
+            "match_type": "exact",
+            "match_pattern": "VIZ Media",
+            "action": "copy_to",
+            "target_field": "tag",
+        },
+        {
+            "id": 3,
+            "enabled": True,
+            "source_field": "publisher",
+            "match_type": "exact",
+            "match_pattern": "VIZ Media",
+            "action": "set_age_rating",
+            "age_rating": 13,
+            "content_rating": "TEEN",
+        },
+        {
+            "id": 4,
+            "enabled": True,
+            "source_field": "tag",
+            "match_type": "regex",
+            "match_pattern": r"^imprint:\s*(.+)$",
+            "action": "move_to",
+            "target_field": "publisher",
+            "target_value": r"\1",
+        },
+    ]
+    res = evaluate_book_rules(raw_book, library_id=1, rules=rules)
+    assert res["before"]["publisher"] == "Viz Media LLC"
+    assert res["after"]["publisher"] == "Shonen Jump"
+    assert res["after"]["tags"] == ["VIZ Media"]
+    assert res["after"]["age_rating"] == 13
+    assert res["after"]["content_rating"] == "TEEN"
+    assert res["transformed_raw"]["metadata"]["publisher"] == "Shonen Jump"
+    assert res["writeback_metadata"]["publisher"] == "Shonen Jump"
+
+    # Removing publisher clears it and sets clearFlags.publisher
+    rm_res = evaluate_book_rules(
+        {"id": 961, "metadata": {"title": "Remove Pub", "publisher": "BadPub", "imprint": "BadImprint"}},
+        library_id=1,
+        rules=[{
+            "id": 5,
+            "enabled": True,
+            "source_field": "publisher",
+            "match_type": "exact",
+            "match_pattern": "BadPub",
+            "action": "remove",
+        }],
+    )
+    assert rm_res["after"]["publisher"] == ""
+    assert rm_res["writeback_metadata"] == {"publisher": ""}
+    assert rm_res["writeback_clear_flags"] == {"publisher": True}
+    merged_up = merge_writeback_into_upstream(
+        {"id": 961, "publisher": "BadPub", "metadata": {"publisher": "BadPub", "imprint": "BadImprint"}},
+        rm_res["writeback_metadata"],
+        rm_res["writeback_clear_flags"],
+    )
+    assert "publisher" not in merged_up
+    assert "publisher" not in merged_up["metadata"]
+    assert "imprint" not in merged_up["metadata"]
+
+    # DB taxonomy tables + backfill + SyncService + writeback + Admin API taxonomy endpoint
+    db_file = tmp_path / "publishers_test.db"
+    db = Database(str(db_file))
+    await db.connect()
+
+    await db.create_metadata_rule({
+        "name": "Normalize Kodansha",
+        "source_field": "publisher",
+        "match_type": "case_insensitive",
+        "match_pattern": "kodansha usa",
+        "action": "alias",
+        "target_value": "Kodansha",
+    })
+
+    remote_books = [
+        {
+            "id": 970,
+            "libraryId": 1,
+            "addedOn": "2026-01-01T00:00:00Z",
+            "primaryFile": {"bookType": "CBZ", "fileName": "k1.cbz", "fileSizeKb": 100},
+            "metadata": {
+                "title": "K Book 1",
+                "seriesName": "K Series",
+                "seriesNumber": 1,
+                "pageCount": 50,
+                "publisher": "Kodansha USA",
+                "tags": ["action"],
+            },
+        }
+    ]
+    writeback_calls = []
+
+    async def fake_get_libraries():
+        return [{"id": 1, "name": "Manga", "paths": [{"path": "/manga"}]}]
+
+    async def fake_get_library_books(lib_id):
+        return [json.loads(json.dumps(b)) for b in remote_books]
+
+    async def fake_update_book_metadata(book_id, metadata, token=None, clear_flags=None):
+        writeback_calls.append({"book_id": book_id, "metadata": metadata, "clear_flags": clear_flags})
+        return {"id": book_id, "metadata": metadata}
+
+    monkeypatch.setattr(grimmory_client, "get_libraries", fake_get_libraries)
+    monkeypatch.setattr(grimmory_client, "get_library_books", fake_get_library_books)
+    monkeypatch.setattr(grimmory_client, "update_book_metadata", fake_update_book_metadata)
+    monkeypatch.setattr(settings, "metadata_rules_enabled", True)
+    monkeypatch.setattr(settings, "metadata_rules_writeback_enabled", True)
+
+    rule_svc = MetadataRuleService(db)
+    sync_svc = SyncService(db, PageCalculator(db), metadata_rule_service=rule_svc)
+    await sync_svc.sync_all_metadata()
+
+    assert len(writeback_calls) == 1
+    assert writeback_calls[0]["book_id"] == 970
+    assert writeback_calls[0]["metadata"] == {"publisher": "Kodansha"}
+
+    series_list, _ = await db.get_series_list(library_id=1)
+    assert json.loads(series_list[0]["raw_json"])["publisher"] == "Kodansha"
+
+    summary = await db.get_taxonomy_summary()
+    assert summary["publishers_count"] == 1
+    pub_items, pub_total = await db.get_taxonomy_items(kind="publisher", library_id=1)
+    assert pub_total == 1
+    assert pub_items == [{"name": "Kodansha", "count": 1}]
+
+    # Verify backfill flag & re-apply preserves series publisher
+    await rule_svc.apply_all_rules(writeback=False)
+    series_reapplied, _ = await db.get_series_list(library_id=1)
+    assert json.loads(series_reapplied[0]["raw_json"])["publisher"] == "Kodansha"
+
+    # Admin API taxonomy endpoint accepts kind=publisher
+    await app_db.connect()
+    await app_db.upsert_libraries([{"id": 1, "name": "Manga", "paths": [{"path": "/manga"}]}])
+    await app_db.upsert_series_batch([{
+        "id": "1-pub-series",
+        "library_id": 1,
+        "name": "Pub Series",
+        "slug": "pub-series",
+        "sort_title": "Pub Series",
+        "books_count": 1,
+        "raw_json": {"publisher": "Dark Horse"},
+    }])
+    await app_db.upsert_books_batch([{
+        "id": 971,
+        "series_id": "1-pub-series",
+        "library_id": 1,
+        "name": "DH Book",
+        "metadata": {"publisher": "Dark Horse"},
+        "raw_json": {"id": 971, "metadata": {"title": "DH Book", "publisher": "Dark Horse"}},
+    }])
+    await app_db.rebuild_taxonomy_tables(from_books_raw=False)
+
+    AuthService.cache_session(_admin_session())
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        tax_res = await client.get("/admin/api/metadata/taxonomy?kind=publisher", headers={"Authorization": "Bearer tok_meta_admin"})
+        assert tax_res.status_code == 200
+        assert any(item["name"] == "Dark Horse" for item in tax_res.json()["items"])
+
+
+@pytest.mark.asyncio
+async def test_metadata_rules_scheduled_interval_config_and_loop(tmp_path, monkeypatch):
+    orig_interval = settings.metadata_rules_interval_minutes
+    orig_writeback = settings.metadata_rules_writeback_enabled
+    orig_enabled = settings.metadata_rules_enabled
+
+    await app_db.connect()
+    AuthService.cache_session(_admin_session())
+    transport = ASGITransport(app=app)
+
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            bad = await client.post(
+                "/admin/api/metadata/config",
+                headers={"Authorization": "Bearer tok_meta_admin"},
+                json={"metadata_rules_interval_minutes": -5},
+            )
+            assert bad.status_code == 400
+
+            good = await client.post(
+                "/admin/api/metadata/config",
+                headers={"Authorization": "Bearer tok_meta_admin"},
+                json={"metadata_rules_interval_minutes": 15, "metadata_rules_writeback_enabled": False},
+            )
+            assert good.status_code == 200
+            body = good.json()
+            assert body["config"]["metadata_rules_interval_minutes"] == 15
+            assert body["job_status"]["interval_minutes"] == 15
+
+            reset_res = await client.post(
+                "/admin/api/metadata/config",
+                headers={"Authorization": "Bearer tok_meta_admin"},
+                json={"metadata_rules_interval_minutes": 0},
+            )
+            assert reset_res.status_code == 200
+            assert reset_res.json()["config"]["metadata_rules_interval_minutes"] == 0
+
+        # Background loop scheduling & execution test
+        db = Database(str(tmp_path / "sched.db"))
+        await db.connect()
+        svc = MetadataRuleService(db)
+
+        apply_calls = []
+        tick_event = asyncio.Event()
+
+        async def fake_apply_all_rules(writeback=False, token=None):
+            apply_calls.append({"writeback": writeback, "token": token})
+            tick_event.set()
+            return {"status": "completed"}
+
+        monkeypatch.setattr(svc, "apply_all_rules", fake_apply_all_rules)
+
+        # Simulate timeout on wait_for once enabled, otherwise block on event wait
+        import app.services.metadata_rules as mr_mod
+        real_wait_for = mr_mod.asyncio.wait_for
+        trigger_timeout = False
+
+        async def fake_wait_for(aw, timeout):
+            nonlocal trigger_timeout
+            if trigger_timeout and timeout >= 60:
+                trigger_timeout = False
+                # Close coroutine to avoid unawaited coroutine warning before raising TimeoutError
+                aw.close()
+                raise asyncio.TimeoutError()
+            return await real_wait_for(aw, timeout=timeout)
+
+        monkeypatch.setattr(mr_mod.asyncio, "wait_for", fake_wait_for)
+
+        settings.metadata_rules_interval_minutes = 0
+        settings.metadata_rules_writeback_enabled = True
+        loop_task = asyncio.create_task(svc.start_background_loop())
+        try:
+            await asyncio.sleep(0.02)
+            assert svc.get_status()["next_run_at"] is None
+            assert len(apply_calls) == 0
+
+            # Enable schedule with no rules -> interval tick skips cleanly
+            trigger_timeout = True
+            settings.metadata_rules_interval_minutes = 10
+            svc.notify_schedule_changed()
+            await asyncio.sleep(0.05)
+            assert len(apply_calls) == 0
+            assert svc.get_status()["interval_minutes"] == 10
+            assert svc.get_status()["next_run_at"] is not None
+
+            # Add an enabled rule and fire interval tick -> invokes apply_all_rules with writeback=True, token=None
+            await db.create_metadata_rule({
+                "name": "Sched Rule",
+                "source_field": "tag",
+                "match_type": "exact",
+                "match_pattern": "foo",
+                "action": "remove",
+            })
+            trigger_timeout = True
+            svc.notify_schedule_changed()
+            await real_wait_for(tick_event.wait(), timeout=2.0)
+
+            assert len(apply_calls) == 1
+            assert apply_calls[0] == {"writeback": True, "token": None}
+        finally:
+            loop_task.cancel()
+            try:
+                await loop_task
+            except asyncio.CancelledError:
+                pass
+    finally:
+        settings.save_config_file({
+            "metadata_rules_interval_minutes": orig_interval,
+            "metadata_rules_writeback_enabled": orig_writeback,
+            "metadata_rules_enabled": orig_enabled,
+        })
+
 
 
 

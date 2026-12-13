@@ -191,7 +191,13 @@
             <option value="false" {% if not settings.metadata_rules_writeback_enabled %}selected{% endif %}>Proxy-Side Only (Recommended — never modifies Grimmory)</option>
             <option value="true" {% if settings.metadata_rules_writeback_enabled %}selected{% endif %}>Sync Changes Back to Grimmory</option>
           </select>
-          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Controls whether rule edits to authors, tags, genres (categories), moods, descriptions, and age ratings are written back upstream.</span>
+          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Controls whether rule edits to authors, tags, genres (categories), moods, publishers, descriptions, and age/content ratings are written back upstream.</span>
+        </div>
+
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="metadata_rules_interval_minutes">Scheduled Metadata Rules Interval (Minutes)</label>
+          <input type="number" id="metadata_rules_interval_minutes" name="metadata_rules_interval_minutes" class="form-control" value="{{ settings.metadata_rules_interval_minutes }}" min="0">
+          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Periodic interval to re-apply enabled metadata rules automatically (0 to disable).</span>
         </div>
       </div>
     </div>
