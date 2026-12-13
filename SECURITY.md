@@ -6,8 +6,8 @@ Only the latest release branch of **grimmory-proxy** actively receives security 
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.12.x  | :white_check_mark: |
-| < 1.12  | :x:                |
+| 1.14.x  | :white_check_mark: |
+| < 1.14  | :x:                |
 
 ---
 

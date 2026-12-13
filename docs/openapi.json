@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "grimmory-proxy API",
-    "description": "Komga-compatible API proxy translating to Grimmory backend with automatic novel/CBZ page counting and admin dashboard",
-    "version": "1.13.0"
+    "description": "Complete Komga v1.12.0 and Admin WebUI API specification for grimmory-proxy.",
+    "version": "1.14.0"
   },
   "paths": {
     "/actuator/info": {
@@ -5260,17 +5260,64 @@
         ],
         "summary": "Get Age Ratings V1",
         "operationId": "get_age_ratings_v1_api_v1_age_ratings_get",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Library Id"
+            }
+          },
+          {
+            "name": "collection_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Collection Id"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
+                  "type": "array",
                   "items": {
                     "type": "string"
                   },
-                  "type": "array",
                   "title": "Response Get Age Ratings V1 Api V1 Age Ratings Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -5286,6 +5333,44 @@
         "summary": "Get Age Ratings V2",
         "operationId": "get_age_ratings_v2_api_v2_age_ratings_get",
         "parameters": [
+          {
+            "name": "library_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Library Id"
+            }
+          },
+          {
+            "name": "collection_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Collection Id"
+            }
+          },
           {
             "name": "unpaged",
             "in": "query",
@@ -6585,6 +6670,478 @@
           }
         }
       }
+    },
+    "/admin/api/metadata/summary": {
+      "get": {
+        "tags": [
+          "Admin Metadata"
+        ],
+        "summary": "Get Metadata Summary",
+        "operationId": "get_metadata_summary_admin_api_metadata_summary_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Metadata Summary Admin Api Metadata Summary Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/metadata/config": {
+      "post": {
+        "tags": [
+          "Admin Metadata"
+        ],
+        "summary": "Update Metadata Config",
+        "operationId": "update_metadata_config_admin_api_metadata_config_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MetadataConfigRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Update Metadata Config Admin Api Metadata Config Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/metadata/taxonomy": {
+      "get": {
+        "tags": [
+          "Admin Metadata"
+        ],
+        "summary": "Get Taxonomy Items",
+        "operationId": "get_taxonomy_items_admin_api_metadata_taxonomy_get",
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "tag",
+              "title": "Kind"
+            }
+          },
+          {
+            "name": "library_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Library Id"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "count_desc",
+              "title": "Sort"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Page"
+            }
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Size"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Taxonomy Items Admin Api Metadata Taxonomy Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/metadata/rules": {
+      "get": {
+        "tags": [
+          "Admin Metadata"
+        ],
+        "summary": "List Metadata Rules",
+        "operationId": "list_metadata_rules_admin_api_metadata_rules_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response List Metadata Rules Admin Api Metadata Rules Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Admin Metadata"
+        ],
+        "summary": "Create Metadata Rule",
+        "operationId": "create_metadata_rule_admin_api_metadata_rules_post",
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Create Metadata Rule Admin Api Metadata Rules Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/metadata/rules/{rule_id}": {
+      "put": {
+        "tags": [
+          "Admin Metadata"
+        ],
+        "summary": "Update Metadata Rule",
+        "operationId": "update_metadata_rule_admin_api_metadata_rules__rule_id__put",
+        "parameters": [
+          {
+            "name": "rule_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Rule Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Update Metadata Rule Admin Api Metadata Rules  Rule Id  Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Admin Metadata"
+        ],
+        "summary": "Delete Metadata Rule",
+        "operationId": "delete_metadata_rule_admin_api_metadata_rules__rule_id__delete",
+        "parameters": [
+          {
+            "name": "rule_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Rule Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Metadata Rule Admin Api Metadata Rules  Rule Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/metadata/rules/reorder": {
+      "post": {
+        "tags": [
+          "Admin Metadata"
+        ],
+        "summary": "Reorder Metadata Rules",
+        "operationId": "reorder_metadata_rules_admin_api_metadata_rules_reorder_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MetadataRuleReorderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Reorder Metadata Rules Admin Api Metadata Rules Reorder Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/metadata/rules/preview": {
+      "post": {
+        "tags": [
+          "Admin Metadata"
+        ],
+        "summary": "Preview Metadata Rules",
+        "operationId": "preview_metadata_rules_admin_api_metadata_rules_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MetadataRulePreviewRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Preview Metadata Rules Admin Api Metadata Rules Preview Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/metadata/rules/apply": {
+      "post": {
+        "tags": [
+          "Admin Metadata"
+        ],
+        "summary": "Apply Metadata Rules",
+        "operationId": "apply_metadata_rules_admin_api_metadata_rules_apply_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MetadataRuleApplyRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Apply Metadata Rules Admin Api Metadata Rules Apply Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/metadata/status": {
+      "get": {
+        "tags": [
+          "Admin Metadata"
+        ],
+        "summary": "Get Metadata Job Status",
+        "operationId": "get_metadata_job_status_admin_api_metadata_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Metadata Job Status Admin Api Metadata Status Get"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -7460,6 +8017,97 @@
         },
         "type": "object",
         "title": "MediaDto"
+      },
+      "MetadataConfigRequest": {
+        "properties": {
+          "metadata_rules_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Metadata Rules Enabled"
+          },
+          "metadata_rules_writeback_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Metadata Rules Writeback Enabled"
+          }
+        },
+        "type": "object",
+        "title": "MetadataConfigRequest"
+      },
+      "MetadataRuleApplyRequest": {
+        "properties": {
+          "writeback": {
+            "type": "boolean",
+            "title": "Writeback",
+            "default": false
+          },
+          "confirm_writeback": {
+            "type": "boolean",
+            "title": "Confirm Writeback",
+            "default": false
+          },
+          "sync": {
+            "type": "boolean",
+            "title": "Sync",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "MetadataRuleApplyRequest"
+      },
+      "MetadataRulePreviewRequest": {
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "title": "Limit",
+            "default": 50
+          },
+          "rules": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rules"
+          }
+        },
+        "type": "object",
+        "title": "MetadataRulePreviewRequest"
+      },
+      "MetadataRuleReorderRequest": {
+        "properties": {
+          "rule_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Rule Ids"
+          }
+        },
+        "type": "object",
+        "required": [
+          "rule_ids"
+        ],
+        "title": "MetadataRuleReorderRequest"
       },
       "OAuth2ClientDto": {
         "properties": {

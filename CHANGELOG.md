@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-13
+
+### Added
+- **Taxonomy Tables, Metadata Rules Engine & Optional Grimmory Writeback**:
+  - Added normalized SQLite taxonomy summary and book-link tables (`tags`, `genres`, `moods`, `book_authors`, `book_tags`, `book_genres`, `book_moods`), `metadata_rules` storage, `upstream_raw_json` snapshots for non-destructive local re-application, and `age_rating` columns on `books` and `series` with automatic startup backfill.
+  - Added `MetadataRuleService` (`app/services/metadata_rules.py`) supporting user-ordered rule evaluation (`alias`/`regex` with capture groups, `remove`, `copy_to`, `move_to`, `set_age_rating` with `max`/`overwrite` modes, line-by-line `description` removal/rewriting/age-rating matching, per-library scoping, and `stop_on_match`) integrated into `SyncService.sync_all_metadata`.
+  - Added `METADATA_RULES_ENABLED` and `METADATA_RULES_WRITEBACK_ENABLED` settings (defaulting to proxy-side only) with optional Grimmory writeback via `GrimmoryClient.update_book_metadata` (`replaceMode=REPLACE_WHEN_PROVIDED` + `clearFlags`).
+  - Wired `GET /api/v1/age-ratings`, `GET /api/v2/age-ratings`, and `ageRating` filtering on `/api/v1/series`, `/api/v1/series/list`, and alphabetical-group endpoints.
+  - Added full Admin WebUI at `/metadata` (`/admin/metadata`) with a Taxonomy Browser (`Authors`, `Tags`, `Genres`, `Moods`), drag-and-drop / arrow rule reordering, dry-run diff preview, proxy-only vs. Grimmory writeback controls, and live progress tracking.
+
 ### Dependencies
 - Merged open Dependabot PRs updating `fastapi` (`>=0.166.0`), `uvicorn` (`>=0.56.0`), `pydantic` (`>=2.14.4`), `pydantic-settings` (`>=2.16.4`), `httpx` (`>=0.29.0`), `pypdf` (`>=7.3.1`), `python-multipart` (`>=0.0.34`), `pytest-asyncio` (`>=1.5.0`), and `zensical` (`>=0.1.6`).
 
@@ -456,6 +466,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+[1.14.0]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.0
 [1.13.0]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.13.0
 [1.12.2]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.12.2
 [1.12.1]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.12.1
