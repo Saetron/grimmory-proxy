@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.2] - 2026-12-13
+
+### Added
+- **Automatic Removal of Author Names from Tags**:
+  - Added dynamic author match types (`matches_book_authors` and `matches_any_author`) to `MetadataRuleService` (`app/services/metadata_rules.py`) and `SyncService`, matching case-insensitively across whitespace, `"Last, First"` ↔ `"First Last"` ordering, and common prefixes (`author:`, `artist:`, `writer:`, `creator:`, `by:`).
+  - Added **Matches Book's Authors**, **Matches Any Catalog Author**, and a one-click **Strip Author Tags** action to `/metadata` (`app/templates/metadata.html`, `app/static/metadata.js`).
+
 ## [1.14.1] - 2026-12-13
 
 ### Fixed
@@ -473,6 +480,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+[1.14.2]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.2
 [1.14.1]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.1
 [1.14.0]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.0
 [1.13.0]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.13.0
