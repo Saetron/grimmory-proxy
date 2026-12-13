@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.3] - 2026-12-14
+
+### Added
+- **Conditional Metadata Rules (`add_to`, `remove_from`, `not_exists`)**:
+  - Added conditional actions `add_to` (*If Matched → Add Value(s) to Field*) and `remove_from` (*If Matched → Remove Value(s) from Field*) supporting comma-separated multi-value additions/removals, same-field additions, description-triggered conditionals, and non-destructive matching.
+  - Added `not_exists` (*Does Not Exist / Missing*) match type to trigger conditional rules (`add_to`, `remove_from`, `set_age_rating`) when a specific value is absent or a field is empty (`*`), plus a `+ Add` quick-rule button in `/metadata` Taxonomy Browser.
+
+### Changed
+- **Admin UI Consistency & Docs Setup**:
+  - Added a **Metadata Rules** log stream tab to `/logs` (`GET /admin/api/logs`, `POST /admin/api/logs/clear`), compacted the 6-card KPI grid and truncated oversized action pills cleanly on `/metadata`, and aligned `docs/configuration.md`, `docs/endpoints.md`, `README.md`, and `docker-compose.stack.example.yml` with the latest metadata rule settings and endpoints.
+
+### Performance
+- **Compiled Rule Evaluation & Diff-Only Persistence**:
+  - Precompiled active rules into immutable `CompiledRule` objects (`compile_rules`) once per batch across `MetadataRuleService.preview_rules`, `apply_all_rules`, and `SyncService`, eliminated redundant upstream JSON parsing, avoided unnecessary SQLite writes and taxonomy rebuilds when no book or series rows changed, consolidated duplicate `pick_higher_content_rating` and `_extract_library_id` helpers, and deduplicated startup taxonomy backfills.
+
 ## [1.14.2] - 2026-12-13
 
 ### Added
@@ -491,6 +506,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+[1.14.3]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.3
 [1.14.2]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.2
 [1.14.1]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.1
 [1.14.0]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.0
