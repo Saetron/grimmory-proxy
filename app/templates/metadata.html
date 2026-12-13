@@ -133,7 +133,10 @@
               Rules evaluate strictly top-to-bottom. Put age-rating rules above tag removals when tagging drives ratings. Drag rows or use arrows to reorder.
             </p>
           </div>
-          <button type="button" id="btn-new-rule" class="btn btn-sm btn-secondary">+ New Rule</button>
+          <div style="display: flex; gap: 0.45rem; flex-wrap: wrap;">
+            <button type="button" id="btn-quick-remove-author-tags" class="btn btn-sm btn-ghost" title="Pre-fill rule to strip author names from tags">Strip Author Tags</button>
+            <button type="button" id="btn-new-rule" class="btn btn-sm btn-secondary">+ New Rule</button>
+          </div>
         </div>
 
         <div class="table-responsive" style="overflow-x: auto;">
@@ -185,14 +188,20 @@
                 <option value="exact">Case-Sensitive Exact</option>
                 <option value="contains">Contains Substring</option>
                 <option value="regex">Regex (supports \1 groups)</option>
+                <option value="matches_book_authors">Matches Book's Authors</option>
+                <option value="matches_any_author">Matches Any Catalog Author</option>
               </select>
             </div>
           </div>
 
-          <div class="form-group">
+          <div id="group-match-pattern" class="form-group">
             <label for="rule-match-pattern">Match Pattern</label>
             <input type="text" id="rule-match-pattern" class="form-control" required placeholder="e.g. nsfw or ^Sci[- ]?Fi$">
             <span id="hint-match-pattern" style="font-size: 0.74rem; color: var(--color-text-muted);"></span>
+          </div>
+
+          <div id="group-dynamic-author-hint" class="form-group" style="display: none; padding: 0.65rem 0.8rem; border-radius: var(--radius-sm); background: rgba(249, 115, 22, 0.08); border: 1px solid rgba(249, 115, 22, 0.25);">
+            <span id="dynamic-author-hint-text" style="font-size: 0.78rem; color: var(--color-text-secondary);"></span>
           </div>
 
           <div class="form-group">

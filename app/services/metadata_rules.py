@@ -4,7 +4,7 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from app.clients.grimmory import grimmory_client
 from app.config import settings
@@ -23,9 +23,20 @@ logger = logging.getLogger("grimmory_proxy.metadata_rules")
 
 VALID_TAXONOMY_FIELDS = ("author", "tag", "genre", "mood")
 VALID_FIELDS = ("author", "tag", "genre", "mood", "description")
-VALID_MATCH_TYPES = ("exact", "case_insensitive", "contains", "regex")
+DYNAMIC_AUTHOR_MATCH_TYPES = ("matches_book_authors", "matches_any_author")
+VALID_MATCH_TYPES = (
+    "exact",
+    "case_insensitive",
+    "contains",
+    "regex",
+    "matches_book_authors",
+    "matches_any_author",
+)
 VALID_ACTIONS = ("alias", "remove", "copy_to", "move_to", "set_age_rating")
 VALID_AGE_RATING_MODES = ("max", "overwrite")
+
+_AUTHOR_PREFIX_RE = re.compile(r"^(?:author|artist|writer|creator|by)\s*:\s*", re.IGNORECASE)
+_WHITESPACE_RE = re.compile(r"\s+")
 
 _FIELD_PLURAL = {
     "author": "authors",
@@ -69,7 +80,10 @@ def validate_rule_payload(data: Dict[str, Any], partial: bool = False) -> Dict[s
     if not partial or "match_pattern" in data:
         mp = str(data.get("match_pattern") or "").strip()
         if not mp:
-            raise ValueError("match_pattern cannot be empty")
+            if cleaned.get("match_type") in DYNAMIC_AUTHOR_MATCH_TYPES:
+                mp = "*"
+            else:
+                raise ValueError("match_pattern cannot be empty")
         cleaned["match_pattern"] = mp
 
     if not partial or "action" in data:
@@ -135,6 +149,8 @@ def validate_rule_payload(data: Dict[str, Any], partial: bool = False) -> Dict[s
     # Cross-field validation when action/match_type are present
     effective_mt = cleaned.get("match_type")
     effective_mp = cleaned.get("match_pattern")
+    if effective_mt in DYNAMIC_AUTHOR_MATCH_TYPES and cleaned.get("source_field") == "author":
+        raise ValueError("Dynamic author match types cannot be used when source_field is 'author'")
     if effective_mt == "regex" and effective_mp is not None:
         try:
             re.compile(effective_mp, re.IGNORECASE)
@@ -171,14 +187,67 @@ def _compile_rule_regex(rule: Dict[str, Any]) -> Optional[re.Pattern]:
         return None
 
 
+def _normalize_author_variants(name: str) -> Set[str]:
+    raw = str(name or "").strip()
+    if not raw:
+        return set()
+    stripped = _AUTHOR_PREFIX_RE.sub("", raw).strip()
+    variants: Set[str] = set()
+    for candidate in (raw, stripped):
+        norm = _WHITESPACE_RE.sub(" ", candidate).strip().lower()
+        if not norm:
+            continue
+        variants.add(norm)
+        if "," in norm:
+            parts = [p.strip() for p in norm.split(",")]
+            if len(parts) == 2 and parts[0] and parts[1]:
+                variants.add(f"{parts[1]} {parts[0]}")
+    return variants
+
+
+def build_author_variant_set(names: Iterable[str]) -> Set[str]:
+    """Builds a normalized set of author name variants (case/whitespace/Last, First/prefixes)."""
+    variants: Set[str] = set()
+    for n in names:
+        variants.update(_normalize_author_variants(n))
+    return variants
+
+
+def _value_matches_author_set(value: str, author_variants: Set[str]) -> bool:
+    if not author_variants or not value:
+        return False
+    return bool(_normalize_author_variants(value) & author_variants)
+
+
+def build_catalog_author_variants_by_lib(
+    books_iter: Iterable[Tuple[int, Dict[str, Any]]],
+) -> Dict[Optional[int], Set[str]]:
+    """
+    Precomputes normalized author variant sets globally (key `None`) and per `library_id`
+    from an iterable of `(library_id, raw_book_dict)` tuples.
+    """
+    by_lib: Dict[Optional[int], Set[str]] = {None: set()}
+    for lib_id, raw_book in books_iter:
+        names = [a["name"] for a in extract_authors_data(raw_book) if a.get("name")]
+        if not names:
+            continue
+        variants = build_author_variant_set(names)
+        by_lib[None].update(variants)
+        by_lib.setdefault(int(lib_id), set()).update(variants)
+    return by_lib
+
+
 def _match_and_substitute(
     value: str,
     match_type: str,
     pattern: str,
     compiled_re: Optional[re.Pattern],
     target_value: Optional[str],
+    dynamic_author_variants: Optional[Set[str]] = None,
 ) -> Tuple[bool, str]:
-    if match_type == "exact":
+    if match_type in DYNAMIC_AUTHOR_MATCH_TYPES:
+        matched = bool(dynamic_author_variants and _value_matches_author_set(value, dynamic_author_variants))
+    elif match_type == "exact":
         matched = value == pattern
     elif match_type == "contains":
         matched = pattern.lower() in value.lower()
@@ -328,6 +397,7 @@ def _evaluate_description_rule(
     compiled_re: Optional[re.Pattern],
     action: str,
     target_value: Optional[str],
+    dynamic_author_variants: Optional[Set[str]] = None,
 ) -> Tuple[bool, str]:
     """Evaluates a single rule line-by-line against a book description."""
     if not description:
@@ -340,7 +410,9 @@ def _evaluate_description_rule(
     pat_lower = pattern.lower()
 
     for line in lines:
-        if match_type == "exact":
+        if match_type in DYNAMIC_AUTHOR_MATCH_TYPES:
+            matched = bool(dynamic_author_variants and _value_matches_author_set(line, dynamic_author_variants))
+        elif match_type == "exact":
             matched = line.strip() == pattern
         elif match_type == "contains":
             matched = pat_lower in line.lower()
@@ -382,6 +454,8 @@ def evaluate_book_rules(
     raw_book: Dict[str, Any],
     library_id: int,
     rules: List[Dict[str, Any]],
+    catalog_author_variants: Optional[Set[str]] = None,
+    catalog_authors_by_lib: Optional[Dict[Optional[int], Set[str]]] = None,
 ) -> Dict[str, Any]:
     """
     Evaluates ordered metadata rules against a single book's raw metadata dictionary.
@@ -419,8 +493,22 @@ def evaluate_book_rules(
         target_value = rule.get("target_value")
         compiled_re = _compile_rule_regex(rule)
 
-        if source_field not in VALID_FIELDS or not pattern:
+        if source_field not in VALID_FIELDS or (not pattern and match_type not in DYNAMIC_AUTHOR_MATCH_TYPES):
             continue
+
+        dynamic_author_variants: Optional[Set[str]] = None
+        if match_type == "matches_book_authors":
+            author_names = [a["name"] for a in before_authors] + [a["name"] for a in state["author"]]
+            dynamic_author_variants = build_author_variant_set(author_names)
+        elif match_type == "matches_any_author":
+            if catalog_authors_by_lib is not None:
+                scope_key = int(rule_lib) if rule_lib is not None else None
+                dynamic_author_variants = catalog_authors_by_lib.get(scope_key, set())
+            elif catalog_author_variants is not None:
+                dynamic_author_variants = catalog_author_variants
+            else:
+                author_names = [a["name"] for a in before_authors] + [a["name"] for a in state["author"]]
+                dynamic_author_variants = build_author_variant_set(author_names)
 
         matched_this_rule = False
 
@@ -432,8 +520,11 @@ def evaluate_book_rules(
                 compiled_re,
                 action,
                 target_value,
+                dynamic_author_variants=dynamic_author_variants,
             )
         elif source_field == "author":
+            if match_type in DYNAMIC_AUTHOR_MATCH_TYPES:
+                continue
             new_authors: List[Dict[str, str]] = []
             for item in state["author"]:
                 matched, substituted = _match_and_substitute(
@@ -467,7 +558,12 @@ def evaluate_book_rules(
             new_vals: List[str] = []
             for val in state[source_field]:
                 matched, substituted = _match_and_substitute(
-                    val, match_type, pattern, compiled_re, target_value
+                    val,
+                    match_type,
+                    pattern,
+                    compiled_re,
+                    target_value,
+                    dynamic_author_variants=dynamic_author_variants,
                 )
                 if not matched:
                     new_vals.append(val)
@@ -662,15 +758,36 @@ class MetadataRuleService:
         rules = rules_override if rules_override is not None else await self.db.get_metadata_rules(enabled_only=True)
         books = await self.db.get_all_active_books_for_rules()
 
+        needs_catalog_authors = any(
+            r.get("enabled", True) and str(r.get("match_type") or "").lower() == "matches_any_author"
+            for r in rules
+        )
+        parsed_books = [
+            (
+                row,
+                int(row.get("library_id") or 1),
+                parse_raw_json(row.get("upstream_raw_json")) or parse_raw_json(row.get("raw_json")),
+            )
+            for row in books
+        ]
+        catalog_authors_by_lib = (
+            build_catalog_author_variants_by_lib((lib_id, src) for _, lib_id, src in parsed_books)
+            if needs_catalog_authors
+            else None
+        )
+
         affected_books = 0
         writeback_eligible = 0
         changes_by_rule: Dict[int, int] = {}
         sample_diffs: List[Dict[str, Any]] = []
 
-        for row in books:
-            source_raw = parse_raw_json(row.get("upstream_raw_json")) or parse_raw_json(row.get("raw_json"))
-            lib_id = int(row.get("library_id") or 1)
-            res = evaluate_book_rules(source_raw, lib_id, rules)
+        for row, lib_id, source_raw in parsed_books:
+            res = evaluate_book_rules(
+                source_raw,
+                lib_id,
+                rules,
+                catalog_authors_by_lib=catalog_authors_by_lib,
+            )
 
             for rid in res["matched_rule_ids"]:
                 changes_by_rule[rid] = changes_by_rule.get(rid, 0) + 1
@@ -765,6 +882,22 @@ class MetadataRuleService:
                 books = await self.db.get_all_active_books_for_rules()
                 self.status["total_books"] = len(books)
 
+                needs_catalog_authors = any(
+                    r.get("enabled", True) and str(r.get("match_type") or "").lower() == "matches_any_author"
+                    for r in rules
+                )
+                catalog_authors_by_lib = (
+                    build_catalog_author_variants_by_lib(
+                        (
+                            int(r.get("library_id") or 1),
+                            parse_raw_json(r.get("upstream_raw_json")) or parse_raw_json(r.get("raw_json")),
+                        )
+                        for r in books
+                    )
+                    if needs_catalog_authors
+                    else None
+                )
+
                 book_updates: List[Tuple[str, str, Optional[int], int]] = []
                 series_books_map: Dict[str, Tuple[Optional[str], List[Dict[str, Any]]]] = {}
                 writeback_queue: List[Tuple[int, Dict[str, Any], Dict[str, bool], Dict[str, Any]]] = []
@@ -779,7 +912,12 @@ class MetadataRuleService:
 
                     upstream_str = row.get("upstream_raw_json") or row.get("raw_json") or "{}"
                     upstream_dict = parse_raw_json(upstream_str)
-                    res = evaluate_book_rules(upstream_dict, lib_id, rules)
+                    res = evaluate_book_rules(
+                        upstream_dict,
+                        lib_id,
+                        rules,
+                        catalog_authors_by_lib=catalog_authors_by_lib,
+                    )
 
                     if res["changed"]:
                         modified_count += 1

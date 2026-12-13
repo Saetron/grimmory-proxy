@@ -718,3 +718,204 @@ async def test_grimmory_categories_map_to_genres_and_writeback_categories_and_ag
     assert empty_res["writeback_metadata"] == {"categories": []}
     assert empty_res["writeback_clear_flags"] == {"categories": True}
 
+
+def test_remove_author_names_from_tags_book_authors_and_variants():
+    # Dynamic author match types cannot target source_field='author'
+    with pytest.raises(ValueError):
+        validate_rule_payload({
+            "source_field": "author",
+            "match_type": "matches_book_authors",
+            "action": "remove",
+        })
+    with pytest.raises(ValueError):
+        validate_rule_payload({
+            "source_field": "author",
+            "match_type": "matches_any_author",
+            "action": "remove",
+        })
+
+    # match_pattern can be omitted for dynamic author match types
+    valid_rule = validate_rule_payload({
+        "name": "Strip author tags",
+        "source_field": "tag",
+        "match_type": "matches_book_authors",
+        "action": "remove",
+    })
+    assert valid_rule["match_pattern"] == "*"
+
+    raw_book = {
+        "id": 801,
+        "metadata": {
+            "title": "Author Tag Test",
+            "authors": [
+                {"name": "Oda, Eiichiro", "role": "writer"},
+                {"name": "Takeshi Maekawa", "role": "assistant"},
+            ],
+            "tags": [
+                "Eiichiro Oda",
+                "oda, eiichiro",
+                "author: Eiichiro Oda",
+                "artist: Takeshi Maekawa",
+                "by: Maekawa, Takeshi",
+                "Pirates",
+                "Shonen",
+            ],
+        },
+    }
+
+    # Also verify running after an earlier author-alias rule works against both pre- and post-alias names
+    rules = [
+        {
+            "id": 1,
+            "enabled": True,
+            "source_field": "author",
+            "match_type": "case_insensitive",
+            "match_pattern": "Oda, Eiichiro",
+            "action": "alias",
+            "target_value": "Eiichiro Oda",
+        },
+        {
+            "id": 2,
+            "enabled": True,
+            "source_field": "tag",
+            "match_type": "matches_book_authors",
+            "match_pattern": "*",
+            "action": "remove",
+        },
+    ]
+    res = evaluate_book_rules(raw_book, library_id=1, rules=rules)
+    assert res["after"]["authors"] == [
+        {"name": "Eiichiro Oda", "role": "writer"},
+        {"name": "Takeshi Maekawa", "role": "assistant"},
+    ]
+    assert res["after"]["tags"] == ["Pirates", "Shonen"]
+
+
+@pytest.mark.asyncio
+async def test_remove_author_names_from_tags_catalog_wide_and_writeback(tmp_path, monkeypatch):
+    db_file = tmp_path / "author_tags.db"
+    db = Database(str(db_file))
+    await db.connect()
+
+    # Create catalog-wide rule scoped to library 1
+    rule = await db.create_metadata_rule({
+        "name": "Strip Any Catalog Author From Tags",
+        "source_field": "tag",
+        "match_type": "matches_any_author",
+        "match_pattern": "*",
+        "action": "remove",
+        "library_id": 1,
+    })
+    assert rule["match_type"] == "matches_any_author"
+
+    remote_books = [
+        {
+            "id": 910,
+            "libraryId": 1,
+            "addedOn": "2026-01-01T00:00:00Z",
+            "primaryFile": {"bookType": "CBZ", "fileName": "a.cbz", "fileSizeKb": 100},
+            "metadata": {
+                "title": "Book A",
+                "seriesName": "Series A",
+                "pageCount": 50,
+                "authors": [{"name": "Kentaro Miura", "role": "writer"}],
+                "tags": ["Dark Fantasy"],
+            },
+        },
+        {
+            "id": 911,
+            "libraryId": 1,
+            "addedOn": "2026-01-01T00:00:00Z",
+            "primaryFile": {"bookType": "CBZ", "fileName": "b.cbz", "fileSizeKb": 100},
+            "metadata": {
+                "title": "Book B",
+                "seriesName": "Series B",
+                "pageCount": 50,
+                "authors": [{"name": "Naoki Urasawa", "role": "writer"}],
+                # Includes Book A's author as a tag + own author with prefix + valid tag
+                "tags": ["Kentaro Miura", "author: Naoki Urasawa", "Mystery"],
+            },
+        },
+        {
+            "id": 912,
+            "libraryId": 2,
+            "addedOn": "2026-01-01T00:00:00Z",
+            "primaryFile": {"bookType": "CBZ", "fileName": "c.cbz", "fileSizeKb": 100},
+            "metadata": {
+                "title": "Book C (Lib 2)",
+                "seriesName": "Series C",
+                "pageCount": 50,
+                "authors": [{"name": "Other Author", "role": "writer"}],
+                # Should NOT be touched because rule library_id=1
+                "tags": ["Kentaro Miura", "Sci-Fi"],
+            },
+        },
+    ]
+
+    writeback_calls = []
+
+    async def fake_get_libraries():
+        return [
+            {"id": 1, "name": "Lib 1", "paths": [{"path": "/lib1"}]},
+            {"id": 2, "name": "Lib 2", "paths": [{"path": "/lib2"}]},
+        ]
+
+    async def fake_get_library_books(lib_id):
+        return [json.loads(json.dumps(b)) for b in remote_books if b["libraryId"] == lib_id]
+
+    async def fake_update_book_metadata(book_id, metadata, token=None, clear_flags=None):
+        writeback_calls.append({"book_id": book_id, "metadata": metadata, "clear_flags": clear_flags})
+        return {"id": book_id, "metadata": metadata}
+
+    monkeypatch.setattr(grimmory_client, "get_libraries", fake_get_libraries)
+    monkeypatch.setattr(grimmory_client, "get_library_books", fake_get_library_books)
+    monkeypatch.setattr(grimmory_client, "update_book_metadata", fake_update_book_metadata)
+    monkeypatch.setattr(settings, "metadata_rules_enabled", True)
+    monkeypatch.setattr(settings, "metadata_rules_writeback_enabled", False)
+
+    rule_svc = MetadataRuleService(db)
+    sync_svc = SyncService(db, PageCalculator(db), metadata_rule_service=rule_svc)
+
+    # Proxy-only sync strips Book A's & Book B's authors from Book B's tags, leaves Lib 2 untouched
+    await sync_svc.sync_all_metadata()
+    assert len(writeback_calls) == 0
+
+    b911 = await db.get_book_by_id(911)
+    assert json.loads(b911["raw_json"])["metadata"]["tags"] == ["Mystery"]
+    b912 = await db.get_book_by_id(912)
+    assert json.loads(b912["raw_json"])["metadata"]["tags"] == ["Kentaro Miura", "Sci-Fi"]
+
+    # Dry-run preview and writeback push cleaned tags to Grimmory for Book 911
+    prev = await rule_svc.preview_rules()
+    assert prev["affected_books"] == 1
+    assert prev["sample_diffs"][0]["book_id"] == 911
+
+    await rule_svc.apply_all_rules(writeback=True)
+    assert len(writeback_calls) == 1
+    assert writeback_calls[0]["book_id"] == 911
+    assert writeback_calls[0]["metadata"] == {"tags": ["Mystery"]}
+
+    # Admin API accepts matches_book_authors without match_pattern
+    await app_db.connect()
+    AuthService.cache_session(_admin_session())
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res = await client.post(
+            "/admin/api/metadata/rules",
+            headers={"Authorization": "Bearer tok_meta_admin"},
+            json={
+                "name": "API Strip Author Tags",
+                "source_field": "tag",
+                "match_type": "matches_book_authors",
+                "action": "remove",
+            },
+        )
+        assert res.status_code == 201
+        created = res.json()["rule"]
+        assert created["match_pattern"] == "*"
+        await client.delete(
+            f"/admin/api/metadata/rules/{created['id']}",
+            headers={"Authorization": "Bearer tok_meta_admin"},
+        )
+
+

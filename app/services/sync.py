@@ -24,7 +24,11 @@ from app.services.mapper import (
     extract_tags,
 )
 from app.services.memory import release_memory
-from app.services.metadata_rules import evaluate_book_rules, merge_writeback_into_upstream
+from app.services.metadata_rules import (
+    build_catalog_author_variants_by_lib,
+    evaluate_book_rules,
+    merge_writeback_into_upstream,
+)
 from app.services.page_calculator import PageCalculator
 
 if TYPE_CHECKING:
@@ -271,6 +275,26 @@ class SyncService:
                 else []
             )
             if enabled_rules:
+                needs_catalog_authors = any(
+                    str(r.get("match_type") or "").lower() == "matches_any_author"
+                    for r in enabled_rules
+                )
+                catalog_authors_by_lib = (
+                    build_catalog_author_variants_by_lib(
+                        (
+                            int(
+                                raw_b.get("libraryId")
+                                or (raw_b.get("library", {}).get("id") if isinstance(raw_b.get("library"), dict) else None)
+                                or (raw_b.get("metadata", {}).get("libraryId") if isinstance(raw_b.get("metadata"), dict) else None)
+                                or 1
+                            ),
+                            raw_b,
+                        )
+                        for raw_b in books_raw
+                    )
+                    if needs_catalog_authors
+                    else None
+                )
                 for idx, raw_b in enumerate(books_raw):
                     bid = int(raw_b["id"])
                     lib_id = (
@@ -280,7 +304,12 @@ class SyncService:
                         or 1
                     )
                     upstream_snapshots[bid] = json.dumps(raw_b)
-                    rule_res = evaluate_book_rules(raw_b, int(lib_id), enabled_rules)
+                    rule_res = evaluate_book_rules(
+                        raw_b,
+                        int(lib_id),
+                        enabled_rules,
+                        catalog_authors_by_lib=catalog_authors_by_lib,
+                    )
                     if settings.metadata_rules_writeback_enabled and (
                         rule_res["writeback_metadata"] or rule_res["writeback_clear_flags"]
                     ):

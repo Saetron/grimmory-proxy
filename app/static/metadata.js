@@ -43,8 +43,24 @@ function el(tag, className, text) {
   return node;
 }
 
+const DYNAMIC_AUTHOR_MATCH_TYPES = new Set(["matches_book_authors", "matches_any_author"]);
+
 function updateActionFieldVisibility() {
-  const sourceField = document.getElementById("rule-source-field").value;
+  const sourceSelect = document.getElementById("rule-source-field");
+  const matchTypeSelect = document.getElementById("rule-match-type");
+  const matchType = matchTypeSelect.value;
+  const isDynAuthor = DYNAMIC_AUTHOR_MATCH_TYPES.has(matchType);
+
+  Array.from(sourceSelect.options).forEach((opt) => {
+    if (opt.value === "author") {
+      opt.disabled = isDynAuthor;
+    }
+  });
+  if (isDynAuthor && sourceSelect.value === "author") {
+    sourceSelect.value = "tag";
+  }
+
+  const sourceField = sourceSelect.value;
   const actionSelect = document.getElementById("rule-action");
   const isDesc = sourceField === "description";
 
@@ -57,17 +73,35 @@ function updateActionFieldVisibility() {
     actionSelect.value = "remove";
   }
 
+  const gMatchPattern = document.getElementById("group-match-pattern");
   const patternInput = document.getElementById("rule-match-pattern");
   const patternHint = document.getElementById("hint-match-pattern");
-  if (isDesc) {
-    patternInput.placeholder = "e.g. Source: or ^\\[Scanlated by.*\\]$";
-    if (patternHint) {
-      patternHint.textContent = "Matches each line of the book description independently.";
+  const gDynHint = document.getElementById("group-dynamic-author-hint");
+  const dynHintText = document.getElementById("dynamic-author-hint-text");
+
+  if (isDynAuthor) {
+    if (gMatchPattern) gMatchPattern.style.display = "none";
+    patternInput.required = false;
+    if (gDynHint) gDynHint.style.display = "block";
+    if (dynHintText) {
+      dynHintText.textContent = matchType === "matches_any_author"
+        ? "Automatically matches any author name across the catalog (case-insensitive, including 'Last, First' ↔ 'First Last' and 'author:' / 'artist:' / 'by:' prefixes)."
+        : "Automatically matches the book's own authors (case-insensitive, including 'Last, First' ↔ 'First Last' and 'author:' / 'artist:' / 'by:' prefixes).";
     }
   } else {
-    patternInput.placeholder = "e.g. nsfw or ^Sci[- ]?Fi$";
-    if (patternHint) {
-      patternHint.textContent = "";
+    if (gMatchPattern) gMatchPattern.style.display = "block";
+    patternInput.required = true;
+    if (gDynHint) gDynHint.style.display = "none";
+    if (isDesc) {
+      patternInput.placeholder = "e.g. Source: or ^\\[Scanlated by.*\\]$";
+      if (patternHint) {
+        patternHint.textContent = "Matches each line of the book description independently.";
+      }
+    } else {
+      patternInput.placeholder = "e.g. nsfw or ^Sci[- ]?Fi$";
+      if (patternHint) {
+        patternHint.textContent = "";
+      }
     }
   }
 
@@ -258,8 +292,14 @@ function renderRulesTable() {
     tdMatch.appendChild(el("span", "chip-pill", `${rule.source_field} (${rule.match_type})`));
     const patCode = el("div");
     patCode.style.marginTop = "0.2rem";
-    const codeEl = el("code", null, rule.match_pattern);
-    patCode.appendChild(codeEl);
+    if (rule.match_type === "matches_book_authors") {
+      patCode.appendChild(el("span", "chip-pill chip-pill-primary", "Book's authors"));
+    } else if (rule.match_type === "matches_any_author") {
+      patCode.appendChild(el("span", "chip-pill chip-pill-primary", "Any catalog author"));
+    } else {
+      const codeEl = el("code", null, rule.match_pattern);
+      patCode.appendChild(codeEl);
+    }
     tdMatch.appendChild(patCode);
 
     // Action column
@@ -381,12 +421,14 @@ async function saveRuleForm(e) {
   const ageRaw = document.getElementById("rule-age-rating").value.trim();
   const libRaw = document.getElementById("rule-library-id").value.trim();
 
+  const matchTypeVal = document.getElementById("rule-match-type").value;
+  const rawPattern = document.getElementById("rule-match-pattern").value.trim();
   const payload = {
     name: document.getElementById("rule-name").value.trim(),
     enabled: document.getElementById("rule-enabled").checked,
     source_field: document.getElementById("rule-source-field").value,
-    match_type: document.getElementById("rule-match-type").value,
-    match_pattern: document.getElementById("rule-match-pattern").value.trim(),
+    match_type: matchTypeVal,
+    match_pattern: DYNAMIC_AUTHOR_MATCH_TYPES.has(matchTypeVal) ? (rawPattern || "*") : rawPattern,
     action,
     target_field: (action === "copy_to" || action === "move_to") ? document.getElementById("rule-target-field").value : null,
     target_value: (action === "alias" || action === "copy_to" || action === "move_to") ? (document.getElementById("rule-target-value").value.trim() || null) : null,
@@ -752,12 +794,23 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   document.getElementById("rule-source-field").addEventListener("change", updateActionFieldVisibility);
+  document.getElementById("rule-match-type").addEventListener("change", updateActionFieldVisibility);
   document.getElementById("rule-action").addEventListener("change", updateActionFieldVisibility);
   document.getElementById("rule-form").addEventListener("submit", saveRuleForm);
   document.getElementById("btn-reset-rule-form").addEventListener("click", resetRuleForm);
   document.getElementById("btn-new-rule").addEventListener("click", () => {
     resetRuleForm();
     document.getElementById("rule-match-pattern").focus();
+  });
+  document.getElementById("btn-quick-remove-author-tags").addEventListener("click", () => {
+    switchTab("rules");
+    resetRuleForm();
+    document.getElementById("rule-name").value = "Remove author names from tags";
+    document.getElementById("rule-source-field").value = "tag";
+    document.getElementById("rule-match-type").value = "matches_book_authors";
+    document.getElementById("rule-action").value = "remove";
+    updateActionFieldVisibility();
+    document.getElementById("btn-save-rule").focus();
   });
 
   document.querySelectorAll(".age-preset-btn").forEach((btn) => {
