@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.1] - 2026-12-13
+
+### Fixed
+- **Grimmory `categories` → Komga `genres` Mapping & Writeback**:
+  - Updated `extract_genres`, `extract_tags`, `Database.get_all_genres`, and `Database.get_books_list` so Grimmory's `metadata.categories` field maps to `genres` (and is no longer misclassified under `tags`), with a `taxonomy_tables_backfilled_v2` startup migration to rebuild `genres`, `tags`, and series metadata on existing databases.
+  - Updated Grimmory metadata writeback (`build_grimmory_writeback_payload` and `merge_writeback_into_upstream`) to write genre updates back to `categories` and include `ageRating` (with matching `clearFlags`).
+
 ## [1.14.0] - 2026-12-13
 
 ### Added
@@ -466,6 +473,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+[1.14.1]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.1
 [1.14.0]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.0
 [1.13.0]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.13.0
 [1.12.2]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.12.2
