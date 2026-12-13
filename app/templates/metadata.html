@@ -85,7 +85,7 @@
         <label for="cfg-writeback-enabled">Modification Scope</label>
         <select id="cfg-writeback-enabled" class="form-control">
           <option value="false" {% if not metadata_rules_writeback_enabled %}selected{% endif %}>Proxy-Side Only (Safe — keeps Grimmory untouched)</option>
-          <option value="true" {% if metadata_rules_writeback_enabled %}selected{% endif %}>Write Back to Grimmory (Syncs authors, tags, genres, moods upstream)</option>
+          <option value="true" {% if metadata_rules_writeback_enabled %}selected{% endif %}>Write Back to Grimmory (Syncs authors, tags, genres/categories, moods, descriptions, age ratings)</option>
         </select>
       </div>
       <div style="display: flex; align-items: flex-end;">

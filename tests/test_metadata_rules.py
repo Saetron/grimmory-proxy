@@ -509,7 +509,10 @@ def test_description_line_removal_rewrite_and_ordering():
     assert res["changed"] is True
     assert res["after"]["age_rating"] == 18
     assert res["after"]["description"] == "An epic adventure begins.\n\nPublication: Ongoing"
-    assert res["writeback_metadata"] == {"description": "An epic adventure begins.\n\nPublication: Ongoing"}
+    assert res["writeback_metadata"] == {
+        "description": "An epic adventure begins.\n\nPublication: Ongoing",
+        "ageRating": 18,
+    }
     assert res["writeback_clear_flags"] == {}
 
     # Reversed order (remove before set_age_rating) -> line removed, age rating not set
@@ -602,4 +605,116 @@ async def test_description_rules_series_summary_reapply_reversibility_and_writeb
     assert len(writeback_calls) == 1
     assert writeback_calls[0]["book_id"] == 901
     assert writeback_calls[0]["metadata"] == {"description": "Line 1"}
+
+
+@pytest.mark.asyncio
+async def test_grimmory_categories_map_to_genres_and_writeback_categories_and_age_rating(tmp_path, monkeypatch):
+    db_file = tmp_path / "categories_upgrade.db"
+    # Create an existing v1.14.0 database that already had taxonomy_tables_backfilled_v1
+    # where upstream Grimmory `metadata.categories` were misclassified as tags and genres were empty.
+    conn = sqlite3.connect(str(db_file))
+    conn.executescript("""
+        CREATE TABLE libraries (id INTEGER PRIMARY KEY, name TEXT NOT NULL, root TEXT, organization_mode TEXT, raw_json TEXT, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE series (id TEXT PRIMARY KEY, library_id INTEGER NOT NULL, name TEXT NOT NULL, slug TEXT NOT NULL, sort_title TEXT, books_count INTEGER DEFAULT 0, created TEXT, last_modified TEXT, release_date TEXT, age_rating INTEGER, raw_json TEXT, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE books (id INTEGER PRIMARY KEY, series_id TEXT NOT NULL, library_id INTEGER NOT NULL, name TEXT NOT NULL, number REAL DEFAULT 1.0, book_type TEXT, file_path TEXT, file_size_kb INTEGER DEFAULT 0, page_count INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0, released TEXT, koreader_hash TEXT, created TEXT, last_modified TEXT, release_date TEXT, age_rating INTEGER, upstream_raw_json TEXT, raw_json TEXT, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE sync_state (key TEXT PRIMARY KEY, value TEXT, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE tags (library_id INTEGER NOT NULL DEFAULT 1, name TEXT NOT NULL, count INTEGER DEFAULT 1, PRIMARY KEY (library_id, name));
+        CREATE TABLE genres (library_id INTEGER NOT NULL DEFAULT 1, name TEXT NOT NULL, count INTEGER DEFAULT 1, PRIMARY KEY (library_id, name));
+        CREATE TABLE book_tags (book_id INTEGER NOT NULL, library_id INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (book_id, name));
+        CREATE TABLE book_genres (book_id INTEGER NOT NULL, library_id INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (book_id, name));
+    """)
+    conn.execute("INSERT INTO libraries (id, name) VALUES (1, 'Books')")
+    conn.execute("INSERT INTO sync_state (key, value) VALUES ('taxonomy_tables_backfilled_v1', 'true')")
+    conn.execute(
+        "INSERT INTO series (id, library_id, name, slug, books_count, raw_json) VALUES ('1-cat', 1, 'Cat Series', 'cat-series', 1, ?)",
+        (json.dumps({"name": "Cat Series", "genres": [], "tags": ["Sci-Fi", "MustRead"]}),),
+    )
+    grimmory_book = {
+        "id": 401,
+        "metadata": {
+            "title": "Dune",
+            "authors": ["Frank Herbert"],
+            "categories": ["Sci-Fi", "Fantasy"],
+            "tags": ["MustRead"],
+            "moods": ["epic"],
+        },
+    }
+    conn.execute(
+        "INSERT INTO books (id, series_id, library_id, name, raw_json) VALUES (401, '1-cat', 1, 'Dune', ?)",
+        (json.dumps(grimmory_book),),
+    )
+    conn.execute("INSERT INTO book_tags (book_id, library_id, name) VALUES (401, 1, 'Sci-Fi'), (401, 1, 'MustRead')")
+    conn.execute("INSERT INTO tags (library_id, name, count) VALUES (1, 'Sci-Fi', 1), (1, 'MustRead', 1)")
+    conn.commit()
+    conn.close()
+
+    # Connecting triggers taxonomy_tables_backfilled_v2 automatically
+    db = Database(str(db_file))
+    await db.connect()
+
+    genres, total_g = await db.get_taxonomy_items("genre")
+    assert total_g == 2
+    assert {g["name"] for g in genres} == {"Sci-Fi", "Fantasy"}
+
+    tags, total_t = await db.get_taxonomy_items("tag")
+    assert total_t == 1
+    assert [t["name"] for t in tags] == ["MustRead"]
+
+    all_genres = await db.get_all_genres()
+    assert set(all_genres) == {"Fantasy", "Sci-Fi"}
+
+    books_by_genre, total_bg = await db.get_books_list(genres=["Sci-Fi"])
+    assert total_bg == 1
+    assert books_by_genre[0]["id"] == 401
+
+    s_row = await db.get_series_by_id("1-cat")
+    s_json = json.loads(s_row["raw_json"])
+    assert set(s_json["genres"]) == {"Sci-Fi", "Fantasy"}
+    assert s_json["tags"] == ["MustRead"]
+
+    # Genre alias + ageRating rules write back `categories` and `ageRating` to Grimmory
+    await db.create_metadata_rule({
+        "name": "Alias Sci-Fi Genre",
+        "source_field": "genre",
+        "match_type": "case_insensitive",
+        "match_pattern": "sci-fi",
+        "action": "alias",
+        "target_value": "Science Fiction",
+    })
+    await db.create_metadata_rule({
+        "name": "MustRead -> 16+",
+        "source_field": "tag",
+        "match_type": "case_insensitive",
+        "match_pattern": "mustread",
+        "action": "set_age_rating",
+        "age_rating": 16,
+    })
+
+    writeback_calls = []
+
+    async def fake_update_book_metadata(book_id, metadata, token=None, clear_flags=None):
+        writeback_calls.append({"book_id": book_id, "metadata": metadata, "clear_flags": clear_flags})
+        return {"id": book_id, "metadata": metadata}
+
+    monkeypatch.setattr(grimmory_client, "update_book_metadata", fake_update_book_metadata)
+    svc = MetadataRuleService(db)
+    await svc.apply_all_rules(writeback=True)
+
+    assert len(writeback_calls) == 1
+    assert writeback_calls[0]["book_id"] == 401
+    assert writeback_calls[0]["metadata"] == {
+        "categories": ["Science Fiction", "Fantasy"],
+        "ageRating": 16,
+    }
+    assert writeback_calls[0]["clear_flags"] is None
+
+    # Removing all genres sets categories=[] and clearFlags.categories=True
+    empty_res = evaluate_book_rules(
+        {"id": 402, "metadata": {"categories": ["TempGenre"]}},
+        library_id=1,
+        rules=[{"id": 99, "enabled": True, "source_field": "genre", "match_type": "exact", "match_pattern": "TempGenre", "action": "remove"}],
+    )
+    assert empty_res["after"]["genres"] == []
+    assert empty_res["writeback_metadata"] == {"categories": []}
+    assert empty_res["writeback_clear_flags"] == {"categories": True}
 

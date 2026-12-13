@@ -544,7 +544,7 @@ async function runPreview() {
 async function applyRules(writeback) {
   if (writeback) {
     const ok = confirm(
-      "This will apply active rules and WRITE modified authors, tags, genres, and moods back to your upstream Grimmory server. Continue?"
+      "This will apply active rules and WRITE modified authors, tags, genres (categories), moods, descriptions, and age ratings back to your upstream Grimmory server. Continue?"
     );
     if (!ok) return;
   }

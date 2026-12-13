@@ -232,10 +232,10 @@ def build_grimmory_writeback_payload(
 ) -> Tuple[Dict[str, Any], Dict[str, bool]]:
     """
     Computes the minimal Grimmory `PUT /api/v1/books/{id}/metadata` payload and
-    `clearFlags` for fields modified by rules (authors, tags, genres, moods).
+    `clearFlags` for fields modified by rules (authors, tags, categories/genres,
+    moods, description, ageRating).
     Returns ({}, {}) if no Grimmory-writable field changed.
     """
-    meta = upstream_raw.get("metadata") if isinstance(upstream_raw.get("metadata"), dict) else {}
     payload_meta: Dict[str, Any] = {}
     clear_flags: Dict[str, bool] = {}
 
@@ -255,30 +255,20 @@ def build_grimmory_writeback_payload(
             payload_meta["moods"] = []
             clear_flags["moods"] = True
 
-    # Preserve categories vs tags/genres key convention when possible
-    has_categories = "categories" in meta or "categories" in upstream_raw
-    has_tags_key = any(k in meta or k in upstream_raw for k in ("tags", "tag", "keywords"))
-    has_genres_key = any(k in meta or k in upstream_raw for k in ("genres", "genre"))
-
     if before["tags"] != after["tags"]:
-        tag_key = "categories" if (has_categories and not has_tags_key and has_genres_key) else "tags"
         if after["tags"]:
-            payload_meta[tag_key] = list(after["tags"])
+            payload_meta["tags"] = list(after["tags"])
         else:
-            payload_meta[tag_key] = []
-            clear_flags[tag_key] = True
+            payload_meta["tags"] = []
+            clear_flags["tags"] = True
 
+    # Upstream Grimmory BookMetadata stores genres in `categories`
     if before["genres"] != after["genres"]:
-        genre_key = (
-            "categories"
-            if (has_categories and not has_genres_key and "categories" not in payload_meta)
-            else "genres"
-        )
         if after["genres"]:
-            payload_meta[genre_key] = list(after["genres"])
+            payload_meta["categories"] = list(after["genres"])
         else:
-            payload_meta[genre_key] = []
-            clear_flags[genre_key] = True
+            payload_meta["categories"] = []
+            clear_flags["categories"] = True
 
     if before.get("description", "") != after.get("description", ""):
         new_desc = after.get("description", "")
@@ -286,12 +276,19 @@ def build_grimmory_writeback_payload(
         if not new_desc:
             clear_flags["description"] = True
 
+    if before.get("age_rating") != after.get("age_rating"):
+        if after.get("age_rating") is not None:
+            payload_meta["ageRating"] = after["age_rating"]
+        else:
+            clear_flags["ageRating"] = True
+
     return payload_meta, clear_flags
 
 
 def merge_writeback_into_upstream(
     upstream_dict: Dict[str, Any],
     writeback_metadata: Dict[str, Any],
+    writeback_clear_flags: Optional[Dict[str, bool]] = None,
 ) -> Dict[str, Any]:
     """Returns a copy of `upstream_dict` updated with fields pushed back to Grimmory."""
     updated_up = copy.deepcopy(upstream_dict)
@@ -301,13 +298,26 @@ def merge_writeback_into_upstream(
         updated_up["metadata"] = up_meta
     for k, v in writeback_metadata.items():
         up_meta[k] = v
-        if k in ("tags", "categories", "genres", "authors", "moods"):
+        if k in ("tags", "authors", "moods"):
             updated_up.pop(k, None)
+        elif k == "categories":
+            for stale_g in ("genres", "genre", "category"):
+                up_meta.pop(stale_g, None)
+            for top_g in ("categories", "category", "genres", "genre"):
+                updated_up.pop(top_g, None)
+        elif k == "ageRating":
+            updated_up.pop("ageRating", None)
+            updated_up.pop("age_rating", None)
         elif k == "description":
             up_meta.pop("summary", None)
             up_meta.pop("synopsis", None)
             for top_k in ("description", "summary", "synopsis"):
                 updated_up.pop(top_k, None)
+    if writeback_clear_flags and writeback_clear_flags.get("ageRating"):
+        up_meta.pop("ageRating", None)
+        up_meta.pop("age_rating", None)
+        updated_up.pop("ageRating", None)
+        updated_up.pop("age_rating", None)
     return updated_up
 
 
@@ -542,10 +552,10 @@ def evaluate_book_rules(
         meta.pop("ageRating", None)
         meta.pop("age_rating", None)
 
-    for stale_meta_key in ("author", "tag", "keywords", "categories", "genre", "mood"):
+    for stale_meta_key in ("author", "tag", "keywords", "categories", "category", "genre", "mood"):
         meta.pop(stale_meta_key, None)
     for stale_top_key in (
-        "authors", "author", "tags", "tag", "keywords", "categories",
+        "authors", "author", "tags", "tag", "keywords", "categories", "category",
         "genres", "genre", "moods", "mood", "ageRating", "age_rating",
     ):
         transformed.pop(stale_top_key, None)
@@ -667,9 +677,10 @@ class MetadataRuleService:
 
             if res["changed"]:
                 affected_books += 1
-                if res["writeback_metadata"]:
+                if res["writeback_metadata"] or res["writeback_clear_flags"]:
                     writeback_eligible += 1
                 if len(sample_diffs) < max(1, limit_samples):
+                    wb_fields = sorted(set(res["writeback_metadata"].keys()) | set(res["writeback_clear_flags"].keys()))
                     sample_diffs.append({
                         "book_id": row["id"],
                         "book_name": row.get("name") or f"Book {row['id']}",
@@ -677,7 +688,7 @@ class MetadataRuleService:
                         "matched_rule_ids": res["matched_rule_ids"],
                         "before": res["before"],
                         "after": res["after"],
-                        "writeback_fields": sorted(res["writeback_metadata"].keys()),
+                        "writeback_fields": wb_fields,
                     })
 
         return {
@@ -781,9 +792,11 @@ class MetadataRuleService:
                         series_books_map[sid] = (row.get("series_raw_json"), [])
                     series_books_map[sid][1].append(transformed)
 
-                    if writeback and res["writeback_metadata"]:
+                    if writeback and (res["writeback_metadata"] or res["writeback_clear_flags"]):
                         updated_up = merge_writeback_into_upstream(
-                            upstream_dict, res["writeback_metadata"]
+                            upstream_dict,
+                            res["writeback_metadata"],
+                            res["writeback_clear_flags"],
                         )
                         writeback_queue.append(
                             (bid, res["writeback_metadata"], res["writeback_clear_flags"], updated_up)

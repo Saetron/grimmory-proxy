@@ -153,11 +153,11 @@ def extract_publisher(data: Dict[str, Any]) -> str:
 
 
 def extract_genres(data: Dict[str, Any]) -> List[str]:
-    return _extract_string_list(data, ("genres", "genre"))
+    return _extract_string_list(data, ("genres", "genre", "categories", "category"))
 
 
 def extract_tags(data: Dict[str, Any]) -> List[str]:
-    return _extract_string_list(data, ("tags", "tag", "keywords", "categories"))
+    return _extract_string_list(data, ("tags", "tag", "keywords"))
 
 
 def extract_moods(data: Dict[str, Any]) -> List[str]:

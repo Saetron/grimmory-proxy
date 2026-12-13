@@ -569,7 +569,7 @@ class Database:
                 except Exception:
                     pass
             try:
-                chk_tax = await db.execute("SELECT 1 FROM sync_state WHERE key = 'taxonomy_tables_backfilled_v1'")
+                chk_tax = await db.execute("SELECT 1 FROM sync_state WHERE key = 'taxonomy_tables_backfilled_v2'")
                 if not await chk_tax.fetchone():
                     has_books_cur = await db.execute("SELECT 1 FROM books WHERE deleted = 0 LIMIT 1")
                     if await has_books_cur.fetchone():
@@ -580,7 +580,50 @@ class Database:
                         except Exception:
                             pass
                         await self._rebuild_taxonomy_tables_conn(db, from_books_raw=True)
-                    await db.execute("INSERT OR REPLACE INTO sync_state (key, value) VALUES ('taxonomy_tables_backfilled_v1', 'true')")
+                        # Refresh series genres/tags from active books so categories are no longer misclassified as tags
+                        from app.services.mapper import extract_genres, extract_tags, parse_raw_json
+
+                        s_cur = await db.execute(
+                            """
+                            SELECT s.id, s.raw_json, b.raw_json
+                            FROM series s
+                            JOIN books b ON b.series_id = s.id
+                            WHERE b.deleted = 0 AND b.raw_json IS NOT NULL
+                            ORDER BY b.number ASC, b.id ASC
+                            """
+                        )
+                        s_rows = await s_cur.fetchall()
+                        if s_rows:
+                            series_map: Dict[str, Tuple[str, List[Dict[str, Any]]]] = {}
+                            for sid, s_raw_str, b_raw_str in s_rows:
+                                if sid not in series_map:
+                                    series_map[sid] = (s_raw_str, [])
+                                b_data = parse_raw_json(b_raw_str)
+                                if b_data:
+                                    series_map[sid][1].append(b_data)
+                            s_updates = []
+                            for sid, (s_raw_str, b_list) in series_map.items():
+                                s_raw = parse_raw_json(s_raw_str)
+                                g_list: List[str] = []
+                                g_seen = set()
+                                t_list: List[str] = []
+                                t_seen = set()
+                                for b_data in b_list:
+                                    for g in extract_genres(b_data):
+                                        if g.lower() not in g_seen:
+                                            g_seen.add(g.lower())
+                                            g_list.append(g)
+                                    for t in extract_tags(b_data):
+                                        if t.lower() not in t_seen:
+                                            t_seen.add(t.lower())
+                                            t_list.append(t)
+                                if s_raw.get("genres") != g_list or s_raw.get("tags") != t_list:
+                                    s_raw["genres"] = g_list
+                                    s_raw["tags"] = t_list
+                                    s_updates.append((json.dumps(s_raw), sid))
+                            if s_updates:
+                                await db.executemany("UPDATE series SET raw_json = ? WHERE id = ?", s_updates)
+                    await db.execute("INSERT OR REPLACE INTO sync_state (key, value) VALUES ('taxonomy_tables_backfilled_v2', 'true')")
             except Exception as e:
                 logger.debug(f"Taxonomy tables backfill: {e}")
             try:
@@ -2236,8 +2279,15 @@ class Database:
         if genres:
             genre_clauses = []
             for g in genres:
-                genre_clauses.append("(EXISTS (SELECT 1 FROM json_each(b.raw_json, '$.metadata.genres') WHERE LOWER(CASE WHEN type = 'object' THEN json_extract(value, '$.name') ELSE value END) = LOWER(?)) OR EXISTS (SELECT 1 FROM json_each(b.raw_json, '$.genres') WHERE LOWER(CASE WHEN type = 'object' THEN json_extract(value, '$.name') ELSE value END) = LOWER(?)))")
-                params.extend([g, g])
+                genre_clauses.append(
+                    "("
+                    "EXISTS (SELECT 1 FROM json_each(b.raw_json, '$.metadata.genres') WHERE LOWER(CASE WHEN type = 'object' THEN json_extract(value, '$.name') ELSE value END) = LOWER(?)) "
+                    "OR EXISTS (SELECT 1 FROM json_each(b.raw_json, '$.genres') WHERE LOWER(CASE WHEN type = 'object' THEN json_extract(value, '$.name') ELSE value END) = LOWER(?)) "
+                    "OR EXISTS (SELECT 1 FROM json_each(b.raw_json, '$.metadata.categories') WHERE LOWER(CASE WHEN type = 'object' THEN json_extract(value, '$.name') ELSE value END) = LOWER(?)) "
+                    "OR EXISTS (SELECT 1 FROM json_each(b.raw_json, '$.categories') WHERE LOWER(CASE WHEN type = 'object' THEN json_extract(value, '$.name') ELSE value END) = LOWER(?))"
+                    ")"
+                )
+                params.extend([g, g, g, g])
             if genre_clauses:
                 conditions.append(f"({' OR '.join(genre_clauses)})")
 
@@ -2858,12 +2908,20 @@ class Database:
                 SELECT CASE WHEN g.type = 'object' THEN json_extract(g.value, '$.name') ELSE g.value END as genre
                 FROM books b, json_each(b.raw_json, '$.genres') as g
                 {where_b}
+                UNION
+                SELECT CASE WHEN g.type = 'object' THEN json_extract(g.value, '$.name') ELSE g.value END as genre
+                FROM books b, json_each(b.raw_json, '$.metadata.categories') as g
+                {where_b}
+                UNION
+                SELECT CASE WHEN g.type = 'object' THEN json_extract(g.value, '$.name') ELSE g.value END as genre
+                FROM books b, json_each(b.raw_json, '$.categories') as g
+                {where_b}
             )
             WHERE genre IS NOT NULL AND TRIM(genre) != '' {search_clause}
             ORDER BY genre COLLATE NOCASE ASC
         """
         async with self.get_db() as db:
-            cursor = await db.execute(query, params_s + params_b + params_b + search_params)
+            cursor = await db.execute(query, params_s + params_b * 4 + search_params)
             rows = await cursor.fetchall()
             return [r[0] for r in rows if r[0]]
 

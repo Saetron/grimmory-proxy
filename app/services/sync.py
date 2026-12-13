@@ -281,9 +281,13 @@ class SyncService:
                     )
                     upstream_snapshots[bid] = json.dumps(raw_b)
                     rule_res = evaluate_book_rules(raw_b, int(lib_id), enabled_rules)
-                    if settings.metadata_rules_writeback_enabled and rule_res["writeback_metadata"]:
+                    if settings.metadata_rules_writeback_enabled and (
+                        rule_res["writeback_metadata"] or rule_res["writeback_clear_flags"]
+                    ):
                         updated_up = merge_writeback_into_upstream(
-                            raw_b, rule_res["writeback_metadata"]
+                            raw_b,
+                            rule_res["writeback_metadata"],
+                            rule_res["writeback_clear_flags"],
                         )
                         writeback_queue.append(
                             (bid, rule_res["writeback_metadata"], rule_res["writeback_clear_flags"], updated_up)
