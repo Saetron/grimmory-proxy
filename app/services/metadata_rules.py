@@ -10,8 +10,11 @@ from app.clients.grimmory import grimmory_client
 from app.config import settings
 from app.database import Database
 from app.services.mapper import (
+    CONTENT_RATING_RANK,
+    VALID_CONTENT_RATINGS,
     extract_age_rating,
     extract_authors_data,
+    extract_content_rating,
     extract_genres,
     extract_moods,
     extract_summary,
@@ -125,6 +128,20 @@ def validate_rule_payload(data: Dict[str, Any], partial: bool = False) -> Dict[s
     elif not partial:
         cleaned["age_rating"] = None
 
+    if "content_rating" in data:
+        cr_raw = data.get("content_rating")
+        if cr_raw is None or (isinstance(cr_raw, str) and not cr_raw.strip()):
+            cleaned["content_rating"] = None
+        elif isinstance(cr_raw, bool):
+            raise ValueError(f"content_rating must be one of {VALID_CONTENT_RATINGS}")
+        else:
+            cr_norm = str(cr_raw).strip().upper()
+            if cr_norm not in VALID_CONTENT_RATINGS:
+                raise ValueError(f"content_rating must be one of {VALID_CONTENT_RATINGS}")
+            cleaned["content_rating"] = cr_norm
+    elif not partial:
+        cleaned["content_rating"] = None
+
     if not partial or "age_rating_mode" in data:
         arm = str(data.get("age_rating_mode") or "max").strip().lower()
         if arm not in VALID_AGE_RATING_MODES:
@@ -171,8 +188,8 @@ def validate_rule_payload(data: Dict[str, Any], partial: bool = False) -> Dict[s
         if cleaned.get("target_field") and cleaned.get("source_field") and cleaned["target_field"] == cleaned["source_field"]:
             raise ValueError("target_field must differ from source_field for copy_to/move_to")
     elif effective_act == "set_age_rating":
-        if not partial and cleaned.get("age_rating") is None:
-            raise ValueError("age_rating is required for set_age_rating action")
+        if not partial and cleaned.get("age_rating") is None and cleaned.get("content_rating") is None:
+            raise ValueError("age_rating or content_rating is required for set_age_rating action")
 
     return cleaned
 
@@ -351,6 +368,12 @@ def build_grimmory_writeback_payload(
         else:
             clear_flags["ageRating"] = True
 
+    if before.get("content_rating") != after.get("content_rating"):
+        if after.get("content_rating") is not None:
+            payload_meta["contentRating"] = after["content_rating"]
+        else:
+            clear_flags["contentRating"] = True
+
     return payload_meta, clear_flags
 
 
@@ -377,6 +400,9 @@ def merge_writeback_into_upstream(
         elif k == "ageRating":
             updated_up.pop("ageRating", None)
             updated_up.pop("age_rating", None)
+        elif k == "contentRating":
+            updated_up.pop("contentRating", None)
+            updated_up.pop("content_rating", None)
         elif k == "description":
             up_meta.pop("summary", None)
             up_meta.pop("synopsis", None)
@@ -387,6 +413,11 @@ def merge_writeback_into_upstream(
         up_meta.pop("age_rating", None)
         updated_up.pop("ageRating", None)
         updated_up.pop("age_rating", None)
+    if writeback_clear_flags and writeback_clear_flags.get("contentRating"):
+        up_meta.pop("contentRating", None)
+        up_meta.pop("content_rating", None)
+        updated_up.pop("contentRating", None)
+        updated_up.pop("content_rating", None)
     return updated_up
 
 
@@ -467,6 +498,7 @@ def evaluate_book_rules(
     before_moods = extract_moods(raw_book)
     before_description = extract_summary(raw_book)
     before_age = extract_age_rating(raw_book)
+    before_content = extract_content_rating(raw_book)
 
     state: Dict[str, Any] = {
         "author": [dict(a) for a in before_authors],
@@ -475,6 +507,7 @@ def evaluate_book_rules(
         "mood": list(before_moods),
         "description": before_description,
         "age_rating": before_age,
+        "content_rating": before_content,
     }
     matched_rule_ids: List[int] = []
 
@@ -594,13 +627,20 @@ def evaluate_book_rules(
                         state[target_field] = _dedupe_strings(state[target_field])
 
         if matched_this_rule:
-            if action == "set_age_rating" and rule.get("age_rating") is not None:
-                rule_age = int(rule["age_rating"])
+            if action == "set_age_rating":
                 mode = str(rule.get("age_rating_mode") or "max").lower()
-                if mode == "overwrite" or state["age_rating"] is None:
-                    state["age_rating"] = rule_age
-                else:
-                    state["age_rating"] = max(state["age_rating"], rule_age)
+                if rule.get("age_rating") is not None:
+                    rule_age = int(rule["age_rating"])
+                    if mode == "overwrite" or state["age_rating"] is None:
+                        state["age_rating"] = rule_age
+                    else:
+                        state["age_rating"] = max(state["age_rating"], rule_age)
+                if rule.get("content_rating"):
+                    rule_content = str(rule["content_rating"]).strip().upper()
+                    if mode == "overwrite" or state["content_rating"] is None:
+                        state["content_rating"] = rule_content
+                    elif CONTENT_RATING_RANK.get(rule_content, -1) > CONTENT_RATING_RANK.get(state["content_rating"], -1):
+                        state["content_rating"] = rule_content
 
             if rule.get("id") is not None:
                 matched_rule_ids.append(int(rule["id"]))
@@ -614,6 +654,7 @@ def evaluate_book_rules(
         "moods": before_moods,
         "description": before_description,
         "age_rating": before_age,
+        "content_rating": before_content,
     }
     after = {
         "authors": state["author"],
@@ -622,6 +663,7 @@ def evaluate_book_rules(
         "moods": state["mood"],
         "description": state["description"],
         "age_rating": state["age_rating"],
+        "content_rating": state["content_rating"],
     }
     changed = before != after
 
@@ -648,11 +690,19 @@ def evaluate_book_rules(
         meta.pop("ageRating", None)
         meta.pop("age_rating", None)
 
+    if after["content_rating"] is not None:
+        meta["contentRating"] = after["content_rating"]
+        meta.pop("content_rating", None)
+    else:
+        meta.pop("contentRating", None)
+        meta.pop("content_rating", None)
+
     for stale_meta_key in ("author", "tag", "keywords", "categories", "category", "genre", "mood"):
         meta.pop(stale_meta_key, None)
     for stale_top_key in (
         "authors", "author", "tags", "tag", "keywords", "categories", "category",
         "genres", "genre", "moods", "mood", "ageRating", "age_rating",
+        "contentRating", "content_rating",
     ):
         transformed.pop(stale_top_key, None)
 
@@ -686,6 +736,7 @@ def _reaggregate_series_payload(
     agg_moods: List[str] = []
     agg_summary = ""
     max_age: Optional[int] = None
+    max_content: Optional[str] = None
 
     for b_data in book_payloads:
         agg_authors.extend(extract_authors_data(b_data))
@@ -699,6 +750,12 @@ def _reaggregate_series_payload(
         b_age = extract_age_rating(b_data)
         if b_age is not None:
             max_age = b_age if max_age is None else max(max_age, b_age)
+        b_content = extract_content_rating(b_data)
+        if b_content is not None:
+            if max_content is None:
+                max_content = b_content
+            elif CONTENT_RATING_RANK.get(b_content, -1) > CONTENT_RATING_RANK.get(max_content, -1):
+                max_content = b_content
 
     s_raw["authors"] = _dedupe_authors(agg_authors)
     s_raw["tags"] = _dedupe_strings(agg_tags)
@@ -709,6 +766,10 @@ def _reaggregate_series_payload(
         s_raw["ageRating"] = max_age
     else:
         s_raw.pop("ageRating", None)
+    if max_content is not None:
+        s_raw["contentRating"] = max_content
+    else:
+        s_raw.pop("contentRating", None)
 
     return json.dumps(s_raw), max_age
 

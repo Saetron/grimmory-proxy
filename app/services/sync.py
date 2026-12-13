@@ -15,8 +15,10 @@ from app.config import settings
 from app.database import Database
 from app.models.internal import SyncStatus
 from app.services.mapper import (
+    CONTENT_RATING_RANK,
     extract_age_rating,
     extract_authors_data,
+    extract_content_rating,
     extract_genres,
     extract_moods,
     extract_publisher,
@@ -62,6 +64,7 @@ def _merge_series_metadata(
     has_explicit_series: bool,
     series_total_val: Optional[int],
     b_age_rating: Optional[int] = None,
+    b_content_rating: Optional[str] = None,
 ) -> None:
     """Merge book-level metadata into an existing aggregated series raw_json dict."""
     if has_explicit_series:
@@ -91,6 +94,13 @@ def _merge_series_metadata(
         cur_age = s_raw.get("ageRating")
         if cur_age is None or b_age_rating > cur_age:
             s_raw["ageRating"] = b_age_rating
+    if b_content_rating is not None:
+        cur_content = s_raw.get("contentRating")
+        if cur_content is None or (
+            CONTENT_RATING_RANK.get(b_content_rating, -1)
+            > CONTENT_RATING_RANK.get(str(cur_content).strip().upper(), -1)
+        ):
+            s_raw["contentRating"] = b_content_rating
 
 
 def _is_audiobook(book: Dict[str, Any]) -> bool:
@@ -341,6 +351,7 @@ class SyncService:
                 b_tags = extract_tags(b)
                 b_moods = extract_moods(b)
                 b_age_rating = extract_age_rating(b)
+                b_content_rating = extract_content_rating(b)
                 b_summary = extract_summary(b)
                 b_lang = meta.get("language") or b.get("language") or "en"
 
@@ -407,6 +418,8 @@ class SyncService:
                     }
                     if b_age_rating is not None:
                         s_raw_init["ageRating"] = b_age_rating
+                    if b_content_rating is not None:
+                        s_raw_init["contentRating"] = b_content_rating
                     series_dict[series_id] = {
                         "id": series_id,
                         "library_id": lib_id,
@@ -432,6 +445,7 @@ class SyncService:
                         has_explicit_series,
                         series_total_val,
                         b_age_rating=b_age_rating,
+                        b_content_rating=b_content_rating,
                     )
                     series_dict[series_id]["age_rating"] = series_dict[series_id]["raw_json"].get("ageRating")
 

@@ -200,6 +200,7 @@ CREATE TABLE IF NOT EXISTS metadata_rules (
     target_field TEXT,
     target_value TEXT,
     age_rating INTEGER,
+    content_rating TEXT,
     age_rating_mode TEXT NOT NULL DEFAULT 'max',
     library_id INTEGER,
     stop_on_match INTEGER NOT NULL DEFAULT 0,
@@ -548,6 +549,7 @@ class Database:
                 "ALTER TABLE books ADD COLUMN age_rating INTEGER",
                 "ALTER TABLE books ADD COLUMN upstream_raw_json TEXT",
                 "ALTER TABLE series ADD COLUMN age_rating INTEGER",
+                "ALTER TABLE metadata_rules ADD COLUMN content_rating TEXT",
             ):
                 try:
                     await db.execute(alter_sql)
@@ -3605,10 +3607,10 @@ class Database:
                 """
                 INSERT INTO metadata_rules (
                     name, enabled, position, source_field, match_type, match_pattern,
-                    action, target_field, target_value, age_rating, age_rating_mode,
-                    library_id, stop_on_match
+                    action, target_field, target_value, age_rating, content_rating,
+                    age_rating_mode, library_id, stop_on_match
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rule.get("name", ""),
@@ -3621,6 +3623,7 @@ class Database:
                     rule.get("target_field"),
                     rule.get("target_value"),
                     rule.get("age_rating"),
+                    rule.get("content_rating"),
                     rule.get("age_rating_mode", "max"),
                     rule.get("library_id"),
                     1 if rule.get("stop_on_match", False) else 0,
@@ -3639,8 +3642,8 @@ class Database:
         updated_rule: Optional[Dict[str, Any]] = None
         allowed = (
             "name", "enabled", "position", "source_field", "match_type", "match_pattern",
-            "action", "target_field", "target_value", "age_rating", "age_rating_mode",
-            "library_id", "stop_on_match",
+            "action", "target_field", "target_value", "age_rating", "content_rating",
+            "age_rating_mode", "library_id", "stop_on_match",
         )
 
         async def _op(db):

@@ -919,3 +919,284 @@ async def test_remove_author_names_from_tags_catalog_wide_and_writeback(tmp_path
         )
 
 
+def test_content_rating_validation_evaluation_and_modes():
+    # Missing both age_rating and content_rating fails for set_age_rating
+    with pytest.raises(ValueError):
+        validate_rule_payload({
+            "source_field": "tag",
+            "match_type": "exact",
+            "match_pattern": "x",
+            "action": "set_age_rating",
+        })
+
+    # Invalid content_rating value raises ValueError
+    with pytest.raises(ValueError):
+        validate_rule_payload({
+            "source_field": "tag",
+            "match_type": "exact",
+            "match_pattern": "x",
+            "action": "set_age_rating",
+            "content_rating": "R18",
+        })
+
+    # Content-only rule normalizes enum to uppercase
+    content_only = validate_rule_payload({
+        "source_field": "tag",
+        "match_type": "case_insensitive",
+        "match_pattern": "mature",
+        "action": "set_age_rating",
+        "content_rating": " mature ",
+    })
+    assert content_only["age_rating"] is None
+    assert content_only["content_rating"] == "MATURE"
+
+    # Combined age + content rule validates cleanly
+    both = validate_rule_payload({
+        "source_field": "tag",
+        "match_type": "case_insensitive",
+        "match_pattern": "nsfw",
+        "action": "set_age_rating",
+        "age_rating": 18,
+        "content_rating": "explicit",
+        "age_rating_mode": "max",
+    })
+    assert both["age_rating"] == 18
+    assert both["content_rating"] == "EXPLICIT"
+
+    raw_book = {
+        "id": 500,
+        "metadata": {
+            "title": "Content Rating Book",
+            "tags": ["teen", "explicit", "family"],
+        },
+    }
+
+    # Mode 'max' preserves highest rank (EXPLICIT > TEEN > EVERYONE)
+    rules_max = [
+        {
+            "id": 1,
+            "enabled": True,
+            "source_field": "tag",
+            "match_type": "exact",
+            "match_pattern": "explicit",
+            "action": "set_age_rating",
+            "age_rating": 18,
+            "content_rating": "EXPLICIT",
+            "age_rating_mode": "max",
+        },
+        {
+            "id": 2,
+            "enabled": True,
+            "source_field": "tag",
+            "match_type": "exact",
+            "match_pattern": "teen",
+            "action": "set_age_rating",
+            "age_rating": 13,
+            "content_rating": "TEEN",
+            "age_rating_mode": "max",
+        },
+    ]
+    res_max = evaluate_book_rules(raw_book, library_id=1, rules=rules_max)
+    assert res_max["after"]["age_rating"] == 18
+    assert res_max["after"]["content_rating"] == "EXPLICIT"
+    assert res_max["transformed_raw"]["metadata"]["contentRating"] == "EXPLICIT"
+    assert res_max["writeback_metadata"] == {"ageRating": 18, "contentRating": "EXPLICIT"}
+
+    # Mode 'overwrite' replaces with later rule's contentRating and preserves/overwrites age_rating
+    rules_overwrite = [
+        rules_max[0],
+        {
+            "id": 3,
+            "enabled": True,
+            "source_field": "tag",
+            "match_type": "exact",
+            "match_pattern": "family",
+            "action": "set_age_rating",
+            "content_rating": "EVERYONE",
+            "age_rating_mode": "overwrite",
+        },
+    ]
+    res_ov = evaluate_book_rules(raw_book, library_id=1, rules=rules_overwrite)
+    assert res_ov["after"]["content_rating"] == "EVERYONE"
+    assert res_ov["after"]["age_rating"] == 18
+
+    # Clearing contentRating vs no-change
+    res_unchanged = evaluate_book_rules(
+        {"id": 501, "metadata": {"title": "PreRated", "ageRating": 16, "contentRating": "MATURE", "tags": ["plain"]}},
+        library_id=1,
+        rules=[],
+    )
+    assert res_unchanged["after"]["content_rating"] == "MATURE"
+    assert res_unchanged["changed"] is False
+    assert res_unchanged["writeback_metadata"] == {}
+    assert res_unchanged["writeback_clear_flags"] == {}
+
+
+@pytest.mark.asyncio
+async def test_content_rating_db_migration_sync_series_aggregation_and_writeback(tmp_path, monkeypatch):
+    # Create a legacy metadata_rules table without content_rating column to test migration
+    db_file = tmp_path / "legacy_content_rating.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute(
+        """
+        CREATE TABLE metadata_rules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            position INTEGER NOT NULL DEFAULT 0,
+            source_field TEXT NOT NULL,
+            match_type TEXT NOT NULL DEFAULT 'case_insensitive',
+            match_pattern TEXT NOT NULL,
+            action TEXT NOT NULL,
+            target_field TEXT,
+            target_value TEXT,
+            age_rating INTEGER,
+            age_rating_mode TEXT NOT NULL DEFAULT 'max',
+            library_id INTEGER,
+            stop_on_match INTEGER NOT NULL DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(str(db_file))
+    await db.connect()
+
+    # Migration should allow storing both combined and content-only rules
+    r1 = await db.create_metadata_rule({
+        "name": "Explicit Tag -> 18+ / EXPLICIT",
+        "source_field": "tag",
+        "match_type": "case_insensitive",
+        "match_pattern": "nsfw",
+        "action": "set_age_rating",
+        "age_rating": 18,
+        "content_rating": "EXPLICIT",
+    })
+    assert r1["content_rating"] == "EXPLICIT"
+
+    r2 = await db.create_metadata_rule({
+        "name": "Teen Tag -> TEEN",
+        "source_field": "tag",
+        "match_type": "case_insensitive",
+        "match_pattern": "teen",
+        "action": "set_age_rating",
+        "content_rating": "TEEN",
+    })
+    assert r2["content_rating"] == "TEEN"
+    assert r2["age_rating"] is None
+
+    updated_r2 = await db.update_metadata_rule(r2["id"], {"content_rating": "MATURE"})
+    assert updated_r2["content_rating"] == "MATURE"
+
+    remote_books = [
+        {
+            "id": 950,
+            "libraryId": 1,
+            "addedOn": "2026-01-01T00:00:00Z",
+            "primaryFile": {"bookType": "CBZ", "fileName": "vol1.cbz", "fileSizeKb": 100},
+            "metadata": {
+                "title": "Vol 1",
+                "seriesName": "Rated Series",
+                "seriesNumber": 1,
+                "pageCount": 40,
+                "tags": ["teen"],
+            },
+        },
+        {
+            "id": 951,
+            "libraryId": 1,
+            "addedOn": "2026-01-01T00:00:00Z",
+            "primaryFile": {"bookType": "CBZ", "fileName": "vol2.cbz", "fileSizeKb": 100},
+            "metadata": {
+                "title": "Vol 2",
+                "seriesName": "Rated Series",
+                "seriesNumber": 2,
+                "pageCount": 40,
+                "tags": ["nsfw"],
+            },
+        },
+    ]
+    writeback_calls = []
+
+    async def fake_get_libraries():
+        return [{"id": 1, "name": "Lib 1", "paths": [{"path": "/lib1"}]}]
+
+    async def fake_get_library_books(lib_id):
+        return [json.loads(json.dumps(b)) for b in remote_books]
+
+    async def fake_update_book_metadata(book_id, metadata, token=None, clear_flags=None):
+        writeback_calls.append({"book_id": book_id, "metadata": metadata, "clear_flags": clear_flags})
+        return {"id": book_id, "metadata": metadata}
+
+    monkeypatch.setattr(grimmory_client, "get_libraries", fake_get_libraries)
+    monkeypatch.setattr(grimmory_client, "get_library_books", fake_get_library_books)
+    monkeypatch.setattr(grimmory_client, "update_book_metadata", fake_update_book_metadata)
+    monkeypatch.setattr(settings, "metadata_rules_enabled", True)
+    monkeypatch.setattr(settings, "metadata_rules_writeback_enabled", False)
+
+    rule_svc = MetadataRuleService(db)
+    sync_svc = SyncService(db, PageCalculator(db), metadata_rule_service=rule_svc)
+    await sync_svc.sync_all_metadata()
+    assert len(writeback_calls) == 0
+
+    # Check both books and series aggregation after proxy-only sync
+    b950 = await db.get_book_by_id(950)
+    b951 = await db.get_book_by_id(951)
+    assert json.loads(b950["raw_json"])["metadata"]["contentRating"] == "MATURE"
+    assert json.loads(b951["raw_json"])["metadata"]["ageRating"] == 18
+    assert json.loads(b951["raw_json"])["metadata"]["contentRating"] == "EXPLICIT"
+
+    series_list, _ = await db.get_series_list(library_id=1)
+    assert len(series_list) == 1
+    s_raw = json.loads(series_list[0]["raw_json"])
+    assert s_raw["ageRating"] == 18
+    assert s_raw["contentRating"] == "EXPLICIT"
+
+    # Preview reports content_rating diffs against upstream_raw_json
+    prev = await rule_svc.preview_rules()
+    assert prev["affected_books"] == 2
+    diff_by_id = {d["book_id"]: d for d in prev["sample_diffs"]}
+    assert diff_by_id[950]["after"]["content_rating"] == "MATURE"
+    assert diff_by_id[951]["after"]["content_rating"] == "EXPLICIT"
+    assert diff_by_id[951]["after"]["age_rating"] == 18
+
+    # Apply with writeback pushes both MATURE (book 950) and EXPLICIT + ageRating=18 (book 951)
+    await rule_svc.apply_all_rules(writeback=True)
+    wb_by_id = {c["book_id"]: c["metadata"] for c in writeback_calls}
+    assert wb_by_id[950] == {"contentRating": "MATURE"}
+    assert wb_by_id[951] == {"ageRating": 18, "contentRating": "EXPLICIT"}
+
+    series_after, _ = await db.get_series_list(library_id=1)
+    assert json.loads(series_after[0]["raw_json"])["contentRating"] == "EXPLICIT"
+
+    await app_db.connect()
+    AuthService.cache_session(_admin_session())
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res = await client.post(
+            "/admin/api/metadata/rules",
+            headers={"Authorization": "Bearer tok_meta_admin"},
+            json={
+                "name": "API Content Rating",
+                "source_field": "genre",
+                "match_type": "case_insensitive",
+                "match_pattern": "ecchi",
+                "action": "set_age_rating",
+                "content_rating": "ADULT",
+                "age_rating_mode": "max",
+            },
+        )
+        assert res.status_code == 201
+        created = res.json()["rule"]
+        assert created["content_rating"] == "ADULT"
+        assert created["age_rating"] is None
+        await client.delete(
+            f"/admin/api/metadata/rules/{created['id']}",
+            headers={"Authorization": "Bearer tok_meta_admin"},
+        )
+
+
+

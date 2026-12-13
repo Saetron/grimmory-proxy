@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Automatic Removal of Author Names from Tags**:
   - Added dynamic author match types (`matches_book_authors` and `matches_any_author`) to `MetadataRuleService` (`app/services/metadata_rules.py`) and `SyncService`, matching case-insensitively across whitespace, `"Last, First"` ↔ `"First Last"` ordering, and common prefixes (`author:`, `artist:`, `writer:`, `creator:`, `by:`).
   - Added **Matches Book's Authors**, **Matches Any Catalog Author**, and a one-click **Strip Author Tags** action to `/metadata` (`app/templates/metadata.html`, `app/static/metadata.js`).
+- **Grimmory Content Rating Mapping**:
+  - Extended `set_age_rating` metadata rules, DB schema (`metadata_rules.content_rating` migration), `MetadataRuleService`, `SyncService` series aggregation, and `/metadata` Admin UI so rules can map **Content Rating** (`EVERYONE`, `TEEN`, `MATURE`, `ADULT`, `EXPLICIT`) alongside or independently of numeric **Age Rating** (`0+`) with `max` / `overwrite` modes, preview diffs, and Grimmory `contentRating` writeback (`clearFlags` supported).
+
+### Fixed
+- **Metadata Rules Table Layout & Button Wrapping**:
+  - Fixed `.chip-pill` border radius, whitespace wrapping, and table cell padding in `app/static/style.css` and `app/static/metadata.js` so multi-word badges (such as `Remove Lines` and `description · exact (ci)`) render cleanly instead of forming tall ovals, and kept the `↑` `↓` `Edit` `Del` row controls aligned on a single line.
 
 ## [1.14.1] - 2026-12-13
 

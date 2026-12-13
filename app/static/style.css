@@ -225,6 +225,7 @@ body {
   transition: all 0.15s cubic-bezier(0.32, 0.72, 0, 1);
   text-decoration: none;
   line-height: 1;
+  white-space: nowrap;
 }
 
 .btn-primary {
@@ -284,7 +285,7 @@ body {
 }
 
 .btn:disabled {
-  opacity: 0.6;
+  opacity: 0.4;
   cursor: not-allowed;
   transform: none !important;
 }
@@ -623,6 +624,11 @@ code {
   gap: 0.35rem;
 }
 
+.btn-icon-sm {
+  min-inline-size: 26px;
+  padding: 0.25rem 0.35rem;
+}
+
 .btn-danger-ghost {
   background: transparent;
   color: #ef4444;
@@ -705,13 +711,24 @@ code {
   display: inline-flex;
   align-items: center;
   gap: 0.25rem;
-  padding: 0.15rem 0.5rem;
-  border-radius: var(--radius-full);
+  padding: 0.2rem 0.5rem;
+  border-radius: var(--radius-sm);
   font-size: 0.72rem;
   font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
   background: rgba(255, 255, 255, 0.06);
   border: 1px solid var(--color-border);
   color: var(--color-text-secondary);
+}
+.chip-pill-block {
+  display: block;
+  white-space: pre-wrap;
+  margin-top: 0.2rem;
+}
+#preview-diffs-list .chip-pill {
+  white-space: normal;
+  word-break: break-word;
 }
 .chip-pill-primary {
   background: var(--color-primary-light);
@@ -737,9 +754,80 @@ code {
   padding: 0.2rem 0.5rem;
   font-size: 0.75rem;
   font-weight: 600;
+  white-space: nowrap;
 }
 .chip-btn:hover {
   border-color: var(--color-primary);
   color: var(--color-primary);
+}
+
+.meta-rules-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.75fr) minmax(320px, 390px);
+  gap: 1.25rem;
+  align-items: start;
+}
+.meta-rules-grid > * {
+  min-inline-size: 0;
+}
+@media (max-width: 1080px) {
+  .meta-rules-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.table-responsive {
+  overflow-x: auto;
+  scrollbar-gutter: stable;
+  max-inline-size: 100%;
+}
+.data-table th,
+.data-table td {
+  padding: 0.65rem 0.65rem;
+  vertical-align: middle;
+  text-align: left;
+}
+.data-table th:first-child,
+.data-table td:first-child {
+  padding-inline-start: 0.35rem;
+}
+.data-table th:last-child,
+.data-table td:last-child {
+  padding-inline-end: 0.35rem;
+}
+.data-table .col-tight {
+  width: 1%;
+  white-space: nowrap;
+}
+.data-table .col-center {
+  text-align: center;
+}
+
+.rule-controls {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 0.25rem;
+}
+.rule-pattern-code {
+  display: inline-block;
+  max-inline-size: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+.tax-quick-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 0.3rem;
+}
+.age-presets-row {
+  display: flex;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+  flex-wrap: balance;
+  margin-bottom: 0.65rem;
 }
 

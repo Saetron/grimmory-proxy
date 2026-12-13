@@ -3,7 +3,7 @@
 {% block title %}Taxonomy & Metadata Rules - Grimmory Proxy Admin{% endblock %}
 
 {% block content %}
-<div style="max-width: 1200px; margin: 0 auto;">
+<div>
   <!-- Header -->
   <div style="margin-bottom: 1.5rem; display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 1rem;">
     <div>
@@ -15,7 +15,7 @@
         <span>Taxonomy &amp; Metadata Rules</span>
       </h1>
       <p style="color: var(--color-text-muted); font-size: 0.875rem; margin-top: 0.25rem;">
-        Browse normalized authors, tags, genres, and moods; define user-ordered rewrite, removal, description-line cleanup, and age-rating rules; and choose proxy-only or Grimmory writeback mode.
+        Browse normalized authors, tags, genres, and moods; define user-ordered rewrite, removal, description-line cleanup, and age/content-rating rules; and choose proxy-only or Grimmory writeback mode.
       </p>
     </div>
   </div>
@@ -85,7 +85,7 @@
         <label for="cfg-writeback-enabled">Modification Scope</label>
         <select id="cfg-writeback-enabled" class="form-control">
           <option value="false" {% if not metadata_rules_writeback_enabled %}selected{% endif %}>Proxy-Side Only (Safe — keeps Grimmory untouched)</option>
-          <option value="true" {% if metadata_rules_writeback_enabled %}selected{% endif %}>Write Back to Grimmory (Syncs authors, tags, genres/categories, moods, descriptions, age ratings)</option>
+          <option value="true" {% if metadata_rules_writeback_enabled %}selected{% endif %}>Write Back to Grimmory (Syncs authors, tags, genres/categories, moods, descriptions, age &amp; content ratings)</option>
         </select>
       </div>
       <div style="display: flex; align-items: flex-end;">
@@ -123,7 +123,7 @@
 
   <!-- Tab 1: Rules & Evaluation Order -->
   <div id="tab-panel-rules">
-    <div style="display: grid; grid-template-columns: 1.55fr 1fr; gap: 1.25rem; align-items: start;" class="meta-rules-grid">
+    <div class="meta-rules-grid">
       <!-- Ordered Rules Table -->
       <div class="panel-card">
         <div class="panel-header">
@@ -139,16 +139,16 @@
           </div>
         </div>
 
-        <div class="table-responsive" style="overflow-x: auto;">
-          <table class="data-table" style="width: 100%;">
+        <div class="table-responsive" tabindex="0" role="region" aria-label="Ordered metadata rules">
+          <table class="data-table">
             <thead>
               <tr>
-                <th style="width: 66px;">Order</th>
+                <th class="col-tight">Order</th>
                 <th>Rule</th>
                 <th>Match</th>
                 <th>Action</th>
-                <th style="width: 70px;">On</th>
-                <th style="width: 120px;">Controls</th>
+                <th class="col-tight col-center">On</th>
+                <th class="col-tight">Controls</th>
               </tr>
             </thead>
             <tbody id="rules-tbody"></tbody>
@@ -211,7 +211,7 @@
               <option value="remove">Remove Matched Value</option>
               <option value="move_to">Move to Another Field</option>
               <option value="copy_to">Copy to Another Field</option>
-              <option value="set_age_rating">Set Age Rating (Komga)</option>
+              <option value="set_age_rating">Set Age / Content Rating</option>
             </select>
           </div>
 
@@ -235,24 +235,39 @@
             <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem;">
               <div class="form-group">
                 <label for="rule-age-rating">Age Rating (0+)</label>
-                <input type="number" id="rule-age-rating" class="form-control" min="0" placeholder="18">
+                <input type="number" id="rule-age-rating" class="form-control" min="0" placeholder="e.g. 18">
               </div>
               <div class="form-group">
-                <label for="rule-age-mode">Rating Mode</label>
-                <select id="rule-age-mode" class="form-control">
-                  <option value="max">Keep Highest (max)</option>
-                  <option value="overwrite">Overwrite</option>
+                <label for="rule-content-rating">Content Rating (Grimmory)</label>
+                <select id="rule-content-rating" class="form-control">
+                  <option value="">(Unchanged)</option>
+                  <option value="EVERYONE">Everyone</option>
+                  <option value="TEEN">Teen</option>
+                  <option value="MATURE">Mature</option>
+                  <option value="ADULT">Adult</option>
+                  <option value="EXPLICIT">Explicit</option>
                 </select>
               </div>
             </div>
-            <div style="display: flex; gap: 0.35rem; flex-wrap: wrap; margin-bottom: 0.9rem;">
+            <div class="form-group" style="margin-bottom: 0.75rem;">
+              <label for="rule-age-mode">Rating Mode</label>
+              <select id="rule-age-mode" class="form-control">
+                <option value="max">Keep Highest (max)</option>
+                <option value="overwrite">Overwrite</option>
+              </select>
+            </div>
+            <div class="age-presets-row">
               <button type="button" class="chip-btn age-preset-btn" data-age="0">0+</button>
               <button type="button" class="chip-btn age-preset-btn" data-age="6">6+</button>
+              <button type="button" class="chip-btn age-preset-btn" data-age="10">10+</button>
               <button type="button" class="chip-btn age-preset-btn" data-age="12">12+</button>
               <button type="button" class="chip-btn age-preset-btn" data-age="13">13+</button>
               <button type="button" class="chip-btn age-preset-btn" data-age="16">16+</button>
               <button type="button" class="chip-btn age-preset-btn" data-age="18">18+</button>
             </div>
+            <p style="font-size: 0.74rem; color: var(--color-text-muted); margin-bottom: 0.9rem;">
+              Set Age Rating (Komga + Grimmory), Content Rating (Grimmory), or both.
+            </p>
           </div>
 
           <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem;">
@@ -322,14 +337,14 @@
         </div>
       </div>
 
-      <div class="table-responsive" style="overflow-x: auto;">
-        <table class="data-table" style="width: 100%;">
+      <div class="table-responsive" tabindex="0" role="region" aria-label="Taxonomy browser">
+        <table class="data-table">
           <thead>
             <tr>
               <th>Name</th>
               <th id="tax-role-col" style="display: none;">Role</th>
-              <th style="width: 110px;">Books</th>
-              <th style="width: 320px;">Quick Create Rule</th>
+              <th class="col-tight">Books</th>
+              <th class="col-tight">Quick Create Rule</th>
             </tr>
           </thead>
           <tbody id="tax-tbody"></tbody>
@@ -346,14 +361,6 @@
     </div>
   </div>
 </div>
-
-<style>
-@media (max-width: 920px) {
-  .meta-rules-grid {
-    grid-template-columns: 1fr !important;
-  }
-}
-</style>
 {% endblock %}
 
 {% block scripts %}

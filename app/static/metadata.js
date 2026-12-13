@@ -44,6 +44,21 @@ function el(tag, className, text) {
 }
 
 const DYNAMIC_AUTHOR_MATCH_TYPES = new Set(["matches_book_authors", "matches_any_author"]);
+const MATCH_TYPE_LABELS = {
+  case_insensitive: "exact (ci)",
+  exact: "exact",
+  contains: "contains",
+  regex: "regex",
+  matches_book_authors: "book authors",
+  matches_any_author: "any author",
+};
+const CONTENT_RATING_LABELS = {
+  EVERYONE: "Everyone",
+  TEEN: "Teen",
+  MATURE: "Mature",
+  ADULT: "Adult",
+  EXPLICIT: "Explicit",
+};
 
 function updateActionFieldVisibility() {
   const sourceSelect = document.getElementById("rule-source-field");
@@ -137,6 +152,7 @@ function resetRuleForm() {
   document.getElementById("rule-target-field").value = "genre";
   document.getElementById("rule-target-value").value = "";
   document.getElementById("rule-age-rating").value = "";
+  document.getElementById("rule-content-rating").value = "";
   document.getElementById("rule-age-mode").value = "max";
   document.getElementById("rule-library-id").value = "";
   document.getElementById("rule-stop-on-match").value = "false";
@@ -156,6 +172,7 @@ function loadRuleIntoForm(rule) {
   document.getElementById("rule-target-field").value = rule.target_field || "genre";
   document.getElementById("rule-target-value").value = rule.target_value || "";
   document.getElementById("rule-age-rating").value = rule.age_rating !== null && rule.age_rating !== undefined ? String(rule.age_rating) : "";
+  document.getElementById("rule-content-rating").value = rule.content_rating ? String(rule.content_rating).toUpperCase() : "";
   document.getElementById("rule-age-mode").value = rule.age_rating_mode || "max";
   document.getElementById("rule-library-id").value = rule.library_id !== null && rule.library_id !== undefined ? String(rule.library_id) : "";
   document.getElementById("rule-stop-on-match").value = rule.stop_on_match ? "true" : "false";
@@ -176,6 +193,7 @@ function prefillQuickRule(kind, value, action) {
     document.getElementById("rule-target-field").value = kind === "genre" ? "tag" : "genre";
   } else if (action === "set_age_rating") {
     document.getElementById("rule-age-rating").value = "18";
+    document.getElementById("rule-content-rating").value = "";
   }
   updateActionFieldVisibility();
   const focusEl = action === "alias" ? document.getElementById("rule-target-value") : document.getElementById("rule-name");
@@ -187,7 +205,7 @@ function describeAction(rule) {
   if (rule.action === "alias") {
     return isDesc ? `Rewrite Lines → ${rule.target_value || ""}` : `Alias → ${rule.target_value || ""}`;
   }
-  if (rule.action === "remove") return isDesc ? "Remove Matching Lines" : "Remove";
+  if (rule.action === "remove") return isDesc ? "Remove Lines" : "Remove";
   if (rule.action === "copy_to") {
     return rule.target_value
       ? `Copy → ${rule.target_field} (${rule.target_value})`
@@ -199,7 +217,17 @@ function describeAction(rule) {
       : `Move → ${rule.target_field}`;
   }
   if (rule.action === "set_age_rating") {
-    return `Age ${rule.age_rating}+ (${rule.age_rating_mode || "max"})`;
+    const parts = [];
+    if (rule.age_rating !== null && rule.age_rating !== undefined) {
+      parts.push(`Age ${rule.age_rating}+`);
+    }
+    if (rule.content_rating) {
+      const crKey = String(rule.content_rating).toUpperCase();
+      const crLabel = CONTENT_RATING_LABELS[crKey] || rule.content_rating;
+      parts.push(parts.length ? crLabel : `Content: ${crLabel}`);
+    }
+    const mode = rule.age_rating_mode || "max";
+    return parts.length ? `${parts.join(" · ")} (${mode})` : `Set Rating (${mode})`;
   }
   return rule.action;
 }
@@ -254,7 +282,7 @@ function renderRulesTable() {
     });
 
     // Order column
-    const tdOrder = el("td");
+    const tdOrder = el("td", "col-tight");
     const orderWrap = el("div");
     orderWrap.style.display = "flex";
     orderWrap.style.alignItems = "center";
@@ -289,7 +317,10 @@ function renderRulesTable() {
 
     // Match column
     const tdMatch = el("td");
-    tdMatch.appendChild(el("span", "chip-pill", `${rule.source_field} (${rule.match_type})`));
+    const matchLabel = `${rule.source_field} · ${MATCH_TYPE_LABELS[rule.match_type] || rule.match_type}`;
+    const matchPill = el("span", "chip-pill", matchLabel);
+    matchPill.title = `${rule.source_field} (${rule.match_type})`;
+    tdMatch.appendChild(matchPill);
     const patCode = el("div");
     patCode.style.marginTop = "0.2rem";
     if (rule.match_type === "matches_book_authors") {
@@ -297,7 +328,8 @@ function renderRulesTable() {
     } else if (rule.match_type === "matches_any_author") {
       patCode.appendChild(el("span", "chip-pill chip-pill-primary", "Any catalog author"));
     } else {
-      const codeEl = el("code", null, rule.match_pattern);
+      const codeEl = el("code", "rule-pattern-code", rule.match_pattern);
+      codeEl.title = rule.match_pattern;
       patCode.appendChild(codeEl);
     }
     tdMatch.appendChild(patCode);
@@ -307,10 +339,14 @@ function renderRulesTable() {
     const actClass = rule.action === "remove"
       ? "chip-pill chip-pill-danger"
       : (rule.action === "set_age_rating" ? "chip-pill chip-pill-primary" : "chip-pill chip-pill-success");
-    tdAction.appendChild(el("span", actClass, describeAction(rule)));
+    const actPill = el("span", actClass, describeAction(rule));
+    if (rule.action === "remove" && rule.source_field === "description") {
+      actPill.title = "Remove matching lines from description";
+    }
+    tdAction.appendChild(actPill);
 
     // Enabled toggle
-    const tdEnabled = el("td");
+    const tdEnabled = el("td", "col-tight col-center");
     const chk = document.createElement("input");
     chk.type = "checkbox";
     chk.checked = Boolean(rule.enabled);
@@ -318,22 +354,21 @@ function renderRulesTable() {
     tdEnabled.appendChild(chk);
 
     // Controls
-    const tdCtrl = el("td");
-    const ctrlWrap = el("div");
-    ctrlWrap.style.display = "flex";
-    ctrlWrap.style.gap = "0.25rem";
-    ctrlWrap.style.flexWrap = "wrap";
+    const tdCtrl = el("td", "col-tight");
+    const ctrlWrap = el("div", "rule-controls");
 
-    const btnUp = el("button", "btn btn-sm btn-ghost", "↑");
+    const btnUp = el("button", "btn btn-sm btn-ghost btn-icon-sm", "↑");
     btnUp.type = "button";
     btnUp.disabled = idx === 0;
     btnUp.title = "Move up";
+    btnUp.setAttribute("aria-label", "Move rule up");
     btnUp.addEventListener("click", () => moveRule(idx, -1));
 
-    const btnDown = el("button", "btn btn-sm btn-ghost", "↓");
+    const btnDown = el("button", "btn btn-sm btn-ghost btn-icon-sm", "↓");
     btnDown.type = "button";
     btnDown.disabled = idx === currentRules.length - 1;
     btnDown.title = "Move down";
+    btnDown.setAttribute("aria-label", "Move rule down");
     btnDown.addEventListener("click", () => moveRule(idx, 1));
 
     const btnEdit = el("button", "btn btn-sm btn-secondary", "Edit");
@@ -419,6 +454,7 @@ async function saveRuleForm(e) {
   const ruleId = document.getElementById("rule-id").value.trim();
   const action = document.getElementById("rule-action").value;
   const ageRaw = document.getElementById("rule-age-rating").value.trim();
+  const contentRaw = document.getElementById("rule-content-rating").value.trim();
   const libRaw = document.getElementById("rule-library-id").value.trim();
 
   const matchTypeVal = document.getElementById("rule-match-type").value;
@@ -433,6 +469,7 @@ async function saveRuleForm(e) {
     target_field: (action === "copy_to" || action === "move_to") ? document.getElementById("rule-target-field").value : null,
     target_value: (action === "alias" || action === "copy_to" || action === "move_to") ? (document.getElementById("rule-target-value").value.trim() || null) : null,
     age_rating: action === "set_age_rating" && ageRaw !== "" ? Number(ageRaw) : null,
+    content_rating: action === "set_age_rating" && contentRaw !== "" ? contentRaw : null,
     age_rating_mode: document.getElementById("rule-age-mode").value,
     library_id: libRaw !== "" ? Number(libRaw) : null,
     stop_on_match: document.getElementById("rule-stop-on-match").value === "true",
@@ -535,6 +572,7 @@ async function runPreview() {
         ["Genres", diff.before.genres || [], diff.after.genres || []],
         ["Moods", diff.before.moods || [], diff.after.moods || []],
         ["Age Rating", diff.before.age_rating !== null && diff.before.age_rating !== undefined ? [String(diff.before.age_rating)] : [], diff.after.age_rating !== null && diff.after.age_rating !== undefined ? [String(diff.after.age_rating)] : []],
+        ["Content Rating", diff.before.content_rating ? [diff.before.content_rating] : [], diff.after.content_rating ? [diff.after.content_rating] : []],
       ];
 
       fields.forEach(([label, bArr, aArr]) => {
@@ -561,16 +599,8 @@ async function runPreview() {
         const lbl = el("div", null, "Description:");
         lbl.style.fontWeight = "600";
         lbl.style.color = "var(--color-text-secondary)";
-        const beforeBox = el("pre", "chip-pill chip-pill-danger", bDesc || "(empty)");
-        beforeBox.style.whiteSpace = "pre-wrap";
-        beforeBox.style.display = "block";
-        beforeBox.style.marginTop = "0.2rem";
-        beforeBox.style.borderRadius = "var(--radius-sm)";
-        const afterBox = el("pre", "chip-pill chip-pill-success", aDesc || "(empty)");
-        afterBox.style.whiteSpace = "pre-wrap";
-        afterBox.style.display = "block";
-        afterBox.style.marginTop = "0.2rem";
-        afterBox.style.borderRadius = "var(--radius-sm)";
+        const beforeBox = el("pre", "chip-pill chip-pill-block chip-pill-danger", bDesc || "(empty)");
+        const afterBox = el("pre", "chip-pill chip-pill-block chip-pill-success", aDesc || "(empty)");
         row.append(lbl, beforeBox, afterBox);
         card.appendChild(row);
       }
@@ -586,7 +616,7 @@ async function runPreview() {
 async function applyRules(writeback) {
   if (writeback) {
     const ok = confirm(
-      "This will apply active rules and WRITE modified authors, tags, genres (categories), moods, descriptions, and age ratings back to your upstream Grimmory server. Continue?"
+      "This will apply active rules and WRITE modified authors, tags, genres (categories), moods, descriptions, and age & content ratings back to your upstream Grimmory server. Continue?"
     );
     if (!ok) return;
   }
@@ -735,11 +765,8 @@ async function loadTaxonomy() {
 
         tr.appendChild(el("td", null, String(item.count || 0)));
 
-        const tdAct = el("td");
-        const actWrap = el("div");
-        actWrap.style.display = "flex";
-        actWrap.style.gap = "0.3rem";
-        actWrap.style.flexWrap = "wrap";
+        const tdAct = el("td", "col-tight");
+        const actWrap = el("div", "tax-quick-actions");
 
         const bAlias = el("button", "chip-btn", "Alias");
         bAlias.type = "button";
@@ -753,8 +780,9 @@ async function loadTaxonomy() {
         bMove.type = "button";
         bMove.addEventListener("click", () => prefillQuickRule(currentTaxKind, item.name, "move_to"));
 
-        const bAge = el("button", "chip-btn", "Age Rating");
+        const bAge = el("button", "chip-btn", "Rating");
         bAge.type = "button";
+        bAge.title = "Create Age / Content Rating rule";
         bAge.addEventListener("click", () => prefillQuickRule(currentTaxKind, item.name, "set_age_rating"));
 
         actWrap.append(bAlias, bRemove, bMove, bAge);

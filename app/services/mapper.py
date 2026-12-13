@@ -164,6 +164,10 @@ def extract_moods(data: Dict[str, Any]) -> List[str]:
     return _extract_string_list(data, ("moods", "mood"))
 
 
+VALID_CONTENT_RATINGS = ("EVERYONE", "TEEN", "MATURE", "ADULT", "EXPLICIT")
+CONTENT_RATING_RANK = {val: idx for idx, val in enumerate(VALID_CONTENT_RATINGS)}
+
+
 def extract_age_rating(data: Dict[str, Any]) -> Optional[int]:
     """Extracts an integer age rating from book or metadata dict if valid (>= 0)."""
     if not isinstance(data, dict):
@@ -180,6 +184,19 @@ def extract_age_rating(data: Dict[str, Any]) -> Optional[int]:
                     return parsed
             except (ValueError, TypeError):
                 continue
+    return None
+
+
+def extract_content_rating(data: Dict[str, Any]) -> Optional[str]:
+    """Extracts a normalized content rating string from book or metadata dict if present."""
+    if not isinstance(data, dict):
+        return None
+    meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    for container in (meta, data):
+        for key in ("contentRating", "content_rating"):
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip().upper()
     return None
 
 
