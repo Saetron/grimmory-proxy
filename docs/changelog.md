@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Dependencies
+- Merged open Dependabot PRs updating `fastapi` (`>=0.166.0`), `uvicorn` (`>=0.56.0`), `pydantic` (`>=2.14.4`), `pydantic-settings` (`>=2.16.4`), `httpx` (`>=0.29.0`), `pypdf` (`>=7.3.1`), `python-multipart` (`>=0.0.34`), `pytest-asyncio` (`>=1.5.0`), and `zensical` (`>=0.1.6`).
+
 ## [1.13.0] - 2026-11-15
 
 ### Added
