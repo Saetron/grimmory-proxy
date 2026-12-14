@@ -1,9 +1,14 @@
 {% extends "base.html" %}
 
-{% block title %}Statistics & Page Engine - Grimmory Proxy Admin{% endblock %}
+{% block title %}Catalog & Bridge Statistics - Grimmory Proxy Admin{% endblock %}
 
 {% block content %}
-<div style="max-width: 1200px; margin: 0 auto;">
+{% set tax = stats.taxonomy_counts | default({}) %}
+{% set read_act = stats.reading_activity | default({}) %}
+{% set distinct_tax_total = (tax.authors_count | default(0)) + (tax.tags_count | default(0)) + (tax.genres_count | default(0)) + (tax.moods_count | default(0)) + (tax.publishers_count | default(0)) %}
+{% set total_kb = stats.total_file_size_kb | default(0) %}
+
+<div style="max-width: 1240px; margin: 0 auto;">
   <div style="margin-bottom: 1.5rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem;">
     <div>
       <h1 style="font-size: 1.5rem; font-weight: 800; color: var(--color-text-strong); display: flex; align-items: center; gap: 0.6rem;">
@@ -12,260 +17,142 @@
           <line x1="12" y1="20" x2="12" y2="4"></line>
           <line x1="6" y1="20" x2="6" y2="14"></line>
         </svg>
-        <span>Library Metrics & Page Enrichment</span>
+        <span>Catalog &amp; Bridge Statistics</span>
       </h1>
       <p style="color: var(--color-text-muted); font-size: 0.875rem; margin-top: 0.25rem;">
-        Detailed breakdown of Grimmory catalog books, format distribution, and page calculation status.
+        Library volume, format &amp; age-rating distribution, metadata completeness, user reading activity, and taxonomy analytics stored in the bridge.
       </p>
+    </div>
+    <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+      <a href="/pages" class="btn btn-secondary btn-sm">Page Engine →</a>
+      <a href="/metadata" class="btn btn-ghost btn-sm">Metadata &amp; Rules →</a>
     </div>
   </div>
 
-  <!-- KPI Stats Grid -->
-  <div class="stats-grid" style="margin-bottom: 1.5rem;">
+  <!-- 6-Card KPI Grid -->
+  <div class="stats-grid stats-grid-compact" style="margin-bottom: 1.5rem;">
     <div class="stat-card">
       <div class="stat-header">
         <div class="stat-title">Total Books</div>
-        <div class="stat-icon" style="color: var(--color-primary); background: var(--color-primary-light);">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
-            <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
-          </svg>
-        </div>
       </div>
-      <div class="stat-value" id="stat-books-count">{{ "{:,}".format(stats.books_count) }}</div>
-      <div class="stat-desc">Cached from Grimmory catalog</div>
+      <div class="stat-value" id="stat-books-count">{{ "{:,}".format(stats.books_count | default(0)) }}</div>
+      <div class="stat-desc">
+        {% if stats.deleted_books_count %}
+          {{ "{:,}".format(stats.deleted_books_count) }} archived/deleted rows
+        {% else %}
+          Active cached catalog books
+        {% endif %}
+      </div>
     </div>
 
     <div class="stat-card">
       <div class="stat-header">
-        <div class="stat-title">Books with Pages</div>
-        <div class="stat-icon" style="color: var(--color-success); background: var(--color-success-bg);">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path>
-            <polyline points="22 4 12 14.01 9 11.01"></polyline>
-          </svg>
-        </div>
+        <div class="stat-title">Series &amp; Libraries</div>
       </div>
-      <div class="stat-value" style="color: var(--color-success);" id="stat-with-pages">{{ "{:,}".format(stats.books_with_pages) }}</div>
-      <div class="stat-desc">Enriched with page counts</div>
+      <div class="stat-value" id="stat-series-count">{{ "{:,}".format(stats.series_count | default(0)) }}</div>
+      <div class="stat-desc"><span id="stat-libs-count">{{ stats.libraries_count | default(0) }}</span> Grimmory libraries</div>
     </div>
 
     <div class="stat-card">
       <div class="stat-header">
-        <div class="stat-title">Missing Page Count</div>
-        <div class="stat-icon" style="color: var(--color-danger); background: var(--color-danger-bg);">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="10"></circle>
-            <line x1="12" y1="8" x2="12" y2="12"></line>
-            <line x1="12" y1="16" x2="12.01" y2="16"></line>
-          </svg>
-        </div>
+        <div class="stat-title">Calculated Pages</div>
       </div>
-      <div class="stat-value" style="color: var(--color-danger);" id="stat-missing-pages">{{ "{:,}".format(stats.books_missing_pages) }}</div>
-      <div class="stat-desc">Awaiting background calculation</div>
+      <div class="stat-value" style="color: var(--color-success);" id="stat-total-pages">{{ "{:,}".format(stats.total_pages | default(0)) }}</div>
+      <div class="stat-desc">{{ "{:.1f}".format(stats.avg_pages_per_book | default(0.0)) }} avg pages/book (<span id="stat-with-pages">{{ "{:,}".format(stats.books_with_pages | default(0)) }}</span> books)</div>
     </div>
 
     <div class="stat-card">
       <div class="stat-header">
-        <div class="stat-title">Libraries & Series</div>
-        <div class="stat-icon" style="color: #a855f7; background: rgba(168, 85, 247, 0.12);">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
-            <polyline points="2 17 12 22 22 17"></polyline>
-            <polyline points="2 12 12 17 22 12"></polyline>
-          </svg>
-        </div>
+        <div class="stat-title">Catalog Size</div>
       </div>
-      <div class="stat-value" id="stat-series-count">{{ "{:,}".format(stats.series_count) }}</div>
-      <div class="stat-desc"><span id="stat-libs-count">{{ stats.libraries_count }}</span> Grimmory libraries mapped</div>
+      <div class="stat-value">
+        {% if total_kb >= 1048576 %}
+          {{ "{:.2f}".format(total_kb / 1048576) }} GB
+        {% else %}
+          {{ "{:.1f}".format(total_kb / 1024) }} MB
+        {% endif %}
+      </div>
+      <div class="stat-desc">Combined book file footprint</div>
+    </div>
+
+    <div class="stat-card">
+      <div class="stat-header">
+        <div class="stat-title">Reading Activity</div>
+      </div>
+      <div class="stat-value">{{ "{:,}".format(read_act.completed_books | default(0)) }}</div>
+      <div class="stat-desc">{{ "{:,}".format(read_act.in_progress_books | default(0)) }} in progress · {{ read_act.active_readers | default(0) }} readers</div>
+    </div>
+
+    <div class="stat-card">
+      <div class="stat-header">
+        <div class="stat-title">Taxonomy &amp; Rules</div>
+      </div>
+      <div class="stat-value" style="color: var(--color-primary);">{{ "{:,}".format(distinct_tax_total) }}</div>
+      <div class="stat-desc">{{ tax.rules_enabled | default(0) }} / {{ tax.rules_total | default(0) }} active rules</div>
     </div>
   </div>
 
-  <!-- Page Calculation Action Panel -->
+  <!-- Libraries Breakdown -->
   <div class="panel-card" style="margin-bottom: 1.5rem;">
     <div class="panel-header">
-      <div>
-        <div class="panel-title">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="3"></circle>
-            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
-          </svg>
-          <span>Page Calculation Engine</span>
-        </div>
-        <p style="color: var(--color-text-muted); font-size: 0.85rem; margin-top: 0.35rem; line-height: 1.45;">
-          Computes page counts for Komga readers (Komic, Mihon, Tachiyomi, Panels, Kuro) and writes them back to Grimmory.
-          Novels follow the <strong>Calibre ADE algorithm</strong> (1,024 chars/page) and comic archives count <strong>1 image = 1 page</strong>.
-        </p>
+      <div class="panel-title">
+        <span>Libraries Breakdown</span>
       </div>
+      <span class="chip-pill">{{ stats.libraries_breakdown | length }} Libraries</span>
     </div>
-
-    <div>
-      <div style="display: flex; justify-content: space-between; font-size: 0.85rem; margin-bottom: 0.35rem;">
-        <span style="color: var(--color-text-secondary); font-weight: 500;">Overall Page Enrichment Progress:</span>
-        <span id="pages-progress-text" style="color: var(--color-text-strong); font-weight: 700;">
-          {% if stats.books_count > 0 %}
-            {{ "{:.1f}%".format((stats.books_with_pages / stats.books_count) * 100) }} ({{ "{:,}".format(stats.books_with_pages) }} / {{ "{:,}".format(stats.books_count) }} books)
-          {% else %}
-            0% (0 books)
-          {% endif %}
-        </span>
-      </div>
-      <div class="progress-bar-container">
-        <div id="pages-progress-bar" class="progress-bar" style="width: {% if stats.books_count > 0 %}{{ (stats.books_with_pages / stats.books_count) * 100 }}{% else %}0{% endif %}%;"></div>
-      </div>
-    </div>
-
-    <!-- Live Job Status Card -->
-    <div id="active-job-box" class="live-job-status" style="{% if not calc_job or (not calc_job.is_running and calc_job.total_books == 0 and not calc_job.job_id) %}display: none;{% endif %}">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
-        <span style="font-weight: 700; color: var(--color-text-strong); font-size: 0.9rem;">Calculation Task Status</span>
-        <span id="job-status-badge" class="status-badge {% if calc_job and calc_job.is_running %}status-running{% elif calc_job and calc_job.error_message %}status-failed{% elif calc_job and (calc_job.total_books > 0 or calc_job.job_id) %}status-completed{% else %}status-idle{% endif %}">
-          {% if calc_job and calc_job.is_running %}RUNNING{% elif calc_job and calc_job.error_message %}FAILED{% elif calc_job and (calc_job.total_books > 0 or calc_job.job_id) %}COMPLETED{% else %}IDLE{% endif %}
-        </span>
-      </div>
-      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.85rem; font-size: 0.85rem;">
-        <div>Progress: <strong id="job-processed" style="color: var(--color-text-strong);">{% if calc_job %}{{ calc_job.processed_books }} / {{ calc_job.total_books }}{% else %}0 / 0{% endif %}</strong></div>
-        <div>Successfully Updated: <strong id="job-updated" style="color: var(--color-success);">{% if calc_job %}{{ calc_job.updated_books }}{% else %}0{% endif %}</strong></div>
-        <div>Errors: <strong id="job-errors" style="color: var(--color-danger);">{% if calc_job %}{{ calc_job.error_count }}{% else %}0{% endif %}</strong></div>
-        <div>Current File: <code id="job-current-book" style="color: var(--color-primary); word-break: break-all;">{% if calc_job %}{{ calc_job.current_book or '-' }}{% else %}-{% endif %}</code></div>
-      </div>
-    </div>
-
-    <!-- Notification Banner for Instant Feedback -->
-    <div id="calc-feedback-banner" style="display: none; margin-top: 1rem; padding: 0.75rem 1rem; border-radius: var(--radius-md); font-size: 0.85rem; font-weight: 500;"></div>
-
-    <div class="action-buttons">
-      <button id="btn-calc-missing" onclick="triggerPageCalc(true, this)" class="btn btn-primary">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
-        </svg>
-        <span>Calculate Missing Pages Only</span>
-      </button>
-      <button id="btn-calc-all" onclick="triggerPageCalc(false, this)" class="btn btn-secondary">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/>
-        </svg>
-        <span>Recalculate All Pages</span>
-      </button>
-      <button id="btn-calc-retry-failed" onclick="retryFailedPageCalc(this)" class="btn btn-warning-ghost" style="{% if not page_calc_errors or page_calc_errors|length == 0 %}display: none;{% endif %}">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="12" cy="12" r="10"></circle>
-          <line x1="12" y1="8" x2="12" y2="12"></line>
-          <line x1="12" y1="16" x2="12.01" y2="16"></line>
-        </svg>
-        <span>Retry Failed Files (<span id="btn-retry-failed-count">{{ page_calc_errors|length if page_calc_errors else 0 }}</span>)</span>
-      </button>
-      <button id="btn-calc-stop" onclick="stopPageCalc(this)" class="btn btn-danger">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
-        </svg>
-        <span>Stop Job</span>
-      </button>
-    </div>
-  </div>
-
-  <!-- Problematic Book Files & Calculation Errors Card -->
-  <div class="panel-card" style="margin-bottom: 1.5rem;">
-    <div class="panel-header" style="flex-wrap: wrap; gap: 1rem;">
-      <div>
-        <div class="panel-title" style="display: flex; align-items: center; gap: 0.6rem;">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--color-danger)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="10"></circle>
-            <line x1="12" y1="8" x2="12" y2="12"></line>
-            <line x1="12" y1="16" x2="12.01" y2="16"></line>
-          </svg>
-          <span>Problematic Files & Calculation Errors</span>
-          <span id="calc-errors-count-badge" class="brand-badge" style="background: {% if page_calc_errors and page_calc_errors|length > 0 %}rgba(239, 68, 68, 0.2){% else %}rgba(34, 197, 94, 0.15){% endif %}; color: {% if page_calc_errors and page_calc_errors|length > 0 %}#f87171{% else %}#4ade80{% endif %}; border: 1px solid {% if page_calc_errors and page_calc_errors|length > 0 %}rgba(239, 68, 68, 0.4){% else %}rgba(34, 197, 94, 0.3){% endif %}; font-size: 0.75rem; padding: 0.15rem 0.5rem;">
-            {{ page_calc_errors|length if page_calc_errors else 0 }} issues
-          </span>
-        </div>
-        <p style="color: var(--color-text-muted); font-size: 0.85rem; margin-top: 0.35rem; line-height: 1.45;">
-          These book files encountered errors during page count calculation (e.g. corrupt archive, missing images, unreadable PDF, or download failure). Review the file paths below to validate or repair the files on your storage.
-        </p>
-      </div>
-
-      <div style="display: flex; gap: 0.5rem; align-items: center;">
-        <button id="btn-retry-failed-top" onclick="retryFailedPageCalc(this)" class="btn btn-secondary btn-sm" {% if not page_calc_errors or page_calc_errors|length == 0 %}style="display: none;"{% endif %}>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="23 4 23 10 17 10"></polyline>
-            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
-          </svg>
-          <span>Retry Failed Files</span>
-        </button>
-        <button id="btn-clear-errors" onclick="clearPageCalcErrors(this)" class="btn btn-danger-ghost btn-sm" {% if not page_calc_errors or page_calc_errors|length == 0 %}style="display: none;"{% endif %}>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="3 6 5 6 21 6"></polyline>
-            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
-          </svg>
-          <span>Clear Error History</span>
-        </button>
-      </div>
-    </div>
-
-    <!-- Error Table Container -->
-    <div id="calc-errors-table-container">
-      {% if page_calc_errors and page_calc_errors|length > 0 %}
-        <div style="overflow-x: auto;">
-          <table>
-            <thead>
+    {% if stats.libraries_breakdown %}
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Library</th>
+              <th>Series</th>
+              <th>Books</th>
+              <th>Total Pages</th>
+              <th>Catalog Size</th>
+              <th style="min-width: 170px;">Page Coverage</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for lib in stats.libraries_breakdown %}
               <tr>
-                <th style="min-width: 180px;">Book Title</th>
-                <th style="min-width: 120px;">Series</th>
-                <th style="width: 80px;">Format</th>
-                <th style="min-width: 260px;">File Path on Disk</th>
-                <th style="min-width: 220px;">Error Description</th>
-                <th style="width: 140px; text-align: right;">Occurred</th>
-              </tr>
-            </thead>
-            <tbody id="calc-errors-tbody">
-              {% for err in page_calc_errors %}
-                <tr>
-                  <td style="font-weight: 600; color: var(--color-text-strong);">
-                    <a href="{{ grimmory_public_url or grimmory_url }}/book/{{ err.book_id }}" target="_blank" style="color: var(--color-text-strong); text-decoration: none;" title="Open in Grimmory">
-                      {{ err.book_title or ('Book #' ~ err.book_id) }}
-                    </a>
-                    <div style="font-size: 0.75rem; color: var(--color-text-muted); font-weight: normal;">ID: {{ err.book_id }}</div>
-                  </td>
-                  <td style="color: var(--color-text-secondary); font-size: 0.85rem;">
-                    {{ err.series_name or '-' }}
-                  </td>
-                  <td>
-                    <span class="brand-badge" style="font-size: 0.7rem; font-weight: 700; background: rgba(255, 255, 255, 0.06); color: var(--color-text);">
-                      {{ err.book_type or 'EPUB' }}
-                    </span>
-                  </td>
-                  <td>
-                    <code style="display: block; font-size: 0.75rem; color: #fbcfe8; background: rgba(0, 0, 0, 0.35); padding: 0.25rem 0.5rem; border-radius: 4px; word-break: break-all;">
-                      {{ err.file_path or 'Path unavailable' }}
-                    </code>
-                  </td>
-                  <td>
-                    <div style="color: #f87171; font-size: 0.8rem; line-height: 1.4; word-break: break-word;">
-                      {{ err.error_message }}
+                <td style="font-weight: 600; color: var(--color-text-strong);">
+                  {{ lib.name }}
+                  <span style="font-size: 0.75rem; color: var(--color-text-muted); font-weight: normal;">(#{{ lib.id }})</span>
+                </td>
+                <td>{{ "{:,}".format(lib.series_count) }}</td>
+                <td style="font-weight: 600;">{{ "{:,}".format(lib.books_count) }}</td>
+                <td>{{ "{:,}".format(lib.total_pages) }}</td>
+                <td>
+                  {% if lib.total_size_kb >= 1048576 %}
+                    {{ "{:.2f} GB".format(lib.total_size_kb / 1048576) }}
+                  {% else %}
+                    {{ "{:.1f} MB".format(lib.total_size_kb / 1024) }}
+                  {% endif %}
+                </td>
+                <td>
+                  <div class="metric-bar-row">
+                    <div class="metric-bar-header">
+                      <span style="font-weight: 600; color: var(--color-text-strong);">{{ "{:.1f}%".format(lib.coverage_pct) }}</span>
+                      <span style="color: var(--color-text-muted); font-size: 0.75rem;">{{ "{:,}".format(lib.books_with_pages) }} / {{ "{:,}".format(lib.books_count) }}</span>
                     </div>
-                  </td>
-                  <td style="text-align: right; color: var(--color-text-muted); font-size: 0.75rem; white-space: nowrap;">
-                    {{ err.created_at[:19].replace('T', ' ') if err.created_at else '-' }}
-                  </td>
-                </tr>
-              {% endfor %}
-            </tbody>
-          </table>
-        </div>
-      {% else %}
-        <div id="calc-no-errors-msg" style="padding: 1.5rem 1rem; text-align: center; color: var(--color-success); font-size: 0.875rem; display: flex; align-items: center; justify-content: center; gap: 0.5rem;">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path>
-            <polyline points="22 4 12 14.01 9 11.01"></polyline>
-          </svg>
-          <span>No calculation errors recorded. All scanned books were parsed cleanly.</span>
-        </div>
-      {% endif %}
-    </div>
+                    <div class="metric-bar-track">
+                      <div class="metric-bar-fill" style="width: {{ lib.coverage_pct }}%;"></div>
+                    </div>
+                  </div>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <p style="color: var(--color-text-muted); font-size: 0.85rem;">No libraries synced yet.</p>
+    {% endif %}
   </div>
 
-  <!-- Formats Distribution & Storage Details -->
-  <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 1.5rem; margin-bottom: 2rem;">
+  <!-- Format Distribution + Bridge Storage, Cache & Health -->
+  <div class="stats-two-col">
     <div class="panel-card" style="margin-bottom: 0;">
       <div class="panel-header">
         <div class="panel-title">
@@ -275,25 +162,47 @@
           <span>Format Distribution</span>
         </div>
       </div>
-      <table>
-        <thead>
-          <tr>
-            <th>Format</th>
-            <th style="text-align: right;">Books</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for fmt, count in stats.formats_breakdown.items() %}
-            <tr>
-              <td style="font-weight: 600; color: var(--color-text-strong);">
-                <span style="display: inline-block; width: 8px; height: 8px; border-radius: 50%; background-color: var(--color-primary); margin-right: 0.5rem;"></span>
-                {{ fmt }}
-              </td>
-              <td style="text-align: right; color: var(--color-text); font-weight: 600;">{{ "{:,}".format(count) }}</td>
-            </tr>
-          {% endfor %}
-        </tbody>
-      </table>
+      {% if stats.formats_detailed %}
+        <div class="table-responsive">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Format</th>
+                <th>Books</th>
+                <th style="min-width: 110px;">Share</th>
+                <th>Size</th>
+                <th>Avg Pages</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for item in stats.formats_detailed %}
+                <tr>
+                  <td style="font-weight: 600; color: var(--color-text-strong);">{{ item.format }}</td>
+                  <td>{{ "{:,}".format(item.count) }}</td>
+                  <td>
+                    <div class="metric-bar-row">
+                      <span style="font-size: 0.75rem; color: var(--color-text-secondary);">{{ "{:.1f}%".format(item.share_pct) }}</span>
+                      <div class="metric-bar-track">
+                        <div class="metric-bar-fill" style="width: {{ item.share_pct }}%;"></div>
+                      </div>
+                    </div>
+                  </td>
+                  <td style="font-size: 0.8rem;">
+                    {% if item.size_kb >= 1048576 %}
+                      {{ "{:.2f} GB".format(item.size_kb / 1048576) }}
+                    {% else %}
+                      {{ "{:.1f} MB".format(item.size_kb / 1024) }}
+                    {% endif %}
+                  </td>
+                  <td style="font-size: 0.8rem;">{{ "{:.1f}".format(item.avg_pages) }}</td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <p style="color: var(--color-text-muted); font-size: 0.85rem;">No book format data available yet.</p>
+      {% endif %}
     </div>
 
     <div class="panel-card" style="margin-bottom: 0;">
@@ -305,24 +214,396 @@
             <line x1="6" y1="6" x2="6.01" y2="6"></line>
             <line x1="6" y1="18" x2="6.01" y2="18"></line>
           </svg>
-          <span>Database & Cache Storage</span>
+          <span>Bridge Storage, Cache &amp; Health</span>
         </div>
       </div>
-      <div style="display: flex; flex-direction: column; gap: 0.85rem; font-size: 0.875rem;">
+      {% set img_cache = (image_compression.cache_stats if image_compression and image_compression.cache_stats else {}) %}
+      <div style="display: flex; flex-direction: column; gap: 0.8rem; font-size: 0.875rem;">
         <div style="display: flex; justify-content: space-between; align-items: center;">
-          <span style="color: var(--color-text-muted);">SQLite Cache:</span>
+          <span style="color: var(--color-text-muted);">SQLite Database + WAL:</span>
           <strong id="db-storage-info" style="color: var(--color-text-strong);">{{ "{:.2f} MB".format(stats.database_size_bytes / (1024 * 1024)) }}{% if stats.wal_size_bytes %} (WAL: {{ "{:.2f} MB".format(stats.wal_size_bytes / (1024 * 1024)) }}){% endif %}</strong>
         </div>
         <div style="display: flex; justify-content: space-between; align-items: center;">
-          <span style="color: var(--color-text-muted);">Cover Thumbnails:</span>
-          <strong style="color: var(--color-text-strong);">{{ thumbnail_count }} files ({{ "{:.2f} MB".format(thumbnail_bytes / (1024 * 1024)) }})</strong>
+          <span style="color: var(--color-text-muted);">Cover Thumbnails Cache:</span>
+          <strong style="color: var(--color-text-strong);">{{ "{:,}".format(thumbnail_count) }} files ({{ "{:.2f} MB".format(thumbnail_bytes / (1024 * 1024)) }})</strong>
+        </div>
+        <div style="display: flex; justify-content: space-between; align-items: center;">
+          <span style="color: var(--color-text-muted);">Reader Image Cache:</span>
+          <strong style="color: var(--color-text-strong);">
+            {{ "{:,}".format(img_cache.item_count | default(0)) }} pages ({{ "{:.2f} MB".format((img_cache.total_bytes | default(0)) / (1024 * 1024)) }})
+          </strong>
+        </div>
+        <div style="display: flex; justify-content: space-between; align-items: center;">
+          <span style="color: var(--color-text-muted);">Indexed Page Manifest Rows:</span>
+          <strong style="color: var(--color-text-strong);">{{ "{:,}".format(stats.indexed_page_rows | default(0)) }} pages</strong>
+        </div>
+        <div style="display: flex; justify-content: space-between; align-items: center;">
+          <span style="color: var(--color-text-muted);">Books Missing Page Count:</span>
+          <strong id="stat-missing-pages" style="color: {% if stats.books_missing_pages > 0 %}var(--color-danger){% else %}var(--color-success){% endif %};">
+            {{ "{:,}".format(stats.books_missing_pages | default(0)) }}
+          </strong>
+        </div>
+        <div style="display: flex; justify-content: space-between; align-items: center;">
+          <span style="color: var(--color-text-muted);">Page Calculation Issues:</span>
+          <a href="/pages" class="chip-pill {{ 'chip-pill-danger' if stats.page_calc_errors_count else 'chip-pill-success' }}" style="text-decoration: none;">
+            {{ stats.page_calc_errors_count | default(0) }} issues →
+          </a>
+        </div>
+        <div style="display: flex; justify-content: space-between; align-items: center;">
+          <span style="color: var(--color-text-muted);">Metadata Rules &amp; Rated Series:</span>
+          <a href="/metadata" class="chip-pill chip-pill-primary" style="text-decoration: none;">
+            {{ tax.rules_enabled | default(0) }}/{{ tax.rules_total | default(0) }} rules · {{ "{:,}".format(tax.rated_series_count | default(0)) }} rated
+          </a>
         </div>
       </div>
     </div>
+  </div>
+
+  <!-- Metadata Completeness + Age Rating Distribution -->
+  <div class="stats-two-col">
+    <div class="panel-card" style="margin-bottom: 0;">
+      <div class="panel-header">
+        <div class="panel-title">Metadata Completeness</div>
+        <span class="chip-pill">{{ "{:,}".format(stats.books_count | default(0)) }} active books</span>
+      </div>
+      <div style="display: flex; flex-direction: column; gap: 0.75rem;">
+        {% for mc in stats.metadata_completeness %}
+          <div class="metric-bar-row">
+            <div class="metric-bar-header">
+              <span style="font-weight: 600; color: var(--color-text-strong);">{{ mc.label }}</span>
+              <span style="color: var(--color-text-secondary);">{{ "{:,}".format(mc.count) }} ({{ "{:.1f}%".format(mc.pct) }})</span>
+            </div>
+            <div class="metric-bar-track">
+              <div class="metric-bar-fill" style="width: {{ mc.pct }}%;"></div>
+            </div>
+          </div>
+        {% else %}
+          <p style="color: var(--color-text-muted); font-size: 0.85rem;">No catalog books to evaluate yet.</p>
+        {% endfor %}
+      </div>
+    </div>
+
+    <div class="panel-card" style="margin-bottom: 0;">
+      <div class="panel-header">
+        <div class="panel-title">Age Rating Distribution</div>
+        <span class="chip-pill">{{ "{:,}".format(tax.rated_books_count | default(0)) }} books rated</span>
+      </div>
+      <div style="display: flex; flex-direction: column; gap: 0.75rem;">
+        {% for ar in stats.age_rating_distribution %}
+          <div class="metric-bar-row">
+            <div class="metric-bar-header">
+              <span style="font-weight: 600; color: var(--color-text-strong);">{{ ar.label }}</span>
+              <span style="color: var(--color-text-secondary);">{{ "{:,}".format(ar.count) }} ({{ "{:.1f}%".format(ar.share_pct) }})</span>
+            </div>
+            <div class="metric-bar-track">
+              <div class="metric-bar-fill" style="width: {{ ar.share_pct }}%;"></div>
+            </div>
+          </div>
+        {% else %}
+          <p style="color: var(--color-text-muted); font-size: 0.85rem;">No books found.</p>
+        {% endfor %}
+      </div>
+    </div>
+  </div>
+
+  <!-- Reading Progress by User -->
+  <div class="panel-card" style="margin-bottom: 1.5rem;">
+    <div class="panel-header" style="flex-wrap: wrap; gap: 0.75rem;">
+      <div class="panel-title">Reading Progress by User</div>
+      <div style="display: flex; gap: 0.4rem; flex-wrap: wrap;">
+        <span class="chip-pill">Tracked: {{ "{:,}".format(read_act.total_records | default(0)) }}</span>
+        <span class="chip-pill chip-pill-success">Completed: {{ "{:,}".format(read_act.completed_books | default(0)) }}</span>
+        <span class="chip-pill chip-pill-primary">In Progress: {{ "{:,}".format(read_act.in_progress_books | default(0)) }}</span>
+        <span class="chip-pill">Pages Read: {{ "{:,}".format(read_act.total_pages_read | default(0)) }}</span>
+      </div>
+    </div>
+    {% if read_act.per_user %}
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>User</th>
+              <th>Role</th>
+              <th>Completed Books</th>
+              <th>In Progress</th>
+              <th>Pages Read</th>
+              <th>Last Activity</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for u in read_act.per_user %}
+              <tr>
+                <td style="font-weight: 600; color: var(--color-text-strong);">{{ u.username }}</td>
+                <td>
+                  <span class="role-badge {{ 'role-admin' if u.is_admin else 'role-user' }}">
+                    {{ 'ADMIN' if u.is_admin else 'USER' }}
+                  </span>
+                </td>
+                <td style="color: var(--color-success); font-weight: 600;">{{ "{:,}".format(u.completed_count) }}</td>
+                <td>{{ "{:,}".format(u.in_progress_count) }}</td>
+                <td>{{ "{:,}".format(u.total_pages_read) }}</td>
+                <td style="color: var(--color-text-muted); font-size: 0.8rem;">
+                  {{ u.last_read_at[:19].replace('T', ' ') if u.last_read_at else 'Never' }}
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <p style="color: var(--color-text-muted); font-size: 0.85rem;">No connected users have recorded reading activity yet.</p>
+    {% endif %}
+  </div>
+
+  <!-- Reading Insights Over Time -->
+  <div class="stats-two-col">
+    <div class="panel-card" style="margin-bottom: 0;">
+      <div class="panel-header">
+        <div class="panel-title">Reading Insights Over Time</div>
+        <span class="chip-pill">Last 12 active months</span>
+      </div>
+      {% set tl = stats.reading_timeline | default([]) %}
+      {% if tl %}
+        {% set ns = namespace(max_comp=1) %}
+        {% for row in tl %}
+          {% if row.completed_count > ns.max_comp %}{% set ns.max_comp = row.completed_count %}{% endif %}
+        {% endfor %}
+        <div style="display: flex; flex-direction: column; gap: 0.7rem;">
+          {% for row in tl %}
+            <div class="metric-bar-row">
+              <div class="metric-bar-header">
+                <span style="font-weight: 600; color: var(--color-text-strong);">{{ row.month }}</span>
+                <span style="color: var(--color-text-secondary);">{{ "{:,}".format(row.completed_count) }} completed · {{ "{:,}".format(row.pages_read) }} pages</span>
+              </div>
+              <div class="metric-bar-track">
+                <div class="metric-bar-fill" style="width: {{ ((row.completed_count / ns.max_comp) * 100) | round(1) }}%;"></div>
+              </div>
+            </div>
+          {% endfor %}
+        </div>
+      {% else %}
+        <p style="color: var(--color-text-muted); font-size: 0.85rem;">No completed reading timeline recorded yet.</p>
+      {% endif %}
+    </div>
+
+    <div class="panel-card" style="margin-bottom: 0;">
+      <div class="panel-header">
+        <div class="panel-title">Recently Finished Books</div>
+        <span class="chip-pill">Latest {{ (stats.recently_finished | default([])) | length }}</span>
+      </div>
+      {% if stats.recently_finished %}
+        <div class="table-responsive">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Book</th>
+                <th>Reader</th>
+                <th>Pages</th>
+                <th>Finished</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for rf in stats.recently_finished %}
+                <tr>
+                  <td>
+                    <a href="{{ grimmory_public_url or grimmory_url }}/book/{{ rf.book_id }}" target="_blank" rel="noopener" style="font-weight: 600; color: var(--color-text-strong); text-decoration: none;">
+                      {{ rf.book_name }}
+                    </a>
+                    {% if rf.series_name %}
+                      <div style="font-size: 0.73rem; color: var(--color-text-muted);">{{ rf.series_name }}</div>
+                    {% endif %}
+                  </td>
+                  <td style="font-size: 0.8rem;">{{ rf.username }}</td>
+                  <td style="font-size: 0.8rem;">{{ "{:,}".format(rf.page_count) if rf.page_count else '-' }}</td>
+                  <td style="font-size: 0.78rem; color: var(--color-text-muted); white-space: nowrap;">
+                    {{ rf.read_date[:10] if rf.read_date else '-' }}
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <p style="color: var(--color-text-muted); font-size: 0.85rem;">No finished books recorded yet.</p>
+      {% endif %}
+    </div>
+  </div>
+
+  <!-- Largest Series & Largest Files Leaderboard -->
+  <div class="stats-two-col">
+    <div class="panel-card" style="margin-bottom: 0;">
+      <div class="panel-header">
+        <div class="panel-title">Largest Series</div>
+        <span class="chip-pill">Top {{ (stats.largest_series | default([])) | length }} by size</span>
+      </div>
+      {% if stats.largest_series %}
+        <div class="table-responsive">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Series</th>
+                <th>Books</th>
+                <th>Pages</th>
+                <th>Size</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for ls in stats.largest_series %}
+                <tr>
+                  <td>
+                    <div style="font-weight: 600; color: var(--color-text-strong);">{{ ls.name }}</div>
+                    {% if ls.library_name %}
+                      <div style="font-size: 0.73rem; color: var(--color-text-muted);">{{ ls.library_name }}</div>
+                    {% endif %}
+                  </td>
+                  <td>{{ "{:,}".format(ls.books_count) }}</td>
+                  <td>{{ "{:,}".format(ls.total_pages) }}</td>
+                  <td style="font-weight: 600; white-space: nowrap;">
+                    {% if ls.total_size_kb >= 1048576 %}
+                      {{ "{:.2f} GB".format(ls.total_size_kb / 1048576) }}
+                    {% else %}
+                      {{ "{:.1f} MB".format(ls.total_size_kb / 1024) }}
+                    {% endif %}
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <p style="color: var(--color-text-muted); font-size: 0.85rem;">No series size data available yet.</p>
+      {% endif %}
+    </div>
+
+    <div class="panel-card" style="margin-bottom: 0;">
+      <div class="panel-header">
+        <div class="panel-title">Largest Books</div>
+        <span class="chip-pill">Top {{ (stats.largest_books | default([])) | length }} files</span>
+      </div>
+      {% if stats.largest_books %}
+        <div class="table-responsive">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Book</th>
+                <th>Format</th>
+                <th>Pages</th>
+                <th>Size</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for lb in stats.largest_books %}
+                <tr>
+                  <td>
+                    <a href="{{ grimmory_public_url or grimmory_url }}/book/{{ lb.id }}" target="_blank" rel="noopener" style="font-weight: 600; color: var(--color-text-strong); text-decoration: none;">
+                      {{ lb.name }}
+                    </a>
+                    {% if lb.series_name %}
+                      <div style="font-size: 0.73rem; color: var(--color-text-muted);">{{ lb.series_name }}</div>
+                    {% endif %}
+                  </td>
+                  <td><span class="brand-badge" style="font-size: 0.7rem;">{{ lb.book_type }}</span></td>
+                  <td>{{ "{:,}".format(lb.page_count) if lb.page_count else '-' }}</td>
+                  <td style="font-weight: 600; white-space: nowrap;">
+                    {% if lb.file_size_kb >= 1048576 %}
+                      {{ "{:.2f} GB".format(lb.file_size_kb / 1048576) }}
+                    {% else %}
+                      {{ "{:.1f} MB".format(lb.file_size_kb / 1024) }}
+                    {% endif %}
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <p style="color: var(--color-text-muted); font-size: 0.85rem;">No file size data available yet.</p>
+      {% endif %}
+    </div>
+  </div>
+
+  <!-- Top Taxonomy Highlights -->
+  <div class="panel-card" style="margin-bottom: 2rem;">
+    <div class="panel-header" style="flex-wrap: wrap; gap: 0.75rem;">
+      <div>
+        <div class="panel-title">Top Taxonomy Highlights</div>
+        <p style="color: var(--color-text-muted); font-size: 0.8rem; margin-top: 0.2rem;">
+          Top 10 entries across Genres ({{ "{:,}".format(tax.genres_count | default(0)) }}), Tags ({{ "{:,}".format(tax.tags_count | default(0)) }}), Authors ({{ "{:,}".format(tax.authors_count | default(0)) }}), Moods ({{ "{:,}".format(tax.moods_count | default(0)) }}), and Publishers ({{ "{:,}".format(tax.publishers_count | default(0)) }}).
+        </p>
+      </div>
+      <div id="stats-tax-tabs" style="display: flex; gap: 0.35rem; flex-wrap: wrap;">
+        <button type="button" class="tab-btn active" data-kind="genres">Genres</button>
+        <button type="button" class="tab-btn" data-kind="tags">Tags</button>
+        <button type="button" class="tab-btn" data-kind="authors">Authors</button>
+        <button type="button" class="tab-btn" data-kind="moods">Moods</button>
+        <button type="button" class="tab-btn" data-kind="publishers">Publishers</button>
+      </div>
+    </div>
+
+    <div id="stats-top-taxonomy-list" style="display: flex; flex-direction: column; gap: 0.65rem;"></div>
   </div>
 </div>
 {% endblock %}
 
 {% block scripts %}
-<script src="/static/app.js?v={{ app_version }}"></script>
+<script>
+const TOP_TAXONOMY_DATA = {{ stats.top_taxonomy | tojson }};
+
+function renderTopTaxonomy(kind) {
+  const container = document.getElementById("stats-top-taxonomy-list");
+  if (!container) return;
+  const items = Array.isArray(TOP_TAXONOMY_DATA[kind]) ? TOP_TAXONOMY_DATA[kind] : [];
+  container.textContent = "";
+
+  if (!items.length) {
+    const empty = document.createElement("p");
+    empty.style.color = "var(--color-text-muted)";
+    empty.style.fontSize = "0.85rem";
+    empty.textContent = `No ${kind} indexed yet.`;
+    container.appendChild(empty);
+    return;
+  }
+
+  const maxCount = Math.max(1, ...items.map((item) => Number(item.count || 0)));
+  items.forEach((item, idx) => {
+    const row = document.createElement("div");
+    row.className = "metric-bar-row";
+
+    const header = document.createElement("div");
+    header.className = "metric-bar-header";
+
+    const left = document.createElement("span");
+    left.style.fontWeight = "600";
+    left.style.color = "var(--color-text-strong)";
+    left.textContent = `${idx + 1}. ${item.name}`;
+
+    const right = document.createElement("span");
+    right.style.color = "var(--color-text-secondary)";
+    right.textContent = `${Number(item.count || 0).toLocaleString()} books`;
+
+    const track = document.createElement("div");
+    track.className = "metric-bar-track";
+
+    const fill = document.createElement("div");
+    fill.className = "metric-bar-fill";
+    fill.style.width = `${Math.round((Number(item.count || 0) / maxCount) * 100)}%`;
+
+    track.appendChild(fill);
+    header.append(left, right);
+    row.append(header, track);
+    container.appendChild(row);
+  });
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  renderTopTaxonomy("genres");
+  document.querySelectorAll("#stats-tax-tabs .tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#stats-tax-tabs .tab-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      renderTopTaxonomy(btn.dataset.kind);
+    });
+  });
+});
+</script>
 {% endblock %}

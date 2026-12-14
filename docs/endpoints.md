@@ -103,13 +103,15 @@ Accessible to authenticated **Grimmory Administrators**:
 ### Web Pages
 - `GET /admin/login`, `POST /admin/login` - Secure administrator sign-in page.
 - `GET /admin`, `GET /dashboard` - Dashboard with sync status, operational health, and interactive book query explorer.
-- `GET /stats` - Comprehensive catalog KPIs, format distribution, storage analytics, and page calculation engine controls.
-- `GET /metadata`, `GET /admin/metadata` - Taxonomy Browser and user-ordered Metadata Rules editor with dry-run preview and optional Grimmory writeback.
+- `GET /stats` - Comprehensive catalog KPIs, per-library breakdown, format & age-rating distribution, metadata completeness, user reading analytics & timeline, largest books/series, storage/cache health, and top taxonomy highlights.
+- `GET /pages`, `GET /admin/pages` - Dedicated Page Calculation Engine controls, live job status, and problematic files / calculation error inspection.
+- `GET /metadata`, `GET /admin/metadata` - Taxonomy Browser and user-ordered Metadata Rules editor (including multi-condition `AND` rules) with dry-run preview and optional Grimmory writeback.
 - `GET /users` - Connected reader users directory with library access, reading progress statistics, and sync/purge actions.
 - `GET /logs` - Multi-stream terminal logs (metadata sync, user read sync, proxy server, page calculation, metadata rules) capped at 200 lines.
-- `GET /settings` - Persistent configuration manager for live editing and raw JSON inspection.
+- `GET /settings` - Persistent configuration manager for upstream connection, image optimization, sync intervals, metadata rule mode/writeback/schedule, and raw JSON inspection.
 
 ### API Endpoints
+- `GET /admin/api/stats` - Retrieve detailed catalog, library, format, metadata completeness, age-rating, reading activity, storage, and top taxonomy analytics.
 - `GET /admin/api/books/search` - Search and inspect books available in the proxy cache.
 - `POST /admin/api/books/{book_id}/calculate-pages` - Calculate pages for a single book on demand.
 - `POST /admin/api/books/{book_id}/progress/pull` - Pull upstream read progress from Grimmory for a single book.
@@ -119,6 +121,7 @@ Accessible to authenticated **Grimmory Administrators**:
 - `GET /admin/api/page-calc/errors` - List recorded book calculation errors and problematic file paths.
 - `POST /admin/api/page-calc/errors/clear` - Clear recorded page calculation errors history.
 - `GET /admin/api/settings`, `POST /admin/api/settings` - Retrieve or update runtime persistent configuration.
+- `POST /admin/api/settings/test-connection` - Verify upstream Grimmory reachability, latency, authentication, and accessible library count.
 - `GET /admin/api/users` - List connected reader users with library access and reading progress statistics.
 - `POST /admin/api/users/{id}/purge` - Permanently purge a user and delete all their cached read progress.
 - `POST /admin/api/users/{id}/sync` - Force an immediate on-demand Grimmory read progress sync for a specific user.
@@ -132,7 +135,10 @@ Accessible to authenticated **Grimmory Administrators**:
 - `GET /admin/api/metadata/summary` - Retrieve normalized taxonomy KPIs, metadata rules configuration, and job/schedule status.
 - `POST /admin/api/metadata/config` - Update sync auto-apply, Grimmory writeback mode, and scheduled rule execution interval (`metadata_rules_interval_minutes`).
 - `GET /admin/api/metadata/taxonomy` - Query paginated normalized taxonomy items (`author`, `tag`, `genre`, `mood`, `publisher`).
+- `GET /admin/api/metadata/duplicates` - Scan taxonomy entries for casing, punctuation, spacing, singular/plural, and author name-order duplicates.
 - `GET /admin/api/metadata/rules`, `POST /admin/api/metadata/rules` - List or create ordered metadata rewrite, removal, conditional add/remove, description, or age/content-rating rules.
+- `GET /admin/api/metadata/rules/export`, `POST /admin/api/metadata/rules/import` - Export or import portable JSON metadata rule pipelines (`append` or `replace`).
+- `POST /admin/api/metadata/rules/auto-sort` - Automatically sort metadata rules by execution strategy (`cleanup_first` or `enrich_first`).
 - `PUT /admin/api/metadata/rules/{rule_id}`, `DELETE /admin/api/metadata/rules/{rule_id}` - Update or delete a metadata rule.
 - `POST /admin/api/metadata/rules/reorder` - Persist user-defined top-to-bottom rule evaluation order.
 - `POST /admin/api/metadata/rules/preview` - Run a dry-run preview showing affected books and field diffs.

@@ -204,11 +204,16 @@ async def test_admin_api_page_calc_errors_endpoints():
         logs_data = res_logs.json()
         assert "page_calc_logs" in logs_data
 
-        # 4. GET /stats should render the Problematic Files section
+        # 4. GET /pages should render the Problematic Files section (and /stats links to /pages)
+        res_pages = await client.get("/pages")
+        assert res_pages.status_code == 200
+        assert "Problematic Files & Calculation Errors" in res_pages.text
+        assert "Damaged PDF" in res_pages.text
+
         res_stats = await client.get("/stats")
         assert res_stats.status_code == 200
-        assert "Problematic Files & Calculation Errors" in res_stats.text
-        assert "Damaged PDF" in res_stats.text
+        assert f"{len(data['errors'])} issues" in res_stats.text
+        assert 'href="/pages"' in res_stats.text
 
         # 5. POST /admin/api/page-calc/errors/clear
         res_clear = await client.post("/admin/api/page-calc/errors/clear")

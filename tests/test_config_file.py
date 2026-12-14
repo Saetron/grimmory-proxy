@@ -149,3 +149,94 @@ async def test_admin_settings_webui_and_api(tmp_path, monkeypatch):
         finally:
             settings.grimmory_url = orig_url
             grimmory_client.update_base_url(orig_url)
+
+
+@pytest.mark.asyncio
+async def test_settings_test_connection_endpoint(monkeypatch):
+    """Verify POST /admin/api/settings/test-connection handles valid URL, auth failure, unreachable, and invalid input."""
+    import app.routers.admin_webui as admin_webui_mod
+
+    user = UserSession(
+        user_id=778,
+        username="admin_conn_tester",
+        token="tok_conn_tester",
+        is_admin=True,
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+    AuthService.cache_session(user)
+    headers = {"Authorization": "Bearer tok_conn_tester"}
+    cookies = {"admin_session": "tok_conn_tester"}
+
+    async def fake_probe(target_url: str, username: str, password: str):
+        if target_url == "http://grimmory-ok:8080" and username == "sync" and password == "secret":
+            return {
+                "success": True,
+                "reachable": True,
+                "authenticated": True,
+                "latency_ms": 12.3,
+                "libraries_count": 4,
+                "status_code": 200,
+                "message": "Connected & authenticated as 'sync' in 12.3 ms (4 libraries accessible).",
+            }
+        if target_url == "http://grimmory-ok:8080":
+            return {
+                "success": False,
+                "reachable": True,
+                "authenticated": False,
+                "latency_ms": 9.1,
+                "libraries_count": None,
+                "status_code": 401,
+                "message": "Server reachable, but authentication failed (HTTP 401).",
+            }
+        return {
+            "success": False,
+            "reachable": False,
+            "authenticated": False,
+            "latency_ms": 5001.0,
+            "libraries_count": None,
+            "status_code": None,
+            "message": f"Could not connect to {target_url}: Connection refused",
+        }
+
+    monkeypatch.setattr(admin_webui_mod, "_probe_grimmory_connection", fake_probe)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test", cookies=cookies) as client:
+        res_html = await client.get("/settings")
+        assert res_html.status_code == 200
+        assert 'id="btn-test-connection"' in res_html.text
+
+        ok_res = await client.post(
+            "/admin/api/settings/test-connection",
+            json={"grimmory_url": "http://grimmory-ok:8080/", "sync_username": "sync", "sync_password": "secret"},
+            headers=headers,
+        )
+        assert ok_res.status_code == 200
+        assert ok_res.json()["success"] is True
+        assert ok_res.json()["authenticated"] is True
+        assert ok_res.json()["libraries_count"] == 4
+
+        auth_fail = await client.post(
+            "/admin/api/settings/test-connection",
+            json={"grimmory_url": "http://grimmory-ok:8080", "sync_username": "sync", "sync_password": "wrong"},
+            headers=headers,
+        )
+        assert auth_fail.status_code == 200
+        assert auth_fail.json()["reachable"] is True
+        assert auth_fail.json()["authenticated"] is False
+
+        down_res = await client.post(
+            "/admin/api/settings/test-connection",
+            json={"grimmory_url": "http://grimmory-down:9999", "sync_username": "sync", "sync_password": "secret"},
+            headers=headers,
+        )
+        assert down_res.status_code == 200
+        assert down_res.json()["reachable"] is False
+
+        bad_url = await client.post(
+            "/admin/api/settings/test-connection",
+            json={"grimmory_url": "not-a-valid-url"},
+            headers=headers,
+        )
+        assert bad_url.status_code == 400
+

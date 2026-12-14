@@ -12,6 +12,7 @@ window.fetch = async (...args) => {
 let currentRules = Array.isArray(window.INITIAL_RULES) ? window.INITIAL_RULES : [];
 let currentTaxKind = "tag";
 let currentTaxPage = 0;
+let currentDupKind = "tag";
 const TAX_PAGE_SIZE = 50;
 let dragSourceRuleId = null;
 let jobPollTimer = null;
@@ -171,6 +172,128 @@ function updateActionFieldVisibility() {
   }
 }
 
+const CONDITION_FIELD_OPTIONS = [
+  ["tag", "Tag"],
+  ["genre", "Genre"],
+  ["mood", "Mood"],
+  ["publisher", "Publisher"],
+  ["author", "Author"],
+  ["description", "Description"],
+];
+const CONDITION_MATCH_OPTIONS = [
+  ["case_insensitive", "Exact (CI)"],
+  ["exact", "Exact (Case)"],
+  ["contains", "Contains"],
+  ["regex", "Regex"],
+  ["not_exists", "Missing / Not Exists"],
+  ["matches_book_authors", "Book's Authors"],
+  ["matches_any_author", "Any Author"],
+];
+
+function updateConditionsEmptyHint() {
+  const list = document.getElementById("rule-conditions-list");
+  const hint = document.getElementById("rule-conditions-empty-hint");
+  if (!list || !hint) return;
+  hint.style.display = list.children.length ? "none" : "block";
+}
+
+function clearConditionRows() {
+  const list = document.getElementById("rule-conditions-list");
+  if (list) list.textContent = "";
+  updateConditionsEmptyHint();
+}
+
+function addConditionRow(cond = null) {
+  const list = document.getElementById("rule-conditions-list");
+  if (!list) return;
+
+  const row = el("div", "rule-condition-row");
+  const andBadge = el("span", "chip-pill chip-pill-primary", "AND");
+
+  const sfSel = el("select", "form-control cond-source-field");
+  sfSel.setAttribute("aria-label", "Condition field");
+  CONDITION_FIELD_OPTIONS.forEach(([val, label]) => {
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = label;
+    sfSel.appendChild(opt);
+  });
+
+  const mtSel = el("select", "form-control cond-match-type");
+  mtSel.setAttribute("aria-label", "Condition match type");
+  CONDITION_MATCH_OPTIONS.forEach(([val, label]) => {
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = label;
+    mtSel.appendChild(opt);
+  });
+
+  const patInput = el("input", "form-control cond-match-pattern");
+  patInput.type = "text";
+  patInput.setAttribute("aria-label", "Condition pattern");
+
+  const rmBtn = el("button", "btn btn-sm btn-danger-ghost", "×");
+  rmBtn.type = "button";
+  rmBtn.title = "Remove condition";
+  rmBtn.setAttribute("aria-label", "Remove condition");
+
+  sfSel.value = (cond && cond.source_field) ? cond.source_field : "tag";
+  mtSel.value = (cond && cond.match_type) ? cond.match_type : "case_insensitive";
+  patInput.value = (cond && cond.match_pattern && cond.match_pattern !== "*")
+    ? cond.match_pattern
+    : ((cond && cond.match_pattern === "*" && mtSel.value === "not_exists") ? "*" : "");
+
+  const syncCondRowState = () => {
+    const mt = mtSel.value;
+    const isDyn = DYNAMIC_AUTHOR_MATCH_TYPES.has(mt);
+    const isNotExists = mt === "not_exists";
+    Array.from(sfSel.options).forEach((opt) => {
+      if (opt.value === "author") opt.disabled = isDyn;
+    });
+    if (isDyn && sfSel.value === "author") {
+      sfSel.value = "tag";
+    }
+    if (isDyn) {
+      patInput.style.display = "none";
+      patInput.required = false;
+    } else {
+      patInput.style.display = "block";
+      patInput.required = !isNotExists;
+      patInput.placeholder = isNotExists ? "missing value or *" : "e.g. comedy";
+    }
+  };
+
+  sfSel.addEventListener("change", syncCondRowState);
+  mtSel.addEventListener("change", syncCondRowState);
+  rmBtn.addEventListener("click", () => {
+    row.remove();
+    updateConditionsEmptyHint();
+  });
+
+  row.append(andBadge, sfSel, mtSel, patInput, rmBtn);
+  list.appendChild(row);
+  syncCondRowState();
+  updateConditionsEmptyHint();
+}
+
+function collectConditionsFromForm() {
+  const list = document.getElementById("rule-conditions-list");
+  if (!list) return [];
+  const conds = [];
+  list.querySelectorAll(".rule-condition-row").forEach((row) => {
+    const sf = row.querySelector(".cond-source-field").value;
+    const mt = row.querySelector(".cond-match-type").value;
+    const rawPat = row.querySelector(".cond-match-pattern").value.trim();
+    const mp = (DYNAMIC_AUTHOR_MATCH_TYPES.has(mt) || mt === "not_exists") ? (rawPat || "*") : rawPat;
+    conds.push({
+      source_field: sf,
+      match_type: mt,
+      match_pattern: mp,
+    });
+  });
+  return conds;
+}
+
 function resetRuleForm() {
   document.getElementById("rule-id").value = "";
   document.getElementById("rule-name").value = "";
@@ -188,6 +311,7 @@ function resetRuleForm() {
   document.getElementById("rule-enabled").checked = true;
   document.getElementById("rule-form-title").textContent = "Create Metadata Rule";
   document.getElementById("btn-reset-rule-form").style.display = "none";
+  clearConditionRows();
   updateActionFieldVisibility();
 }
 
@@ -208,7 +332,26 @@ function loadRuleIntoForm(rule) {
   document.getElementById("rule-enabled").checked = rule.enabled !== false;
   document.getElementById("rule-form-title").textContent = `Edit Rule #${rule.id}`;
   document.getElementById("btn-reset-rule-form").style.display = "inline-flex";
+  clearConditionRows();
+  if (Array.isArray(rule.conditions)) {
+    rule.conditions.forEach((c) => addConditionRow(c));
+  }
   updateActionFieldVisibility();
+}
+
+function cloneRuleIntoForm(rule) {
+  loadRuleIntoForm(rule);
+  document.getElementById("rule-id").value = "";
+  const curName = document.getElementById("rule-name").value.trim();
+  if (curName) {
+    document.getElementById("rule-name").value = `${curName} (copy)`;
+  }
+  document.getElementById("rule-form-title").textContent = "Clone Metadata Rule";
+  showMetaBanner("Cloned rule into form — adjust values and click Save Rule.", "info");
+  const pat = document.getElementById("rule-match-pattern");
+  if (pat && pat.style.display !== "none") {
+    pat.focus();
+  }
 }
 
 function prefillQuickRule(kind, value, action) {
@@ -372,6 +515,26 @@ function renderRulesTable() {
       patCode.appendChild(codeEl);
     }
     tdMatch.appendChild(patCode);
+    if (Array.isArray(rule.conditions) && rule.conditions.length > 0) {
+      rule.conditions.forEach((cond) => {
+        const condWrap = el("div", "rule-cond-summary");
+        condWrap.appendChild(el("span", "chip-pill chip-pill-primary", "AND"));
+        const cLabel = `${cond.source_field} · ${MATCH_TYPE_LABELS[cond.match_type] || cond.match_type}`;
+        condWrap.appendChild(el("span", "chip-pill", cLabel));
+        if (cond.match_type === "matches_book_authors") {
+          condWrap.appendChild(el("span", "chip-pill chip-pill-primary", "Book's authors"));
+        } else if (cond.match_type === "matches_any_author") {
+          condWrap.appendChild(el("span", "chip-pill chip-pill-primary", "Any author"));
+        } else if (cond.match_type === "not_exists" && cond.match_pattern === "*") {
+          condWrap.appendChild(el("span", "chip-pill chip-pill-primary", "Empty field"));
+        } else {
+          const cCode = el("code", "rule-pattern-code", cond.match_pattern);
+          cCode.title = cond.match_pattern;
+          condWrap.appendChild(cCode);
+        }
+        tdMatch.appendChild(condWrap);
+      });
+    }
 
     // Action column
     const tdAction = el("td");
@@ -415,11 +578,16 @@ function renderRulesTable() {
     btnEdit.type = "button";
     btnEdit.addEventListener("click", () => loadRuleIntoForm(rule));
 
+    const btnClone = el("button", "btn btn-sm btn-ghost", "Clone");
+    btnClone.type = "button";
+    btnClone.title = "Clone rule into editor";
+    btnClone.addEventListener("click", () => cloneRuleIntoForm(rule));
+
     const btnDel = el("button", "btn btn-sm btn-danger-ghost", "Del");
     btnDel.type = "button";
     btnDel.addEventListener("click", () => deleteRule(rule.id));
 
-    ctrlWrap.append(btnUp, btnDown, btnEdit, btnDel);
+    ctrlWrap.append(btnUp, btnDown, btnEdit, btnClone, btnDel);
     tdCtrl.appendChild(ctrlWrap);
 
     tr.append(tdOrder, tdName, tdMatch, tdAction, tdEnabled, tdCtrl);
@@ -514,6 +682,7 @@ async function saveRuleForm(e) {
     age_rating_mode: document.getElementById("rule-age-mode").value,
     library_id: libRaw !== "" ? Number(libRaw) : null,
     stop_on_match: document.getElementById("rule-stop-on-match").value === "true",
+    conditions: collectConditionsFromForm(),
   };
 
   const url = ruleId ? `/admin/api/metadata/rules/${ruleId}` : "/admin/api/metadata/rules";
@@ -544,41 +713,36 @@ async function saveRuleForm(e) {
   }
 }
 
-async function saveMetaConfig() {
-  const rulesEnabled = document.getElementById("cfg-rules-enabled").value === "true";
-  const writebackEnabled = document.getElementById("cfg-writeback-enabled").value === "true";
-  const intervalRaw = document.getElementById("cfg-rules-interval").value.trim();
-  const intervalMinutes = intervalRaw === "" ? 0 : Number(intervalRaw);
-  if (!Number.isInteger(intervalMinutes) || intervalMinutes < 0) {
-    showMetaBanner("Scheduled rule interval must be a non-negative integer (0 or more minutes).", "danger");
-    return;
+function updateConfigBadges(cfg) {
+  if (!cfg) return;
+  const autoBadge = document.getElementById("meta-cfg-auto-badge");
+  const scopeBadge = document.getElementById("meta-cfg-scope-badge");
+  if (autoBadge) {
+    const enabled = Boolean(cfg.metadata_rules_enabled);
+    autoBadge.textContent = `Sync Auto-Apply: ${enabled ? "Enabled" : "Disabled"}`;
+    autoBadge.className = enabled ? "chip-pill chip-pill-success" : "chip-pill";
   }
-  try {
-    const res = await fetch("/admin/api/metadata/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        metadata_rules_enabled: rulesEnabled,
-        metadata_rules_writeback_enabled: writebackEnabled,
-        metadata_rules_interval_minutes: intervalMinutes,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "Failed to save settings");
-    if (data.job_status) {
-      updateJobStatusBox(data.job_status);
-    } else {
-      updateScheduleInfo({ interval_minutes: intervalMinutes });
-    }
-    const modeMsg = writebackEnabled
-      ? "Metadata rules will sync changes back to Grimmory."
-      : "Metadata rules set to Proxy-Side Only mode.";
-    const schedMsg = intervalMinutes > 0
-      ? ` Scheduled every ${intervalMinutes} min.`
-      : " Periodic schedule disabled.";
-    showMetaBanner(`Saved: ${modeMsg}${schedMsg}`, "success");
-  } catch (err) {
-    showMetaBanner("Failed to save config: " + err.message, "danger");
+  if (scopeBadge) {
+    const wb = Boolean(cfg.metadata_rules_writeback_enabled);
+    scopeBadge.textContent = `Scope: ${wb ? "Grimmory Writeback" : "Proxy-Side Only"}`;
+    scopeBadge.className = wb ? "chip-pill chip-pill-danger" : "chip-pill chip-pill-primary";
+  }
+}
+
+function updateScheduleInfo(st) {
+  const infoEl = document.getElementById("meta-schedule-info");
+  if (!infoEl) return;
+  const fallbackInterval = window.INITIAL_META_CONFIG && window.INITIAL_META_CONFIG.metadata_rules_interval_minutes !== undefined
+    ? Number(window.INITIAL_META_CONFIG.metadata_rules_interval_minutes)
+    : 0;
+  const interval = st && st.interval_minutes !== undefined
+    ? Number(st.interval_minutes)
+    : fallbackInterval;
+  if (interval > 0) {
+    const nextStr = st && st.next_run_at ? ` · next run: ${new Date(st.next_run_at).toLocaleString()}` : "";
+    infoEl.textContent = `Periodic schedule: Every ${interval} min${nextStr}`;
+  } else {
+    infoEl.textContent = "Periodic schedule: Disabled (0 min)";
   }
 }
 
@@ -701,21 +865,6 @@ async function applyRules(writeback) {
   }
 }
 
-function updateScheduleInfo(st) {
-  const infoEl = document.getElementById("meta-schedule-info");
-  if (!infoEl) return;
-  const intervalInput = document.getElementById("cfg-rules-interval");
-  const interval = st && st.interval_minutes !== undefined
-    ? Number(st.interval_minutes)
-    : Number(intervalInput ? intervalInput.value : 0);
-  if (interval > 0) {
-    const nextStr = st && st.next_run_at ? ` · next run: ${new Date(st.next_run_at).toLocaleString()}` : "";
-    infoEl.textContent = `Periodic schedule: Every ${interval} min${nextStr}`;
-  } else {
-    infoEl.textContent = "Periodic schedule: Disabled (0 min)";
-  }
-}
-
 function updateJobStatusBox(st) {
   updateScheduleInfo(st);
   const box = document.getElementById("meta-job-box");
@@ -788,6 +937,10 @@ async function refreshSummary() {
     if (kpiPub) kpiPub.textContent = (s.publishers_count || 0).toLocaleString();
     document.getElementById("kpi-rules").textContent = `${s.rules_enabled || 0} / ${s.rules_total || 0}`;
     document.getElementById("kpi-rated").textContent = (s.rated_series_count || 0).toLocaleString();
+    if (data.config) {
+      window.INITIAL_META_CONFIG = data.config;
+      updateConfigBadges(data.config);
+    }
     if (data.job_status) updateJobStatusBox(data.job_status);
   } catch (_) {}
 }
@@ -888,14 +1041,233 @@ function switchTab(tabName) {
   });
   document.getElementById("tab-panel-rules").style.display = tabName === "rules" ? "block" : "none";
   document.getElementById("tab-panel-taxonomy").style.display = tabName === "taxonomy" ? "block" : "none";
+  const dupPanel = document.getElementById("tab-panel-duplicates");
+  if (dupPanel) dupPanel.style.display = tabName === "duplicates" ? "block" : "none";
   if (tabName === "taxonomy") {
     loadTaxonomy();
+  } else if (tabName === "duplicates") {
+    loadDuplicates();
+  }
+}
+
+async function autoSortRules() {
+  const stratEl = document.getElementById("rule-autosort-strategy");
+  const strategy = stratEl ? stratEl.value : "cleanup_first";
+  try {
+    const res = await fetch("/admin/api/metadata/rules/auto-sort", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ strategy }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Auto-sort failed");
+    currentRules = data.rules || currentRules;
+    renderRulesTable();
+    showMetaBanner(`Rules automatically sorted (${strategy.replace("_", " ")}).`, "success");
+  } catch (err) {
+    showMetaBanner("Auto-sort failed: " + err.message, "danger");
+  }
+}
+
+async function exportRulesJson() {
+  try {
+    const res = await fetch("/admin/api/metadata/rules/export");
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Export failed");
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `grimmory-metadata-rules-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showMetaBanner(`Exported ${(data.rules || []).length} metadata rule(s) to JSON.`, "success");
+  } catch (err) {
+    showMetaBanner("Export failed: " + err.message, "danger");
+  }
+}
+
+async function importRulesJson(file) {
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const rulesArr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.rules) ? parsed.rules : null);
+    if (!rulesArr || !rulesArr.length) {
+      throw new Error("JSON file does not contain a non-empty rules list");
+    }
+    const replaceMode = currentRules.length > 0 && confirm(
+      `Import ${rulesArr.length} rule(s):\n\nClick OK to REPLACE existing ${currentRules.length} rule(s), or Cancel to APPEND them at the end.`
+    );
+    const res = await fetch("/admin/api/metadata/rules/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rules: rulesArr, mode: replaceMode ? "replace" : "append" }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Import failed");
+    currentRules = data.rules || currentRules;
+    renderRulesTable();
+    await refreshSummary();
+    showMetaBanner(`Imported ${data.imported_count} rule(s) (mode: ${data.mode}).`, "success");
+  } catch (err) {
+    showMetaBanner("Import failed: " + err.message, "danger");
+  } finally {
+    const fileInput = document.getElementById("import-rules-file");
+    if (fileInput) fileInput.value = "";
+  }
+}
+
+async function createAliasRulesForDuplicateGroup(kind, canonical, variants, cardEl, btnEl) {
+  if (!variants || !variants.length) return;
+  if (btnEl) btnEl.disabled = true;
+  let createdCount = 0;
+  let skippedCount = 0;
+  try {
+    for (const v of variants) {
+      const vName = String(v.name || "").trim();
+      if (!vName) continue;
+      const alreadyExists = currentRules.some(
+        (r) => r.source_field === kind
+          && r.action === "alias"
+          && String(r.match_pattern || "").trim().toLowerCase() === vName.toLowerCase()
+          && String(r.target_value || "").trim().toLowerCase() === canonical.toLowerCase()
+      );
+      if (alreadyExists) {
+        skippedCount += 1;
+        continue;
+      }
+      const res = await fetch("/admin/api/metadata/rules", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: `Merge ${kind}: ${vName} → ${canonical}`,
+          enabled: true,
+          source_field: kind,
+          match_type: vName.toLowerCase() === canonical.toLowerCase() ? "exact" : "case_insensitive",
+          match_pattern: vName,
+          action: "alias",
+          target_value: canonical,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `Failed creating rule for ${vName}`);
+      currentRules.push(data.rule);
+      createdCount += 1;
+    }
+    renderRulesTable();
+    await refreshSummary();
+    if (btnEl) {
+      btnEl.textContent = createdCount > 0 ? `Created (${createdCount})` : "Already Covered";
+      btnEl.className = "btn btn-sm btn-ghost";
+    }
+    if (cardEl) cardEl.style.opacity = "0.72";
+    showMetaBanner(
+      createdCount > 0
+        ? `Created ${createdCount} alias rule(s) merging into '${canonical}'. Run Apply Rules to update catalog.`
+        : `All ${skippedCount} variant(s) for '${canonical}' already have matching alias rules.`,
+      "success"
+    );
+  } catch (err) {
+    if (btnEl) btnEl.disabled = false;
+    showMetaBanner("Failed to create alias rules: " + err.message, "danger");
+  }
+}
+
+async function loadDuplicates() {
+  const libVal = document.getElementById("dup-library-filter").value;
+  const params = new URLSearchParams({ kind: currentDupKind });
+  if (libVal) params.set("library_id", libVal);
+  const summaryEl = document.getElementById("dup-summary-text");
+  const listEl = document.getElementById("dup-groups-list");
+  if (!listEl) return;
+  listEl.textContent = "Scanning taxonomy for duplicates...";
+
+  try {
+    const res = await fetch(`/admin/api/metadata/duplicates?${params.toString()}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Failed to scan duplicates");
+    const groups = data.groups || [];
+    if (summaryEl) {
+      summaryEl.textContent = groups.length
+        ? `Found ${groups.length} potential duplicate group(s) across ${currentDupKind}s.`
+        : `No near-duplicate ${currentDupKind}s detected.`;
+    }
+    listEl.textContent = "";
+
+    if (!groups.length) {
+      const empty = el("div", null, `No duplicate ${currentDupKind} groups found.`);
+      empty.style.color = "var(--color-text-muted)";
+      empty.style.textAlign = "center";
+      empty.style.padding = "1.5rem";
+      listEl.appendChild(empty);
+      return;
+    }
+
+    groups.forEach((grp) => {
+      const card = el("div", "dup-group-card");
+      const topRow = el("div");
+      topRow.style.display = "flex";
+      topRow.style.justifyContent = "space-between";
+      topRow.style.alignItems = "center";
+      topRow.style.flexWrap = "wrap";
+      topRow.style.gap = "0.5rem";
+      topRow.style.marginBottom = "0.5rem";
+
+      const titleWrap = el("div");
+      titleWrap.style.display = "flex";
+      titleWrap.style.alignItems = "center";
+      titleWrap.style.flexWrap = "wrap";
+      titleWrap.style.gap = "0.45rem";
+      titleWrap.appendChild(el("span", "chip-pill chip-pill-success", `Canonical: ${grp.canonical} (${grp.canonical_count})`));
+      titleWrap.appendChild(el("span", "chip-pill", grp.reason));
+      topRow.appendChild(titleWrap);
+
+      const mergeBtn = el("button", "btn btn-sm btn-primary", `Create Alias Rule${grp.variants.length > 1 ? "s" : ""}`);
+      mergeBtn.type = "button";
+      mergeBtn.addEventListener("click", () => createAliasRulesForDuplicateGroup(
+        currentDupKind,
+        grp.canonical,
+        grp.variants,
+        card,
+        mergeBtn
+      ));
+      topRow.appendChild(mergeBtn);
+      card.appendChild(topRow);
+
+      const varRow = el("div");
+      varRow.style.display = "flex";
+      varRow.style.flexWrap = "wrap";
+      varRow.style.gap = "0.4rem";
+      grp.variants.forEach((v) => {
+        const chip = el("button", "chip-btn", `${v.name} (${v.count}) → ${grp.canonical}`);
+        chip.type = "button";
+        chip.title = "Prefill single alias rule into editor";
+        chip.addEventListener("click", () => {
+          prefillQuickRule(currentDupKind, v.name, "alias");
+          document.getElementById("rule-target-value").value = grp.canonical;
+          if (v.name.toLowerCase() === grp.canonical.toLowerCase()) {
+            document.getElementById("rule-match-type").value = "exact";
+            updateActionFieldVisibility();
+          }
+        });
+        varRow.appendChild(chip);
+      });
+      card.appendChild(varRow);
+      listEl.appendChild(card);
+    });
+  } catch (err) {
+    listEl.textContent = "";
+    showMetaBanner("Duplicate scan failed: " + err.message, "danger");
   }
 }
 
 document.addEventListener("DOMContentLoaded", () => {
   renderRulesTable();
   updateActionFieldVisibility();
+  updateConfigBadges(window.INITIAL_META_CONFIG || {});
   updateScheduleInfo(window.INITIAL_JOB_STATUS || {});
   if (window.INITIAL_JOB_STATUS && window.INITIAL_JOB_STATUS.is_running) {
     startJobPolling();
@@ -904,6 +1276,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("rule-source-field").addEventListener("change", updateActionFieldVisibility);
   document.getElementById("rule-match-type").addEventListener("change", updateActionFieldVisibility);
   document.getElementById("rule-action").addEventListener("change", updateActionFieldVisibility);
+  document.getElementById("btn-add-condition").addEventListener("click", () => addConditionRow());
   document.getElementById("rule-form").addEventListener("submit", saveRuleForm);
   document.getElementById("btn-reset-rule-form").addEventListener("click", resetRuleForm);
   document.getElementById("btn-new-rule").addEventListener("click", () => {
@@ -927,10 +1300,32 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  document.getElementById("btn-save-meta-config").addEventListener("click", saveMetaConfig);
   document.getElementById("btn-preview-rules").addEventListener("click", runPreview);
   document.getElementById("btn-apply-local").addEventListener("click", () => applyRules(false));
   document.getElementById("btn-apply-writeback").addEventListener("click", () => applyRules(true));
+  document.getElementById("btn-autosort-rules").addEventListener("click", autoSortRules);
+  document.getElementById("btn-export-rules").addEventListener("click", exportRulesJson);
+  const importBtn = document.getElementById("btn-import-rules");
+  const importFile = document.getElementById("import-rules-file");
+  if (importBtn && importFile) {
+    importBtn.addEventListener("click", () => importFile.click());
+    importFile.addEventListener("change", (e) => {
+      if (e.target.files && e.target.files[0]) importRulesJson(e.target.files[0]);
+    });
+  }
+
+  document.querySelectorAll("#dup-kind-pills .tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#dup-kind-pills .tab-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      currentDupKind = btn.dataset.kind;
+      loadDuplicates();
+    });
+  });
+  const dupLibFilter = document.getElementById("dup-library-filter");
+  if (dupLibFilter) dupLibFilter.addEventListener("change", loadDuplicates);
+  const rescanDupBtn = document.getElementById("btn-rescan-duplicates");
+  if (rescanDupBtn) rescanDupBtn.addEventListener("click", loadDuplicates);
 
   document.querySelectorAll(".tab-bar .tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));

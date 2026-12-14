@@ -12,13 +12,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.14.3] - 2026-12-14
 
 ### Added
+- **Rule Clone, JSON Import/Export, Auto-Sort & Duplicate Finder**:
+  - Added one-click **Clone** buttons on metadata rule rows (`app/static/metadata.js`), portable JSON pipeline backup/restore (`GET /admin/api/metadata/rules/export`, `POST /admin/api/metadata/rules/import`), and automatic rule pipeline ordering (`POST /admin/api/metadata/rules/auto-sort` supporting `cleanup_first` and `enrich_first` strategies in `app/services/metadata_rules.py`).
+  - Added a **Duplicate Finder** tab on `/metadata` (`GET /admin/api/metadata/duplicates`, `find_taxonomy_duplicates`) detecting casing, punctuation/spacing, singular/plural, and `"Last, First"` author variants with one-click alias rule creation.
+- **Expanded `/stats` Insights & `/settings` Connection Tester**:
+  - Added **Reading Insights Over Time** (last 12 active months timeline + **Recently Finished Books**) and **Largest Series** / **Largest Books** leaderboards to `/stats` (`Database.get_detailed_stats()`).
+  - Added a **Test Connection** button on `/settings` (`POST /admin/api/settings/test-connection`) verifying upstream Grimmory reachability, latency, sync credentials, and library access before saving.
+- **Native Multi-Condition `AND` Metadata Rules**:
+  - Extended metadata rules (`metadata_rules.conditions_json`, `CompiledCondition`, `validate_condition_payload`) with an ordered list of **Additional Conditions (`AND`)**, allowing a single rule to require multiple tags, genres, moods, publishers, authors, or descriptions simultaneously (including `not_exists` and `matches_any_author` / `matches_book_authors`, e.g. `tag: vanilla` AND `tag: comedy` → `add_to mood: wholesome`).
+  - Added the interactive **Additional Conditions (`AND`)** condition builder to the rule editor and multi-condition summary badges to the ordered rules table on `/metadata`.
+- **Dedicated `/pages` Engine View & Expanded `/stats` Analytics**:
+  - Moved the **Page Calculation Engine** controls, enrichment progress bar, live task monitor, and **Problematic Files & Calculation Errors** table onto its own dedicated `/pages` (`/admin/pages`) navigation tab (`app/templates/pages.html`).
+  - Expanded `/stats` (`/admin/stats` and `GET /admin/api/stats`) with rich SQL-backed analytics (`Database.get_detailed_stats()`): 6-card KPI summary, **Libraries Breakdown** with per-library page coverage, detailed **Format Distribution**, **Bridge Storage, Cache & Health** (SQLite/WAL, thumbnails, RAM image cache, indexed `book_pages`), **Metadata Completeness** bars, **Age Rating Distribution**, **Reading Progress by User**, and interactive **Top Taxonomy Highlights** across genres, tags, authors, moods, and publishers.
 - **Conditional Metadata Rules (`add_to`, `remove_from`, `not_exists`)**:
   - Added conditional actions `add_to` (*If Matched → Add Value(s) to Field*) and `remove_from` (*If Matched → Remove Value(s) from Field*) supporting comma-separated multi-value additions/removals, same-field additions, description-triggered conditionals, and non-destructive matching.
   - Added `not_exists` (*Does Not Exist / Missing*) match type to trigger conditional rules (`add_to`, `remove_from`, `set_age_rating`) when a specific value is absent or a field is empty (`*`), plus a `+ Add` quick-rule button in `/metadata` Taxonomy Browser.
 
 ### Changed
+- **Consolidated Metadata Rule Settings into `/settings`**:
+  - Moved **Auto-Apply During Catalog Sync**, **Modification Scope** (Proxy-Side Only vs. Grimmory Writeback), and **Scheduled Rule Interval (Minutes)** into a dedicated **Metadata Rules, Writeback & Schedule** section (`#metadata-rules-settings`) on `/settings`, keeping `/metadata` focused on rule authoring, live execution status, and taxonomy browsing with a quick link to `/settings#metadata-rules-settings`.
 - **Admin UI Consistency & Docs Setup**:
   - Added a **Metadata Rules** log stream tab to `/logs` (`GET /admin/api/logs`, `POST /admin/api/logs/clear`), compacted the 6-card KPI grid and truncated oversized action pills cleanly on `/metadata`, and aligned `docs/configuration.md`, `docs/endpoints.md`, `README.md`, and `docker-compose.stack.example.yml` with the latest metadata rule settings and endpoints.
+
+### Fixed
+- **Grimmory Writeback Retry Resilience on Busy/400 Responses**:
+  - Updated `MetadataRuleService.push_writebacks()` (`app/services/metadata_rules.py`) to cap writeback write concurrency (`<= 3`) and automatically retry transient/server-busy failures (HTTP `400`, `408`, `409`, `423`, `429`, `5xx`, and network/timeout errors) up to 3 retries with jittered exponential backoff before recording an error.
 
 ### Performance
 - **Compiled Rule Evaluation & Diff-Only Persistence**:

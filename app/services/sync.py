@@ -31,6 +31,7 @@ from app.services.metadata_rules import (
     compile_rules,
     evaluate_book_rules,
     merge_writeback_into_upstream,
+    rules_need_catalog_authors,
 )
 from app.services.page_calculator import PageCalculator
 
@@ -292,7 +293,7 @@ class SyncService:
             )
             if enabled_rules:
                 compiled_rules = compile_rules(enabled_rules)
-                needs_catalog_authors = any(cr.match_type == "matches_any_author" for cr in compiled_rules)
+                needs_catalog_authors = rules_need_catalog_authors(compiled_rules)
                 catalog_authors_by_lib = (
                     build_catalog_author_variants_by_lib(
                         (_extract_library_id(raw_b), raw_b)

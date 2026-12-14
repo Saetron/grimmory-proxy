@@ -15,7 +15,7 @@
         <span>Taxonomy &amp; Metadata Rules</span>
       </h1>
       <p style="color: var(--color-text-muted); font-size: 0.875rem; margin-top: 0.25rem;">
-        Browse normalized authors, tags, genres, moods, and publishers; define user-ordered rewrite, removal, conditional add/remove, description cleanup, and age/content-rating rules; and choose proxy-only, sync-triggered, or scheduled execution.
+        Browse normalized authors, tags, genres, moods, and publishers; define user-ordered rewrite, removal, multi-condition AND, description cleanup, and age/content-rating rules; and run dry-run previews or catalog updates.
       </p>
     </div>
   </div>
@@ -69,43 +69,31 @@
     </div>
   </div>
 
-  <!-- Execution & Writeback Mode Panel -->
+  <!-- Execution & Live Status Panel -->
   <div class="panel-card" style="margin-bottom: 1.5rem;">
     <div class="panel-header">
       <div class="panel-title">
-        <span>Rule Engine &amp; Grimmory Writeback Mode</span>
+        <span>Rule Execution &amp; Live Status</span>
       </div>
-      <span id="meta-job-badge" class="status-badge {{ 'status-running' if job_status.is_running else 'status-idle' }}">
-        {{ 'RUNNING' if job_status.is_running else 'IDLE' }}
+      <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+        <a href="/settings#metadata-rules-settings" class="btn btn-ghost btn-sm">Configure in Settings</a>
+        <span id="meta-job-badge" class="status-badge {{ 'status-running' if job_status.is_running else 'status-idle' }}">
+          {{ 'RUNNING' if job_status.is_running else 'IDLE' }}
+        </span>
+      </div>
+    </div>
+
+    <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.85rem;">
+      <span id="meta-cfg-auto-badge" class="chip-pill {{ 'chip-pill-success' if meta_config.metadata_rules_enabled else '' }}">
+        Sync Auto-Apply: {{ 'Enabled' if meta_config.metadata_rules_enabled else 'Disabled' }}
       </span>
-    </div>
-
-    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 1rem; margin-bottom: 1rem;">
-      <div class="form-group" style="margin-bottom: 0;">
-        <label for="cfg-rules-enabled">Auto-Apply During Catalog Sync</label>
-        <select id="cfg-rules-enabled" class="form-control">
-          <option value="true" {% if metadata_rules_enabled %}selected{% endif %}>Enabled (Apply rules automatically on sync)</option>
-          <option value="false" {% if not metadata_rules_enabled %}selected{% endif %}>Disabled (Manual run only)</option>
-        </select>
-      </div>
-      <div class="form-group" style="margin-bottom: 0;">
-        <label for="cfg-writeback-enabled">Modification Scope</label>
-        <select id="cfg-writeback-enabled" class="form-control">
-          <option value="false" {% if not metadata_rules_writeback_enabled %}selected{% endif %}>Proxy-Side Only (Safe — keeps Grimmory untouched)</option>
-          <option value="true" {% if metadata_rules_writeback_enabled %}selected{% endif %}>Write Back to Grimmory (Syncs authors, tags, genres/categories, moods, publishers, descriptions, age &amp; content ratings)</option>
-        </select>
-      </div>
-      <div class="form-group" style="margin-bottom: 0;">
-        <label for="cfg-rules-interval">Scheduled Rule Interval (Minutes)</label>
-        <input type="number" id="cfg-rules-interval" class="form-control" min="0" value="{{ metadata_rules_interval_minutes }}" placeholder="0 = disabled">
-      </div>
-    </div>
-    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 0.75rem;">
+      <span id="meta-cfg-scope-badge" class="chip-pill {{ 'chip-pill-danger' if meta_config.metadata_rules_writeback_enabled else 'chip-pill-primary' }}">
+        Scope: {{ 'Grimmory Writeback' if meta_config.metadata_rules_writeback_enabled else 'Proxy-Side Only' }}
+      </span>
       <span id="meta-schedule-info" class="chip-pill"></span>
-      <button type="button" id="btn-save-meta-config" class="btn btn-secondary">Save Mode Settings</button>
     </div>
 
-    <div class="action-buttons" style="margin-top: 0.75rem;">
+    <div class="action-buttons" style="margin-top: 0.5rem;">
       <button type="button" id="btn-preview-rules" class="btn btn-ghost">Preview Changes (Dry Run)</button>
       <button type="button" id="btn-apply-local" class="btn btn-primary">Apply Rules Locally (Proxy Only)</button>
       <button type="button" id="btn-apply-writeback" class="btn btn-danger-ghost">Apply &amp; Write Back to Grimmory</button>
@@ -131,6 +119,7 @@
   <div class="tab-bar">
     <button type="button" class="tab-btn active" data-tab="rules">Rules &amp; Evaluation Order</button>
     <button type="button" class="tab-btn" data-tab="taxonomy">Taxonomy Browser</button>
+    <button type="button" class="tab-btn" data-tab="duplicates">Duplicate Finder</button>
   </div>
 
   <!-- Tab 1: Rules & Evaluation Order -->
@@ -138,14 +127,24 @@
     <div class="meta-rules-grid">
       <!-- Ordered Rules Table -->
       <div class="panel-card">
-        <div class="panel-header">
+        <div class="panel-header" style="flex-wrap: wrap; gap: 0.65rem;">
           <div>
             <div class="panel-title">Ordered Rule Pipeline</div>
             <p style="font-size: 0.78rem; color: var(--color-text-muted); margin-top: 0.2rem;">
-              Rules evaluate strictly top-to-bottom. Put conditional or rating rules above removals when tags drive genres or ratings. Drag rows or use arrows to reorder.
+              Rules evaluate strictly top-to-bottom. Drag rows, use arrows, or Auto-Sort to adjust execution order.
             </p>
           </div>
-          <div style="display: flex; gap: 0.45rem; flex-wrap: wrap;">
+          <div style="display: flex; gap: 0.45rem; flex-wrap: wrap; align-items: center;">
+            <div class="rule-toolbar-group">
+              <select id="rule-autosort-strategy" class="form-control" style="width: auto; padding: 0.3rem 0.5rem; font-size: 0.78rem;" aria-label="Auto-sort strategy">
+                <option value="cleanup_first">Remove → Alias → Move → Add → Ratings</option>
+                <option value="enrich_first">Alias → Move → Add → Ratings → Remove</option>
+              </select>
+              <button type="button" id="btn-autosort-rules" class="btn btn-sm btn-ghost" title="Automatically sort rules by action priority">Auto-Sort</button>
+            </div>
+            <button type="button" id="btn-export-rules" class="btn btn-sm btn-ghost" title="Export rules as JSON">Export JSON</button>
+            <button type="button" id="btn-import-rules" class="btn btn-sm btn-ghost" title="Import rules from JSON">Import JSON</button>
+            <input type="file" id="import-rules-file" accept=".json,application/json" style="display: none;">
             <button type="button" id="btn-quick-remove-author-tags" class="btn btn-sm btn-ghost" title="Pre-fill rule to strip author names from tags">Strip Author Tags</button>
             <button type="button" id="btn-new-rule" class="btn btn-sm btn-secondary">+ New Rule</button>
           </div>
@@ -216,6 +215,17 @@
 
           <div id="group-dynamic-author-hint" class="form-group" style="display: none; padding: 0.65rem 0.8rem; border-radius: var(--radius-sm); background: rgba(249, 115, 22, 0.08); border: 1px solid rgba(249, 115, 22, 0.25);">
             <span id="dynamic-author-hint-text" style="font-size: 0.78rem; color: var(--color-text-secondary);"></span>
+          </div>
+
+          <div class="form-group rule-conditions-box">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.4rem;">
+              <label style="margin-bottom: 0;">Additional Conditions (AND)</label>
+              <button type="button" id="btn-add-condition" class="btn btn-sm btn-ghost">+ Add Condition</button>
+            </div>
+            <div id="rule-conditions-list" class="rule-conditions-list"></div>
+            <div id="rule-conditions-empty-hint" class="rule-conditions-hint">
+              Optional: require extra fields/tags to also match (e.g. tag 'vanilla' AND tag 'comedy' → mood 'wholesome').
+            </div>
           </div>
 
           <div class="form-group">
@@ -378,6 +388,37 @@
       </div>
     </div>
   </div>
+
+  <!-- Tab 3: Duplicate / Near-Duplicate Taxonomy Finder -->
+  <div id="tab-panel-duplicates" style="display: none;">
+    <div class="panel-card">
+      <div class="panel-header" style="flex-wrap: wrap; gap: 0.75rem;">
+        <div style="display: flex; gap: 0.4rem; flex-wrap: wrap;" id="dup-kind-pills">
+          <button type="button" class="tab-btn active" data-kind="tag">Tags</button>
+          <button type="button" class="tab-btn" data-kind="genre">Genres</button>
+          <button type="button" class="tab-btn" data-kind="mood">Moods</button>
+          <button type="button" class="tab-btn" data-kind="publisher">Publishers</button>
+          <button type="button" class="tab-btn" data-kind="author">Authors</button>
+        </div>
+
+        <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;">
+          <select id="dup-library-filter" class="form-control" style="width: auto; min-width: 150px;">
+            <option value="">All Libraries</option>
+            {% for lib in libraries %}
+              <option value="{{ lib.id }}">{{ lib.name }}</option>
+            {% endfor %}
+          </select>
+          <button type="button" id="btn-rescan-duplicates" class="btn btn-sm btn-secondary">Rescan</button>
+        </div>
+      </div>
+
+      <p id="dup-summary-text" style="font-size: 0.82rem; color: var(--color-text-muted); margin-bottom: 1rem;">
+        Scans normalized catalog taxonomy for casing, punctuation, singular/plural, and author name-order variants so you can merge them with one click.
+      </p>
+
+      <div id="dup-groups-list" style="display: flex; flex-direction: column; gap: 0.85rem;"></div>
+    </div>
+  </div>
 </div>
 {% endblock %}
 
@@ -385,6 +426,7 @@
 <script>
 window.INITIAL_RULES = {{ rules | tojson }};
 window.INITIAL_JOB_STATUS = {{ job_status | tojson }};
+window.INITIAL_META_CONFIG = {{ meta_config | tojson }};
 </script>
 <script src="/static/metadata.js?v={{ app_version }}"></script>
 {% endblock %}

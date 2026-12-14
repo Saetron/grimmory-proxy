@@ -58,6 +58,9 @@ async def test_ui_rework_pages_and_book_search():
         {"id": 90102, "series_id": "901-berserk", "library_id": 901, "name": "Berserk Vol 2", "number": 2.0, "page_count": 220, "book_type": "CBZ"},
         {"id": 90103, "series_id": "901-stormlight", "library_id": 901, "name": "The Way of Kings", "number": 1.0, "page_count": 1007, "book_type": "EPUB", "file_size_kb": 4096},
     ])
+    await db.upsert_user(user_id=user_id, username="ui_tester_admin", token="tok_ui_tester", is_admin=True, assigned_libraries=[901])
+    await db.upsert_read_progress(user_id=user_id, book_id=90101, page=210, completed=True, read_date="2026-11-15T12:00:00Z")
+    await db.upsert_read_progress(user_id=user_id, book_id=90103, page=1007, completed=True, read_date="2026-12-10T18:30:00Z")
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test", cookies=cookies) as client:
@@ -74,11 +77,37 @@ async def test_ui_rework_pages_and_book_search():
         assert "Pull" in resp_dash.text
         assert "Push" in resp_dash.text
 
-        # 2. Stats Page (/stats & /admin/stats)
+        # 2. Stats Page (/stats & /admin/stats) & Pages Engine (/pages & /admin/pages)
         resp_stats = await client.get("/stats")
         assert resp_stats.status_code == 200
-        assert "Library Metrics & Page Enrichment" in resp_stats.text
-        assert "Page Calculation Engine" in resp_stats.text
+        assert "Catalog &amp; Bridge Statistics" in resp_stats.text or "Catalog & Bridge Statistics" in resp_stats.text
+        assert "Libraries Breakdown" in resp_stats.text
+        assert "Metadata Completeness" in resp_stats.text
+        assert "Top Taxonomy Highlights" in resp_stats.text
+        assert "Reading Insights Over Time" in resp_stats.text
+        assert "Largest Series" in resp_stats.text
+        assert "Largest Books" in resp_stats.text
+        assert "Calculate Missing Pages Only" not in resp_stats.text
+        assert "Calculation Task Status" not in resp_stats.text
+
+        resp_stats_api = await client.get("/admin/api/stats", headers=headers)
+        assert resp_stats_api.status_code == 200
+        stats_json = resp_stats_api.json()["stats"]
+        assert "libraries_breakdown" in stats_json
+        assert "metadata_completeness" in stats_json
+        assert "reading_activity" in stats_json
+        assert "top_taxonomy" in stats_json
+        assert "age_rating_distribution" in stats_json
+        assert "largest_books" in stats_json and len(stats_json["largest_books"]) >= 1
+        assert "largest_series" in stats_json and len(stats_json["largest_series"]) >= 1
+        assert "reading_timeline" in stats_json and len(stats_json["reading_timeline"]) >= 2
+        assert "recently_finished" in stats_json and len(stats_json["recently_finished"]) >= 2
+        assert stats_json["books_count"] >= 3
+
+        resp_pages = await client.get("/pages")
+        assert resp_pages.status_code == 200
+        assert "Page Calculation Engine" in resp_pages.text
+        assert "Problematic Files & Calculation Errors" in resp_pages.text
 
         # 3. Users Page (/users & /admin/users)
         resp_users = await client.get("/users")

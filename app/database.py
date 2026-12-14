@@ -219,6 +219,7 @@ CREATE TABLE IF NOT EXISTS metadata_rules (
     age_rating_mode TEXT NOT NULL DEFAULT 'max',
     library_id INTEGER,
     stop_on_match INTEGER NOT NULL DEFAULT 0,
+    conditions_json TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -568,6 +569,7 @@ class Database:
                 "ALTER TABLE books ADD COLUMN upstream_raw_json TEXT",
                 "ALTER TABLE series ADD COLUMN age_rating INTEGER",
                 "ALTER TABLE metadata_rules ADD COLUMN content_rating TEXT",
+                "ALTER TABLE metadata_rules ADD COLUMN conditions_json TEXT",
             ):
                 try:
                     await db.execute(alter_sql)
@@ -2726,13 +2728,17 @@ class Database:
             books_row = await (await db.execute(
                 """
                 SELECT COUNT(*) as total,
-                       SUM(CASE WHEN b.page_count > 0 AND EXISTS (SELECT 1 FROM book_pages bp WHERE bp.book_id = b.id) THEN 1 ELSE 0 END) as with_pages
+                       SUM(CASE WHEN b.page_count > 0 AND EXISTS (SELECT 1 FROM book_pages bp WHERE bp.book_id = b.id) THEN 1 ELSE 0 END) as with_pages,
+                       COALESCE(SUM(b.page_count), 0) as total_pages,
+                       COALESCE(SUM(b.file_size_kb), 0) as total_file_size_kb
                 FROM books b
                 WHERE b.deleted = 0
                 """
             )).fetchone()
-            books_count = books_row["total"] if books_row else 0
-            books_with_pages = books_row["with_pages"] or 0 if books_row else 0
+            books_count = int(books_row["total"] or 0) if books_row else 0
+            books_with_pages = int(books_row["with_pages"] or 0) if books_row else 0
+            total_pages = int(books_row["total_pages"] or 0) if books_row else 0
+            total_file_size_kb = int(books_row["total_file_size_kb"] or 0) if books_row else 0
             books_missing_pages = max(0, books_count - books_with_pages)
 
             users_count = (await (await db.execute("SELECT COUNT(*) as count FROM users")).fetchone())["count"]
@@ -2770,6 +2776,8 @@ class Database:
                 "books_count": books_count,
                 "books_with_pages": books_with_pages,
                 "books_missing_pages": books_missing_pages,
+                "total_pages": total_pages,
+                "total_file_size_kb": total_file_size_kb,
                 "users_count": users_count,
                 "formats_breakdown": formats_breakdown,
                 "last_sync_time": last_sync,
@@ -2778,6 +2786,345 @@ class Database:
                 "wal_size_bytes": wal_size_bytes,
                 "total_storage_bytes": db_size_bytes + wal_size_bytes,
             }
+
+    async def get_detailed_stats(self) -> Dict[str, Any]:
+        """Collects rich, SQL-backed catalog, storage, reading, taxonomy, and metadata analytics."""
+        base = await self.get_stats()
+        taxonomy_counts = await self.get_taxonomy_summary()
+        total_books = int(base.get("books_count") or 0)
+
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+
+            async def _scalar(sql: str) -> Any:
+                cur = await db.execute(sql)
+                row = await cur.fetchone()
+                return row[0] if row else None
+
+            avg_pages_raw = await _scalar("SELECT AVG(page_count) FROM books WHERE deleted = 0 AND page_count > 0")
+            avg_pages_per_book = round(float(avg_pages_raw), 1) if avg_pages_raw is not None else 0.0
+            indexed_page_rows = int(await _scalar("SELECT COUNT(*) FROM book_pages") or 0)
+            deleted_books_count = int(await _scalar("SELECT COUNT(*) FROM books WHERE deleted = 1") or 0)
+            page_calc_errors_count = int(await _scalar("SELECT COUNT(*) FROM page_calc_errors") or 0)
+
+            # Per-library breakdown
+            lib_rows = await (await db.execute(
+                """
+                SELECT
+                    l.id AS id,
+                    l.name AS name,
+                    COALESCE(s_agg.series_count, 0) AS series_count,
+                    COALESCE(b_agg.books_count, 0) AS books_count,
+                    COALESCE(b_agg.books_with_pages, 0) AS books_with_pages,
+                    COALESCE(b_agg.total_pages, 0) AS total_pages,
+                    COALESCE(b_agg.total_size_kb, 0) AS total_size_kb
+                FROM libraries l
+                LEFT JOIN (
+                    SELECT library_id, COUNT(*) AS series_count
+                    FROM series
+                    GROUP BY library_id
+                ) s_agg ON s_agg.library_id = l.id
+                LEFT JOIN (
+                    SELECT
+                        b.library_id,
+                        COUNT(*) AS books_count,
+                        SUM(CASE WHEN b.page_count > 0 AND EXISTS (SELECT 1 FROM book_pages bp WHERE bp.book_id = b.id) THEN 1 ELSE 0 END) AS books_with_pages,
+                        COALESCE(SUM(b.page_count), 0) AS total_pages,
+                        COALESCE(SUM(b.file_size_kb), 0) AS total_size_kb
+                    FROM books b
+                    WHERE b.deleted = 0
+                    GROUP BY b.library_id
+                ) b_agg ON b_agg.library_id = l.id
+                ORDER BY books_count DESC, l.name ASC
+                """
+            )).fetchall()
+            libraries_breakdown = []
+            for r in lib_rows:
+                b_cnt = int(r["books_count"] or 0)
+                w_pages = int(r["books_with_pages"] or 0)
+                libraries_breakdown.append({
+                    "id": int(r["id"]),
+                    "name": r["name"],
+                    "series_count": int(r["series_count"] or 0),
+                    "books_count": b_cnt,
+                    "books_with_pages": w_pages,
+                    "total_pages": int(r["total_pages"] or 0),
+                    "total_size_kb": int(r["total_size_kb"] or 0),
+                    "coverage_pct": round((w_pages / b_cnt) * 100.0, 1) if b_cnt > 0 else 0.0,
+                })
+
+            # Detailed formats breakdown
+            fmt_rows = await (await db.execute(
+                """
+                SELECT
+                    COALESCE(NULLIF(book_type, ''), 'UNKNOWN') AS fmt,
+                    COUNT(*) AS cnt,
+                    COALESCE(SUM(file_size_kb), 0) AS size_kb,
+                    COALESCE(SUM(page_count), 0) AS total_pages,
+                    COALESCE(AVG(CASE WHEN page_count > 0 THEN page_count END), 0) AS avg_pages
+                FROM books
+                WHERE deleted = 0
+                GROUP BY fmt
+                ORDER BY cnt DESC, fmt ASC
+                """
+            )).fetchall()
+            formats_detailed = []
+            for r in fmt_rows:
+                cnt = int(r["cnt"] or 0)
+                formats_detailed.append({
+                    "format": r["fmt"],
+                    "count": cnt,
+                    "size_kb": int(r["size_kb"] or 0),
+                    "total_pages": int(r["total_pages"] or 0),
+                    "avg_pages": round(float(r["avg_pages"] or 0), 1),
+                    "share_pct": round((cnt / total_books) * 100.0, 1) if total_books > 0 else 0.0,
+                })
+
+            # Reading activity summary & per-user breakdown
+            ra_row = await (await db.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_records,
+                    COALESCE(SUM(CASE WHEN rp.completed = 1 THEN 1 ELSE 0 END), 0) AS completed_books,
+                    COALESCE(SUM(CASE WHEN rp.completed = 0 THEN 1 ELSE 0 END), 0) AS in_progress_books,
+                    COALESCE(SUM(CASE WHEN rp.completed = 1 AND b.page_count > 0 THEN b.page_count ELSE COALESCE(rp.page, 0) END), 0) AS total_pages_read,
+                    COUNT(DISTINCT rp.user_id) AS active_readers
+                FROM read_progress rp
+                JOIN books b ON b.id = rp.book_id AND b.deleted = 0
+                """
+            )).fetchone()
+            user_rows = await (await db.execute(
+                """
+                SELECT
+                    u.id AS user_id,
+                    u.username AS username,
+                    u.is_admin AS is_admin,
+                    COALESCE(SUM(CASE WHEN b.id IS NOT NULL AND rp.completed = 1 THEN 1 ELSE 0 END), 0) AS completed_count,
+                    COALESCE(SUM(CASE WHEN b.id IS NOT NULL AND rp.completed = 0 THEN 1 ELSE 0 END), 0) AS in_progress_count,
+                    COALESCE(SUM(CASE WHEN b.id IS NOT NULL THEN (CASE WHEN rp.completed = 1 AND b.page_count > 0 THEN b.page_count ELSE COALESCE(rp.page, 0) END) ELSE 0 END), 0) AS total_pages_read,
+                    MAX(CASE WHEN b.id IS NOT NULL THEN rp.read_date END) AS last_read_at
+                FROM users u
+                LEFT JOIN read_progress rp ON rp.user_id = u.id
+                LEFT JOIN books b ON b.id = rp.book_id AND b.deleted = 0
+                GROUP BY u.id, u.username, u.is_admin
+                ORDER BY (completed_count + in_progress_count) DESC, u.username ASC
+                """
+            )).fetchall()
+            reading_activity = {
+                "total_records": int(ra_row["total_records"] or 0) if ra_row else 0,
+                "completed_books": int(ra_row["completed_books"] or 0) if ra_row else 0,
+                "in_progress_books": int(ra_row["in_progress_books"] or 0) if ra_row else 0,
+                "total_pages_read": int(ra_row["total_pages_read"] or 0) if ra_row else 0,
+                "active_readers": int(ra_row["active_readers"] or 0) if ra_row else 0,
+                "per_user": [
+                    {
+                        "user_id": int(r["user_id"]),
+                        "username": r["username"],
+                        "is_admin": bool(r["is_admin"]),
+                        "completed_count": int(r["completed_count"] or 0),
+                        "in_progress_count": int(r["in_progress_count"] or 0),
+                        "total_pages_read": int(r["total_pages_read"] or 0),
+                        "last_read_at": r["last_read_at"],
+                    }
+                    for r in user_rows
+                ],
+            }
+
+            # Metadata completeness across active books
+            def _pct(count: int) -> float:
+                return round((count / total_books) * 100.0, 1) if total_books > 0 else 0.0
+
+            with_authors = int(await _scalar("SELECT COUNT(DISTINCT ba.book_id) FROM book_authors ba JOIN books b ON b.id = ba.book_id AND b.deleted = 0") or 0)
+            with_tags = int(await _scalar("SELECT COUNT(DISTINCT bt.book_id) FROM book_tags bt JOIN books b ON b.id = bt.book_id AND b.deleted = 0") or 0)
+            with_genres = int(await _scalar("SELECT COUNT(DISTINCT bg.book_id) FROM book_genres bg JOIN books b ON b.id = bg.book_id AND b.deleted = 0") or 0)
+            with_moods = int(await _scalar("SELECT COUNT(DISTINCT bm.book_id) FROM book_moods bm JOIN books b ON b.id = bm.book_id AND b.deleted = 0") or 0)
+            with_publisher = int(await _scalar("SELECT COUNT(DISTINCT bp.book_id) FROM book_publishers bp JOIN books b ON b.id = bp.book_id AND b.deleted = 0") or 0)
+            with_age_rating = int(await _scalar("SELECT COUNT(*) FROM books WHERE deleted = 0 AND age_rating IS NOT NULL") or 0)
+            with_pages = int(base.get("books_with_pages") or 0)
+
+            metadata_completeness = [
+                {"key": "with_pages", "label": "Page Counts", "count": with_pages, "pct": _pct(with_pages)},
+                {"key": "with_authors", "label": "Authors", "count": with_authors, "pct": _pct(with_authors)},
+                {"key": "with_tags", "label": "Tags", "count": with_tags, "pct": _pct(with_tags)},
+                {"key": "with_genres", "label": "Genres", "count": with_genres, "pct": _pct(with_genres)},
+                {"key": "with_moods", "label": "Moods", "count": with_moods, "pct": _pct(with_moods)},
+                {"key": "with_publisher", "label": "Publishers", "count": with_publisher, "pct": _pct(with_publisher)},
+                {"key": "with_age_rating", "label": "Age Ratings", "count": with_age_rating, "pct": _pct(with_age_rating)},
+            ]
+
+            # Age rating distribution
+            age_rows = await (await db.execute(
+                """
+                SELECT age_rating, COUNT(*) AS cnt
+                FROM books
+                WHERE deleted = 0
+                GROUP BY age_rating
+                ORDER BY age_rating IS NULL, age_rating ASC
+                """
+            )).fetchall()
+            age_rating_distribution = []
+            for r in age_rows:
+                rating_val = r["age_rating"]
+                cnt = int(r["cnt"] or 0)
+                age_rating_distribution.append({
+                    "rating": rating_val,
+                    "label": "Unrated" if rating_val is None else f"{rating_val}+",
+                    "count": cnt,
+                    "share_pct": _pct(cnt),
+                })
+
+            # Top 10 taxonomy items per category
+            top_taxonomy: Dict[str, List[Dict[str, Any]]] = {}
+            for tbl in ("genres", "tags", "authors", "moods", "publishers"):
+                t_rows = await (await db.execute(
+                    f"""
+                    SELECT name, SUM(count) AS total_count
+                    FROM {tbl}
+                    GROUP BY LOWER(name)
+                    ORDER BY total_count DESC, name ASC
+                    LIMIT 10
+                    """
+                )).fetchall()
+                top_taxonomy[tbl] = [
+                    {"name": r["name"], "count": int(r["total_count"] or 0)}
+                    for r in t_rows
+                ]
+
+            # Largest Books (Top 10 by file size)
+            lb_rows = await (await db.execute(
+                """
+                SELECT
+                    b.id AS id,
+                    b.name AS name,
+                    COALESCE(s.name, '') AS series_name,
+                    COALESCE(l.name, '') AS library_name,
+                    COALESCE(NULLIF(b.book_type, ''), 'UNKNOWN') AS book_type,
+                    COALESCE(b.file_size_kb, 0) AS file_size_kb,
+                    COALESCE(b.page_count, 0) AS page_count
+                FROM books b
+                LEFT JOIN series s ON s.id = b.series_id
+                LEFT JOIN libraries l ON l.id = b.library_id
+                WHERE b.deleted = 0
+                ORDER BY b.file_size_kb DESC, b.page_count DESC, b.id ASC
+                LIMIT 10
+                """
+            )).fetchall()
+            largest_books = [
+                {
+                    "id": int(r["id"]),
+                    "name": r["name"],
+                    "series_name": r["series_name"],
+                    "library_name": r["library_name"],
+                    "book_type": r["book_type"],
+                    "file_size_kb": int(r["file_size_kb"] or 0),
+                    "page_count": int(r["page_count"] or 0),
+                }
+                for r in lb_rows
+            ]
+
+            # Largest Series (Top 10 by cumulative file size)
+            ls_rows = await (await db.execute(
+                """
+                SELECT
+                    s.id AS id,
+                    s.name AS name,
+                    COALESCE(l.name, '') AS library_name,
+                    COUNT(b.id) AS books_count,
+                    COALESCE(SUM(b.page_count), 0) AS total_pages,
+                    COALESCE(SUM(b.file_size_kb), 0) AS total_size_kb
+                FROM series s
+                JOIN books b ON b.series_id = s.id AND b.deleted = 0
+                LEFT JOIN libraries l ON l.id = s.library_id
+                GROUP BY s.id, s.name, l.name
+                ORDER BY total_size_kb DESC, total_pages DESC, s.name ASC
+                LIMIT 10
+                """
+            )).fetchall()
+            largest_series = [
+                {
+                    "id": str(r["id"]),
+                    "name": r["name"],
+                    "library_name": r["library_name"],
+                    "books_count": int(r["books_count"] or 0),
+                    "total_pages": int(r["total_pages"] or 0),
+                    "total_size_kb": int(r["total_size_kb"] or 0),
+                }
+                for r in ls_rows
+            ]
+
+            # Monthly Reading Completions (last 12 active months, chronological order)
+            tl_rows = await (await db.execute(
+                """
+                SELECT
+                    substr(rp.read_date, 1, 7) AS month,
+                    COUNT(*) AS completed_count,
+                    COALESCE(SUM(CASE WHEN b.page_count > 0 THEN b.page_count ELSE COALESCE(rp.page, 0) END), 0) AS pages_read
+                FROM read_progress rp
+                JOIN books b ON b.id = rp.book_id AND b.deleted = 0
+                WHERE rp.completed = 1 AND rp.read_date IS NOT NULL AND length(rp.read_date) >= 7
+                GROUP BY month
+                ORDER BY month DESC
+                LIMIT 12
+                """
+            )).fetchall()
+            reading_timeline = [
+                {
+                    "month": r["month"],
+                    "completed_count": int(r["completed_count"] or 0),
+                    "pages_read": int(r["pages_read"] or 0),
+                }
+                for r in reversed(tl_rows)
+            ]
+
+            # Recently Finished Books (Top 10)
+            rf_rows = await (await db.execute(
+                """
+                SELECT
+                    rp.book_id AS book_id,
+                    b.name AS book_name,
+                    COALESCE(s.name, '') AS series_name,
+                    COALESCE(u.username, 'Unknown') AS username,
+                    COALESCE(b.page_count, 0) AS page_count,
+                    rp.read_date AS read_date
+                FROM read_progress rp
+                JOIN books b ON b.id = rp.book_id AND b.deleted = 0
+                LEFT JOIN series s ON s.id = b.series_id
+                LEFT JOIN users u ON u.id = rp.user_id
+                WHERE rp.completed = 1
+                ORDER BY rp.read_date DESC
+                LIMIT 10
+                """
+            )).fetchall()
+            recently_finished = [
+                {
+                    "book_id": int(r["book_id"]),
+                    "book_name": r["book_name"],
+                    "series_name": r["series_name"],
+                    "username": r["username"],
+                    "page_count": int(r["page_count"] or 0),
+                    "read_date": r["read_date"],
+                }
+                for r in rf_rows
+            ]
+
+        return {
+            **base,
+            "avg_pages_per_book": avg_pages_per_book,
+            "indexed_page_rows": indexed_page_rows,
+            "deleted_books_count": deleted_books_count,
+            "page_calc_errors_count": page_calc_errors_count,
+            "libraries_breakdown": libraries_breakdown,
+            "formats_detailed": formats_detailed,
+            "reading_activity": reading_activity,
+            "taxonomy_counts": taxonomy_counts,
+            "metadata_completeness": metadata_completeness,
+            "age_rating_distribution": age_rating_distribution,
+            "top_taxonomy": top_taxonomy,
+            "largest_books": largest_books,
+            "largest_series": largest_series,
+            "reading_timeline": reading_timeline,
+            "recently_finished": recently_finished,
+        }
 
     # ---------------- Page Calculation Job Management ----------------
 
@@ -3566,6 +3913,33 @@ class Database:
                 items.append(entry)
             return items, total
 
+    async def get_all_taxonomy_counts(self, kind: str, library_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Returns all exact-name taxonomy entries and their book counts for duplicate detection."""
+        table_map = {
+            "author": "authors",
+            "tag": "tags",
+            "genre": "genres",
+            "mood": "moods",
+            "publisher": "publishers",
+        }
+        if kind not in table_map:
+            raise ValueError(f"Unsupported taxonomy kind: {kind}")
+
+        table_name = table_map[kind]
+        clauses = ["name IS NOT NULL", "TRIM(name) != ''"]
+        params: List[Any] = []
+        if library_id is not None:
+            clauses.append("library_id = ?")
+            params.append(library_id)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}"
+        query = f"SELECT name, SUM(count) AS count FROM {table_name} {where_sql} GROUP BY name"
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(query, params)
+            rows = await cur.fetchall()
+            return [{"name": r["name"], "count": int(r["count"] or 0)} for r in rows]
+
     async def get_taxonomy_summary(self) -> Dict[str, int]:
         async with self.get_db() as db:
             async def _scalar(sql: str) -> int:
@@ -3629,6 +4003,16 @@ class Database:
         d = dict(row)
         d["enabled"] = bool(d.get("enabled", 1))
         d["stop_on_match"] = bool(d.get("stop_on_match", 0))
+        raw_conds = d.pop("conditions_json", None)
+        conds: List[Dict[str, Any]] = []
+        if raw_conds:
+            try:
+                parsed = json.loads(raw_conds)
+                if isinstance(parsed, list):
+                    conds = [c for c in parsed if isinstance(c, dict)]
+            except Exception:
+                conds = []
+        d["conditions"] = conds
         return d
 
     async def get_metadata_rules(self, enabled_only: bool = False) -> List[Dict[str, Any]]:
@@ -3659,14 +4043,17 @@ class Database:
                 row = await cur.fetchone()
                 pos = int(row[0]) if row else 0
 
+            conds = rule.get("conditions")
+            conds_json = json.dumps(conds, separators=(",", ":")) if isinstance(conds, list) and conds else None
+
             cur = await db.execute(
                 """
                 INSERT INTO metadata_rules (
                     name, enabled, position, source_field, match_type, match_pattern,
                     action, target_field, target_value, age_rating, content_rating,
-                    age_rating_mode, library_id, stop_on_match
+                    age_rating_mode, library_id, stop_on_match, conditions_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rule.get("name", ""),
@@ -3683,6 +4070,7 @@ class Database:
                     rule.get("age_rating_mode", "max"),
                     rule.get("library_id"),
                     1 if rule.get("stop_on_match", False) else 0,
+                    conds_json,
                 ),
             )
             new_id = cur.lastrowid
@@ -3719,6 +4107,11 @@ class Database:
                         val = 1 if val else 0
                     set_clauses.append(f"{key} = ?")
                     params.append(val)
+            if "conditions" in updates:
+                c_val = updates["conditions"]
+                c_json = json.dumps(c_val, separators=(",", ":")) if isinstance(c_val, list) and c_val else None
+                set_clauses.append("conditions_json = ?")
+                params.append(c_json)
 
             if set_clauses:
                 set_clauses.append("updated_at = CURRENT_TIMESTAMP")
@@ -3767,6 +4160,62 @@ class Database:
             )
 
         await self._execute_write_with_retry(_op, "reorder_metadata_rules")
+        return await self.get_metadata_rules(enabled_only=False)
+
+    async def replace_or_append_metadata_rules(
+        self,
+        rules: List[Dict[str, Any]],
+        mode: str = "append",
+    ) -> List[Dict[str, Any]]:
+        """Atomically imports validated metadata rules either replacing all or appending."""
+        if mode not in ("append", "replace"):
+            raise ValueError("mode must be 'append' or 'replace'")
+
+        async def _op(db):
+            if mode == "replace":
+                await db.execute("DELETE FROM metadata_rules")
+                start_pos = 0
+            else:
+                cur = await db.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM metadata_rules")
+                row = await cur.fetchone()
+                start_pos = int(row[0]) if row else 0
+
+            rows_to_insert = []
+            for idx, rule in enumerate(rules):
+                conds = rule.get("conditions")
+                conds_json = json.dumps(conds, separators=(",", ":")) if isinstance(conds, list) and conds else None
+                rows_to_insert.append((
+                    rule.get("name", ""),
+                    1 if rule.get("enabled", True) else 0,
+                    start_pos + idx,
+                    rule["source_field"],
+                    rule.get("match_type", "case_insensitive"),
+                    rule["match_pattern"],
+                    rule["action"],
+                    rule.get("target_field"),
+                    rule.get("target_value"),
+                    rule.get("age_rating"),
+                    rule.get("content_rating"),
+                    rule.get("age_rating_mode", "max"),
+                    rule.get("library_id"),
+                    1 if rule.get("stop_on_match", False) else 0,
+                    conds_json,
+                ))
+
+            if rows_to_insert:
+                await db.executemany(
+                    """
+                    INSERT INTO metadata_rules (
+                        name, enabled, position, source_field, match_type, match_pattern,
+                        action, target_field, target_value, age_rating, content_rating,
+                        age_rating_mode, library_id, stop_on_match, conditions_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows_to_insert,
+                )
+
+        await self._execute_write_with_retry(_op, "replace_or_append_metadata_rules")
         return await self.get_metadata_rules(enabled_only=False)
 
     async def get_all_active_books_for_rules(self) -> List[Dict[str, Any]]:

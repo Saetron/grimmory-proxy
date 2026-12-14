@@ -1,9 +1,11 @@
 import asyncio
 import json
 import logging
+import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
+from urllib.parse import urlparse
 import httpx
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -51,6 +53,110 @@ class ImageCompressionConfigRequest(BaseModel):
     max_dimension: Optional[int] = Field(None, ge=0)
     min_size_kb: Optional[int] = Field(None, ge=0)
     cache_type: Optional[Literal["memory", "none", "disk"]] = None
+
+
+class GrimmoryConnectionTestRequest(BaseModel):
+    grimmory_url: Optional[str] = None
+    sync_username: Optional[str] = None
+    sync_password: Optional[str] = None
+
+
+async def _probe_grimmory_connection(
+    target_url: str,
+    username: str,
+    password: str,
+) -> Dict[str, Any]:
+    """Probes upstream Grimmory reachability and optional sync credentials."""
+    started = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(
+            base_url=target_url,
+            timeout=httpx.Timeout(8.0, connect=5.0),
+        ) as client:
+            if username and password:
+                login_resp = await client.post(
+                    "/api/v1/auth/login",
+                    json={"username": username, "password": password},
+                )
+                latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
+                if login_resp.status_code != 200:
+                    if login_resp.status_code in (401, 403):
+                        msg = f"Server reachable, but authentication failed (HTTP {login_resp.status_code})."
+                    else:
+                        msg = f"Server reachable, login returned HTTP {login_resp.status_code}."
+                    return {
+                        "success": False,
+                        "reachable": True,
+                        "authenticated": False,
+                        "latency_ms": latency_ms,
+                        "libraries_count": None,
+                        "status_code": login_resp.status_code,
+                        "message": msg,
+                    }
+
+                login_data = login_resp.json() if login_resp.content else {}
+                token = login_data.get("accessToken") or login_data.get("token") or login_data.get("jwt")
+                libraries_count: Optional[int] = None
+                if token:
+                    libs_resp = await client.get(
+                        "/api/v1/libraries",
+                        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                    )
+                    if libs_resp.status_code == 200:
+                        libs_data = libs_resp.json()
+                        if isinstance(libs_data, list):
+                            libraries_count = len(libs_data)
+                latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
+                lib_note = f" ({libraries_count} libraries accessible)" if libraries_count is not None else ""
+                return {
+                    "success": True,
+                    "reachable": True,
+                    "authenticated": True,
+                    "latency_ms": latency_ms,
+                    "libraries_count": libraries_count,
+                    "status_code": 200,
+                    "message": f"Connected & authenticated as '{username}' in {latency_ms} ms{lib_note}.",
+                }
+
+            probe_resp = await client.get("/api/v1/libraries", headers={"Accept": "application/json"})
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
+            reachable = probe_resp.status_code < 500
+            return {
+                "success": reachable,
+                "reachable": reachable,
+                "authenticated": False,
+                "latency_ms": latency_ms,
+                "libraries_count": None,
+                "status_code": probe_resp.status_code,
+                "message": (
+                    f"Grimmory is reachable ({latency_ms} ms, HTTP {probe_resp.status_code}). "
+                    "Provide sync username & password to verify authentication."
+                    if reachable
+                    else f"Grimmory returned HTTP {probe_resp.status_code}."
+                ),
+            }
+    except httpx.TimeoutException:
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
+        return {
+            "success": False,
+            "reachable": False,
+            "authenticated": False,
+            "latency_ms": latency_ms,
+            "libraries_count": None,
+            "status_code": None,
+            "message": f"Connection to {target_url} timed out after {latency_ms} ms.",
+        }
+    except httpx.RequestError as exc:
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
+        return {
+            "success": False,
+            "reachable": False,
+            "authenticated": False,
+            "latency_ms": latency_ms,
+            "libraries_count": None,
+            "status_code": None,
+            "message": f"Could not connect to {target_url}: {exc}",
+        }
 
 
 async def require_admin_session(request: Request) -> UserSession:
@@ -309,13 +415,53 @@ def get_admin_router(
             return RedirectResponse(url="/admin/login", status_code=status.HTTP_302_FOUND)
 
         try:
-            stats = await asyncio.wait_for(db.get_stats(), timeout=5.0)
+            stats = await asyncio.wait_for(db.get_detailed_stats(), timeout=8.0)
         except Exception as e:
-            logger.warning(f"Error fetching stats for stats page: {e}")
+            logger.warning(f"Error fetching detailed stats for stats page: {e}")
             stats = {
-                "libraries_count": 0, "series_count": 0, "books_count": 0,
-                "books_with_pages": 0, "books_missing_pages": 0, "formats_breakdown": {},
-                "database_size_bytes": 0, "wal_size_bytes": 0,
+                "libraries_count": 0,
+                "series_count": 0,
+                "books_count": 0,
+                "books_with_pages": 0,
+                "books_missing_pages": 0,
+                "total_pages": 0,
+                "total_file_size_kb": 0,
+                "avg_pages_per_book": 0.0,
+                "indexed_page_rows": 0,
+                "deleted_books_count": 0,
+                "page_calc_errors_count": 0,
+                "formats_breakdown": {},
+                "formats_detailed": [],
+                "libraries_breakdown": [],
+                "reading_activity": {
+                    "total_records": 0,
+                    "completed_books": 0,
+                    "in_progress_books": 0,
+                    "total_pages_read": 0,
+                    "active_readers": 0,
+                    "per_user": [],
+                },
+                "taxonomy_counts": {
+                    "authors_count": 0,
+                    "tags_count": 0,
+                    "genres_count": 0,
+                    "moods_count": 0,
+                    "publishers_count": 0,
+                    "rated_series_count": 0,
+                    "rated_books_count": 0,
+                    "rules_total": 0,
+                    "rules_enabled": 0,
+                },
+                "metadata_completeness": [],
+                "age_rating_distribution": [],
+                "top_taxonomy": {"genres": [], "tags": [], "authors": [], "moods": [], "publishers": []},
+                "largest_books": [],
+                "largest_series": [],
+                "reading_timeline": [],
+                "recently_finished": [],
+                "database_size_bytes": 0,
+                "wal_size_bytes": 0,
+                "total_storage_bytes": 0,
             }
 
         try:
@@ -325,13 +471,6 @@ def get_admin_router(
         except Exception:
             thumb_count, thumb_bytes = 0, 0
 
-        calc_job_status = await _resolve_calc_job_status()
-        try:
-            page_calc_errors = await db.get_page_calc_errors(limit=100)
-        except Exception as e:
-            logger.debug(f"Error loading page_calc_errors for stats page: {e}")
-            page_calc_errors = []
-
         return templates.TemplateResponse(
             request=request,
             name="stats.html",
@@ -339,10 +478,78 @@ def get_admin_router(
                 "user": user,
                 "active_page": "stats",
                 "stats": stats,
-                "calc_job": calc_job_status,
-                "page_calc_errors": page_calc_errors,
                 "thumbnail_count": thumb_count,
                 "thumbnail_bytes": thumb_bytes,
+                "image_compression": {
+                    "enabled": settings.image_compression_enabled,
+                    "format": settings.image_compression_format,
+                    "quality": settings.image_compression_quality,
+                    "cache_type": settings.image_cache_type,
+                    "cache_stats": image_compressor.get_cache_stats(),
+                },
+                "app_version": settings.app_version,
+                "grimmory_url": settings.grimmory_url,
+                "grimmory_public_url": settings.public_grimmory_url,
+            },
+        )
+
+    @router.get("/admin/api/stats")
+    async def get_detailed_stats_endpoint(request: Request) -> Dict[str, Any]:
+        await require_admin_session(request)
+        detailed_stats = await asyncio.wait_for(db.get_detailed_stats(), timeout=8.0)
+        try:
+            thumb_count, thumb_bytes = await asyncio.wait_for(
+                asyncio.to_thread(thumbnail_cache.get_cache_size), timeout=5.0
+            )
+        except Exception:
+            thumb_count, thumb_bytes = 0, 0
+        return {
+            "stats": detailed_stats,
+            "thumbnails": {"count": thumb_count, "bytes": thumb_bytes},
+            "image_compression": {
+                "enabled": settings.image_compression_enabled,
+                "format": settings.image_compression_format,
+                "quality": settings.image_compression_quality,
+                "max_dimension": settings.image_compression_max_dimension,
+                "min_size_kb": settings.image_compression_min_size_kb,
+                "cache_type": settings.image_cache_type,
+                "cache_stats": image_compressor.get_cache_stats(),
+            },
+        }
+
+    @router.get("/pages", response_class=HTMLResponse, include_in_schema=False)
+    @router.get("/admin/pages", response_class=HTMLResponse, include_in_schema=False)
+    async def pages_page(request: Request) -> Response:
+        user = await AuthService.get_current_user_optional(request)
+        if not user or not user.is_admin:
+            return RedirectResponse(url="/admin/login", status_code=status.HTTP_302_FOUND)
+
+        try:
+            stats = await asyncio.wait_for(db.get_stats(), timeout=5.0)
+        except Exception as e:
+            logger.warning(f"Error fetching stats for pages view: {e}")
+            stats = {
+                "libraries_count": 0, "series_count": 0, "books_count": 0,
+                "books_with_pages": 0, "books_missing_pages": 0, "total_pages": 0,
+                "formats_breakdown": {}, "database_size_bytes": 0, "wal_size_bytes": 0,
+            }
+
+        calc_job_status = await _resolve_calc_job_status()
+        try:
+            page_calc_errors = await db.get_page_calc_errors(limit=100)
+        except Exception as e:
+            logger.debug(f"Error loading page_calc_errors for pages view: {e}")
+            page_calc_errors = []
+
+        return templates.TemplateResponse(
+            request=request,
+            name="pages.html",
+            context={
+                "user": user,
+                "active_page": "pages",
+                "stats": stats,
+                "calc_job": calc_job_status,
+                "page_calc_errors": page_calc_errors,
                 "app_version": settings.app_version,
                 "grimmory_url": settings.grimmory_url,
                 "grimmory_public_url": settings.public_grimmory_url,
@@ -774,6 +981,7 @@ def get_admin_router(
                 "settings": cfg_dict,
                 "config_path": cfg_path,
                 "raw_json": raw_json_str,
+                "metadata_job_status": metadata_rule_service.get_status() if metadata_rule_service is not None else None,
                 "app_version": settings.app_version,
                 "grimmory_url": settings.grimmory_url,
                 "grimmory_public_url": settings.public_grimmory_url,
@@ -837,7 +1045,38 @@ def get_admin_router(
             "message": f"Configuration saved successfully to {settings.resolve_config_path()}.",
             "settings": updated_dict,
             "config_path": str(settings.resolve_config_path()),
+            "metadata_job_status": metadata_rule_service.get_status() if metadata_rule_service is not None else None,
         }
+
+    @router.post("/admin/api/settings/test-connection")
+    async def test_grimmory_connection_endpoint(
+        request: Request,
+        payload: Optional[GrimmoryConnectionTestRequest] = None,
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        raw_url = (payload.grimmory_url if payload and payload.grimmory_url is not None else settings.grimmory_url) or ""
+        target_url = raw_url.strip().rstrip("/")
+        parsed = urlparse(target_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="grimmory_url must be a valid http:// or https:// URL",
+            )
+
+        username = (
+            payload.sync_username.strip()
+            if payload and payload.sync_username is not None
+            else (settings.sync_username or "").strip()
+        )
+        raw_pw = payload.sync_password if payload and payload.sync_password is not None else ""
+        if raw_pw.strip():
+            password = raw_pw
+        elif username and username == (settings.sync_username or "").strip():
+            password = settings.sync_password or ""
+        else:
+            password = ""
+
+        return await _probe_grimmory_connection(target_url, username, password)
 
     # ---------------- Book Explorer & Logs API Endpoints ----------------
 

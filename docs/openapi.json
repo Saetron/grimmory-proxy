@@ -5892,6 +5892,29 @@
         }
       }
     },
+    "/admin/api/stats": {
+      "get": {
+        "tags": [
+          "Admin WebUI"
+        ],
+        "summary": "Get Detailed Stats Endpoint",
+        "operationId": "get_detailed_stats_endpoint_admin_api_stats_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Detailed Stats Endpoint Admin Api Stats Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/api/status": {
       "get": {
         "tags": [
@@ -6386,6 +6409,56 @@
         }
       }
     },
+    "/admin/api/settings/test-connection": {
+      "post": {
+        "tags": [
+          "Admin WebUI"
+        ],
+        "summary": "Test Grimmory Connection Endpoint",
+        "operationId": "test_grimmory_connection_endpoint_admin_api_settings_test_connection_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/GrimmoryConnectionTestRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Test Grimmory Connection Endpoint Admin Api Settings Test Connection Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/api/books/search": {
       "get": {
         "tags": [
@@ -6847,6 +6920,67 @@
         }
       }
     },
+    "/admin/api/metadata/duplicates": {
+      "get": {
+        "tags": [
+          "Admin Metadata"
+        ],
+        "summary": "Get Taxonomy Duplicates",
+        "operationId": "get_taxonomy_duplicates_admin_api_metadata_duplicates_get",
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "tag",
+              "title": "Kind"
+            }
+          },
+          {
+            "name": "library_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Library Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Taxonomy Duplicates Admin Api Metadata Duplicates Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/api/metadata/rules": {
       "get": {
         "tags": [
@@ -6884,6 +7018,115 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Create Metadata Rule Admin Api Metadata Rules Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/metadata/rules/export": {
+      "get": {
+        "tags": [
+          "Admin Metadata"
+        ],
+        "summary": "Export Metadata Rules",
+        "operationId": "export_metadata_rules_admin_api_metadata_rules_export_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Export Metadata Rules Admin Api Metadata Rules Export Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/metadata/rules/import": {
+      "post": {
+        "tags": [
+          "Admin Metadata"
+        ],
+        "summary": "Import Metadata Rules",
+        "operationId": "import_metadata_rules_admin_api_metadata_rules_import_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MetadataRuleImportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Import Metadata Rules Admin Api Metadata Rules Import Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/metadata/rules/auto-sort": {
+      "post": {
+        "tags": [
+          "Admin Metadata"
+        ],
+        "summary": "Auto Sort Metadata Rules",
+        "operationId": "auto_sort_metadata_rules_admin_api_metadata_rules_auto_sort_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MetadataRuleAutoSortRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Auto Sort Metadata Rules Admin Api Metadata Rules Auto Sort Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -7655,6 +7898,45 @@
         ],
         "title": "CollectionDto"
       },
+      "GrimmoryConnectionTestRequest": {
+        "properties": {
+          "grimmory_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Grimmory Url"
+          },
+          "sync_username": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sync Username"
+          },
+          "sync_password": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sync Password"
+          }
+        },
+        "type": "object",
+        "title": "GrimmoryConnectionTestRequest"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -8077,6 +8359,47 @@
         },
         "type": "object",
         "title": "MetadataRuleApplyRequest"
+      },
+      "MetadataRuleAutoSortRequest": {
+        "properties": {
+          "strategy": {
+            "type": "string",
+            "enum": [
+              "cleanup_first",
+              "enrich_first"
+            ],
+            "title": "Strategy",
+            "default": "cleanup_first"
+          }
+        },
+        "type": "object",
+        "title": "MetadataRuleAutoSortRequest"
+      },
+      "MetadataRuleImportRequest": {
+        "properties": {
+          "rules": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Rules"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "append",
+              "replace"
+            ],
+            "title": "Mode",
+            "default": "append"
+          }
+        },
+        "type": "object",
+        "required": [
+          "rules"
+        ],
+        "title": "MetadataRuleImportRequest"
       },
       "MetadataRulePreviewRequest": {
         "properties": {

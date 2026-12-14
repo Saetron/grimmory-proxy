@@ -336,6 +336,9 @@ async function pollStatus() {
     if (document.getElementById("stat-missing-pages")) {
       document.getElementById("stat-missing-pages").innerText = Number(data.stats.books_missing_pages).toLocaleString();
     }
+    if (document.getElementById("stat-total-pages") && data.stats.total_pages !== undefined) {
+      document.getElementById("stat-total-pages").innerText = Number(data.stats.total_pages).toLocaleString();
+    }
 
     // Update DB Storage Info
     const dbInfo = document.getElementById("db-storage-info");

@@ -1869,6 +1869,500 @@ async def test_unified_logs_include_metadata_rules():
         assert after_clr.json()["metadata_rules_logs"] == []
 
 
+@pytest.mark.asyncio
+async def test_multi_condition_and_rules(tmp_path):
+    from app.services.metadata_rules import (
+        build_catalog_author_variants_by_lib,
+        compile_rules,
+        evaluate_book_rules,
+        rules_need_catalog_authors,
+        validate_condition_payload,
+        validate_rule_payload,
+    )
+
+    # Validation checks on condition payloads
+    valid_c = validate_condition_payload({
+        "source_field": "Tag",
+        "match_type": "Case_Insensitive",
+        "match_pattern": "comedy",
+    })
+    assert valid_c == {"source_field": "tag", "match_type": "case_insensitive", "match_pattern": "comedy"}
+
+    with pytest.raises(ValueError):
+        validate_condition_payload({"source_field": "invalid_field", "match_pattern": "x"})
+    with pytest.raises(ValueError):
+        validate_condition_payload({"source_field": "tag", "match_type": "regex", "match_pattern": "[unclosed"})
+    with pytest.raises(ValueError):
+        validate_condition_payload({"source_field": "author", "match_type": "matches_book_authors"})
+    with pytest.raises(ValueError):
+        validate_condition_payload({"source_field": "tag", "match_type": "exact", "match_pattern": ""})
+    with pytest.raises(ValueError):
+        validate_rule_payload({
+            "source_field": "tag",
+            "match_type": "exact",
+            "match_pattern": "vanilla",
+            "action": "add_to",
+            "target_field": "mood",
+            "target_value": "wholesome",
+            "conditions": "not-a-list",
+        })
+
+    # 1. User's primary scenario: tag == vanilla AND tag == comedy -> add mood: wholesome
+    rule_vanilla_comedy = {
+        **validate_rule_payload({
+            "name": "Vanilla + Comedy -> Wholesome",
+            "source_field": "tag",
+            "match_type": "case_insensitive",
+            "match_pattern": "vanilla",
+            "conditions": [
+                {"source_field": "tag", "match_type": "case_insensitive", "match_pattern": "comedy"},
+            ],
+            "action": "add_to",
+            "target_field": "mood",
+            "target_value": "wholesome",
+        }),
+        "id": 1,
+    }
+
+    book_both = {"id": 1, "metadata": {"tags": ["Vanilla", "Comedy"], "genres": [], "moods": []}}
+    book_only_vanilla = {"id": 2, "metadata": {"tags": ["Vanilla"], "genres": [], "moods": []}}
+    book_only_comedy = {"id": 3, "metadata": {"tags": ["Comedy"], "genres": [], "moods": []}}
+
+    res_both = evaluate_book_rules(book_both, library_id=1, rules=[rule_vanilla_comedy])
+    assert res_both["changed"] is True
+    assert res_both["after"]["moods"] == ["wholesome"]
+    assert res_both["matched_rule_ids"] == [1]
+
+    res_v = evaluate_book_rules(book_only_vanilla, library_id=1, rules=[rule_vanilla_comedy])
+    assert res_v["changed"] is False
+    assert res_v["after"]["moods"] == []
+    assert res_v["matched_rule_ids"] == []
+
+    res_c = evaluate_book_rules(book_only_comedy, library_id=1, rules=[rule_vanilla_comedy])
+    assert res_c["changed"] is False
+    assert res_c["after"]["moods"] == []
+
+    # 2. 3-condition rule: tag == vanilla AND tag == comedy AND tag not_exists tragedy
+    rule_no_tragedy = validate_rule_payload({
+        "id": 2,
+        "source_field": "tag",
+        "match_type": "case_insensitive",
+        "match_pattern": "vanilla",
+        "conditions": [
+            {"source_field": "tag", "match_type": "case_insensitive", "match_pattern": "comedy"},
+            {"source_field": "tag", "match_type": "not_exists", "match_pattern": "tragedy"},
+        ],
+        "action": "add_to",
+        "target_field": "mood",
+        "target_value": "wholesome",
+    })
+    book_tragedy = {"id": 4, "metadata": {"tags": ["vanilla", "comedy", "tragedy"], "genres": [], "moods": []}}
+    assert evaluate_book_rules(book_both, 1, [rule_no_tragedy])["after"]["moods"] == ["wholesome"]
+    assert evaluate_book_rules(book_tragedy, 1, [rule_no_tragedy])["after"]["moods"] == []
+
+    # 3. Cross-field guarded alias: tag == short AND genre == Manga -> alias One-Shot
+    rule_guarded_alias = validate_rule_payload({
+        "id": 3,
+        "source_field": "tag",
+        "match_type": "case_insensitive",
+        "match_pattern": "short",
+        "conditions": [
+            {"source_field": "genre", "match_type": "case_insensitive", "match_pattern": "Manga"},
+        ],
+        "action": "alias",
+        "target_value": "One-Shot",
+    })
+    manga_short = {"id": 5, "metadata": {"tags": ["short"], "genres": ["Manga"], "moods": []}}
+    novel_short = {"id": 6, "metadata": {"tags": ["short"], "genres": ["Novel"], "moods": []}}
+    assert evaluate_book_rules(manga_short, 1, [rule_guarded_alias])["after"]["tags"] == ["One-Shot"]
+    assert evaluate_book_rules(novel_short, 1, [rule_guarded_alias])["after"]["tags"] == ["short"]
+
+    # 4. Extra condition using matches_any_author must trigger rules_need_catalog_authors
+    rule_any_author_cond = validate_rule_payload({
+        "id": 4,
+        "source_field": "tag",
+        "match_type": "case_insensitive",
+        "match_pattern": "anthology",
+        "conditions": [
+            {"source_field": "tag", "match_type": "matches_any_author"},
+        ],
+        "action": "add_to",
+        "target_field": "mood",
+        "target_value": "creator-featured",
+    })
+    compiled_auth = compile_rules([rule_any_author_cond])
+    assert rules_need_catalog_authors(compiled_auth) is True
+    catalog_map = build_catalog_author_variants_by_lib([
+        (1, {"metadata": {"authors": ["Jane Doe"]}}),
+    ])
+    book_creator_tag = {"id": 7, "metadata": {"authors": [], "tags": ["anthology", "Jane Doe"], "genres": [], "moods": []}}
+    book_plain_tag = {"id": 8, "metadata": {"authors": [], "tags": ["anthology", "mystery"], "genres": [], "moods": []}}
+    assert evaluate_book_rules(
+        book_creator_tag, 1, [], catalog_authors_by_lib=catalog_map, compiled_rules=compiled_auth
+    )["after"]["moods"] == ["creator-featured"]
+    assert evaluate_book_rules(
+        book_plain_tag, 1, [], catalog_authors_by_lib=catalog_map, compiled_rules=compiled_auth
+    )["after"]["moods"] == []
+
+    # 5. DB persistence & API round-trip + settings consolidation checks
+    db = Database(str(tmp_path / "multi_cond.db"))
+    await db.connect()
+    await db.upsert_libraries([{"id": 1, "name": "Manga", "paths": [{"path": "/manga"}]}])
+    await db.upsert_series_batch([{
+        "id": "s1",
+        "library_id": 1,
+        "name": "Romantic Comedy",
+        "slug": "romantic-comedy",
+        "sort_title": "Romantic Comedy",
+        "books_count": 2,
+        "created": "2026-01-01T00:00:00Z",
+        "last_modified": "2026-01-01T00:00:00Z",
+        "raw_json": json.dumps({"authors": [], "tags": [], "genres": [], "moods": []}),
+    }])
+    for bid, title, tags in ((101, "Sweet Vol 1", ["vanilla", "comedy"]), (102, "Just Vanilla", ["vanilla"])):
+        raw = {"id": bid, "libraryId": 1, "metadata": {"title": title, "tags": tags, "categories": [], "moods": []}}
+        await db.upsert_books_batch([{
+            "id": bid,
+            "series_id": "s1",
+            "library_id": 1,
+            "name": title,
+            "number": float(bid),
+            "book_type": "CBZ",
+            "file_path": f"/manga/{bid}.cbz",
+            "file_size_kb": 100,
+            "page_count": 20,
+            "upstream_raw_json": json.dumps(raw),
+            "raw_json": json.dumps(raw),
+        }])
+    await db.rebuild_taxonomy_tables()
+
+    created = await db.create_metadata_rule({
+        "name": "Vanilla + Comedy -> Wholesome",
+        "source_field": "tag",
+        "match_type": "case_insensitive",
+        "match_pattern": "vanilla",
+        "conditions": [
+            {"source_field": "tag", "match_type": "case_insensitive", "match_pattern": "comedy"},
+        ],
+        "action": "add_to",
+        "target_field": "mood",
+        "target_value": "wholesome",
+    })
+    assert created["conditions"] == [
+        {"source_field": "tag", "match_type": "case_insensitive", "match_pattern": "comedy"}
+    ]
+    fetched = await db.get_metadata_rule(created["id"])
+    assert fetched["conditions"] == created["conditions"]
+
+    svc = MetadataRuleService(db)
+    preview = await svc.preview_rules()
+    assert preview["affected_books"] == 1
+    assert preview["sample_diffs"][0]["book_id"] == 101
+
+    apply_res = await svc.apply_all_rules(writeback=False)
+    assert apply_res["modified_books"] == 1
+
+    updated = await db.update_metadata_rule(created["id"], {
+        "conditions": [
+            {"source_field": "tag", "match_type": "case_insensitive", "match_pattern": "comedy"},
+            {"source_field": "tag", "match_type": "not_exists", "match_pattern": "tragedy"},
+        ]
+    })
+    assert len(updated["conditions"]) == 2
+
+    # Verify Admin WebUI endpoints: /settings holds metadata config, /metadata links to it & supports conditions API
+    await app_db.connect()
+    AuthService.cache_session(_admin_session())
+    admin_headers = {"Authorization": "Bearer tok_meta_admin"}
+    admin_cookies = {"admin_session": "tok_meta_admin"}
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test", cookies=admin_cookies) as client:
+        api_create = await client.post(
+            "/admin/api/metadata/rules",
+            headers=admin_headers,
+            json={
+                "name": "API Vanilla Comedy",
+                "source_field": "tag",
+                "match_type": "case_insensitive",
+                "match_pattern": "vanilla",
+                "conditions": [
+                    {"source_field": "tag", "match_type": "case_insensitive", "match_pattern": "comedy"},
+                ],
+                "action": "add_to",
+                "target_field": "mood",
+                "target_value": "wholesome",
+            },
+        )
+        assert api_create.status_code == 201
+        api_rule = api_create.json()["rule"]
+        assert api_rule["conditions"] == [
+            {"source_field": "tag", "match_type": "case_insensitive", "match_pattern": "comedy"}
+        ]
+        await client.delete(f"/admin/api/metadata/rules/{api_rule['id']}", headers=admin_headers)
+
+        res_meta = await client.get("/metadata")
+        assert res_meta.status_code == 200
+        assert "/settings#metadata-rules-settings" in res_meta.text
+        assert "cfg-rules-interval" not in res_meta.text
+        assert "btn-save-meta-config" not in res_meta.text
+        assert "btn-add-condition" in res_meta.text
+
+        res_settings = await client.get("/settings")
+        assert res_settings.status_code == 200
+        assert 'id="metadata-rules-settings"' in res_settings.text
+        assert 'name="metadata_rules_enabled"' in res_settings.text
+        assert 'name="metadata_rules_writeback_enabled"' in res_settings.text
+        assert 'name="metadata_rules_interval_minutes"' in res_settings.text
+
+
+@pytest.mark.asyncio
+async def test_writeback_retries_on_http_400_and_busy_errors(tmp_path, monkeypatch):
+    import httpx
+    from app.clients.grimmory import grimmory_client
+
+    db = Database(str(tmp_path / "retry_wb.db"))
+    await db.connect()
+    await db.upsert_libraries([{"id": 1, "name": "Comics", "paths": [{"path": "/comics"}]}])
+    await db.upsert_series_batch([{
+        "id": "s1",
+        "library_id": 1,
+        "name": "Test Series",
+        "slug": "test-series",
+        "sort_title": "Test Series",
+        "books_count": 3,
+        "created": "2026-01-01T00:00:00Z",
+        "last_modified": "2026-01-01T00:00:00Z",
+        "raw_json": "{}",
+    }])
+    for bid in (10, 11, 12):
+        raw = {"id": bid, "libraryId": 1, "metadata": {"title": f"Book {bid}", "tags": ["a"], "moods": []}}
+        await db.upsert_books_batch([{
+            "id": bid,
+            "series_id": "s1",
+            "library_id": 1,
+            "name": f"Book {bid}",
+            "number": float(bid),
+            "book_type": "CBZ",
+            "file_path": f"/comics/{bid}.cbz",
+            "file_size_kb": 100,
+            "page_count": 20,
+            "upstream_raw_json": json.dumps(raw),
+            "raw_json": json.dumps(raw),
+        }])
+
+    svc = MetadataRuleService(db)
+    attempts: Dict[int, int] = {}
+
+    async def fake_update_book_metadata(book_id, metadata, token=None, clear_flags=None):
+        attempts[book_id] = attempts.get(book_id, 0) + 1
+        req = httpx.Request("PUT", f"http://grimmory/api/v1/books/{book_id}/metadata")
+        if book_id == 10 and attempts[book_id] < 3:
+            resp = httpx.Response(400, json={"error": "Server busy"}, request=req)
+            raise httpx.HTTPStatusError("400 Bad Request", request=req, response=resp)
+        if book_id == 11:
+            # Non-retryable 404 fails immediately without retry
+            resp = httpx.Response(404, json={"error": "Not Found"}, request=req)
+            raise httpx.HTTPStatusError("404 Not Found", request=req, response=resp)
+        if book_id == 12:
+            # Exhaust all retries with 400
+            resp = httpx.Response(400, json={"error": "Still busy"}, request=req)
+            raise httpx.HTTPStatusError("400 Bad Request", request=req, response=resp)
+        return {"id": book_id, "metadata": metadata}
+
+    monkeypatch.setattr(grimmory_client, "update_book_metadata", fake_update_book_metadata)
+
+    items = [
+        (10, {"moods": ["wholesome"]}, {}, {"id": 10, "metadata": {"moods": ["wholesome"]}}),
+        (11, {"moods": ["wholesome"]}, {}, {"id": 11, "metadata": {"moods": ["wholesome"]}}),
+        (12, {"moods": ["wholesome"]}, {}, {"id": 12, "metadata": {"moods": ["wholesome"]}}),
+    ]
+    written, errors = await svc.push_writebacks(items, token=None, max_retries=2, base_delay=0.0)
+    assert written == 1
+    assert errors == 2
+    assert attempts[10] == 3  # 2 transient 400s + 1 recovery
+    assert attempts[11] == 1  # 404 did not retry
+    assert attempts[12] == 3  # 400 retried up to max attempts (1 + 2)
+    assert any("RETRY writeback book 10" in line and "HTTP 400" in line for line in svc.status["logs"])
+    assert any("Recovered writeback for book 10" in line for line in svc.status["logs"])
+    assert any("ERROR writeback book 12" in line and "HTTP 400" in line for line in svc.status["logs"])
+
+
+@pytest.mark.asyncio
+async def test_rules_auto_sort_import_export_and_duplicate_finder(tmp_path):
+    from app.services.metadata_rules import find_taxonomy_duplicates, sort_rules_by_strategy
+
+    # 1. Pure unit checks for auto-sort strategies
+    raw_list = [
+        {"id": 1, "action": "set_age_rating"},
+        {"id": 2, "action": "alias"},
+        {"id": 3, "action": "remove"},
+        {"id": 4, "action": "add_to"},
+        {"id": 5, "action": "move_to"},
+    ]
+    cleanup_sorted = sort_rules_by_strategy(raw_list, "cleanup_first")
+    assert [r["id"] for r in cleanup_sorted] == [3, 2, 5, 4, 1]
+
+    enrich_sorted = sort_rules_by_strategy(raw_list, "enrich_first")
+    assert [r["id"] for r in enrich_sorted] == [2, 5, 4, 1, 3]
+
+    # 2. Pure unit checks for duplicate detector
+    tag_dups = find_taxonomy_duplicates(
+        [
+            {"name": "Sci-Fi", "count": 42},
+            {"name": "SciFi", "count": 7},
+            {"name": "sci_fi", "count": 3},
+            {"name": "vampires", "count": 15},
+            {"name": "Vampire", "count": 5},
+            {"name": "Fantasy", "count": 100},
+        ],
+        kind="tag",
+    )
+    assert len(tag_dups) == 2
+    scifi_grp = next(g for g in tag_dups if g["canonical"] == "Sci-Fi")
+    assert [v["name"] for v in scifi_grp["variants"]] == ["SciFi", "sci_fi"]
+    vamp_grp = next(g for g in tag_dups if g["canonical"] == "vampires")
+    assert [v["name"] for v in vamp_grp["variants"]] == ["Vampire"]
+
+    author_dups = find_taxonomy_duplicates(
+        [
+            {"name": "John Smith", "count": 12},
+            {"name": "Smith, John", "count": 4},
+            {"name": "Jane Doe", "count": 8},
+        ],
+        kind="author",
+    )
+    assert len(author_dups) == 1
+    assert author_dups[0]["canonical"] == "John Smith"
+    assert [v["name"] for v in author_dups[0]["variants"]] == ["Smith, John"]
+
+    # 3. API integration checks on app_db
+    await app_db.connect()
+    await app_db.upsert_libraries([{"id": 77, "name": "DupLib", "paths": [{"path": "/duplib"}]}])
+    await app_db.upsert_series_batch([{
+        "id": "77-s1",
+        "library_id": 77,
+        "name": "Dup Series",
+        "slug": "dup-series",
+        "books_count": 2,
+        "raw_json": "{}",
+    }])
+    await app_db.upsert_books_batch([
+        {
+            "id": 7701,
+            "series_id": "77-s1",
+            "library_id": 77,
+            "name": "Book A",
+            "number": 1.0,
+            "book_type": "CBZ",
+            "upstream_raw_json": json.dumps({"id": 7701, "libraryId": 77, "metadata": {"tags": ["Sci-Fi", "Vampire"]}}),
+            "raw_json": json.dumps({"id": 7701, "libraryId": 77, "metadata": {"tags": ["Sci-Fi", "Vampire"]}}),
+        },
+        {
+            "id": 7702,
+            "series_id": "77-s1",
+            "library_id": 77,
+            "name": "Book B",
+            "number": 2.0,
+            "book_type": "CBZ",
+            "upstream_raw_json": json.dumps({"id": 7702, "libraryId": 77, "metadata": {"tags": ["SciFi", "vampires"]}}),
+            "raw_json": json.dumps({"id": 7702, "libraryId": 77, "metadata": {"tags": ["SciFi", "vampires"]}}),
+        },
+    ])
+    await app_db.rebuild_taxonomy_tables()
+
+    AuthService.cache_session(_admin_session())
+    admin_headers = {"Authorization": "Bearer tok_meta_admin"}
+    admin_cookies = {"admin_session": "tok_meta_admin"}
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test", cookies=admin_cookies) as client:
+        # GET /admin/api/metadata/duplicates
+        dup_res = await client.get("/admin/api/metadata/duplicates?kind=tag&library_id=77", headers=admin_headers)
+        assert dup_res.status_code == 200
+        dup_data = dup_res.json()
+        assert dup_data["total_groups"] >= 2
+
+        # POST /admin/api/metadata/rules/import (replace mode, then invalid rejection, then append)
+        import_payload = {
+            "mode": "replace",
+            "rules": [
+                {
+                    "name": "Set rating",
+                    "source_field": "tag",
+                    "match_type": "case_insensitive",
+                    "match_pattern": "adult",
+                    "action": "set_age_rating",
+                    "age_rating": 18,
+                },
+                {
+                    "name": "Strip bad tag",
+                    "source_field": "tag",
+                    "match_type": "case_insensitive",
+                    "match_pattern": "spam",
+                    "action": "remove",
+                },
+                {
+                    "name": "Alias SciFi",
+                    "source_field": "tag",
+                    "match_type": "case_insensitive",
+                    "match_pattern": "SciFi",
+                    "action": "alias",
+                    "target_value": "Sci-Fi",
+                },
+            ],
+        }
+        imp_res = await client.post("/admin/api/metadata/rules/import", json=import_payload, headers=admin_headers)
+        assert imp_res.status_code == 200
+        assert imp_res.json()["imported_count"] == 3
+
+        # Invalid rule fails with 400 without modifying existing 3 rules
+        bad_imp = await client.post(
+            "/admin/api/metadata/rules/import",
+            json={"mode": "replace", "rules": [{"source_field": "bad", "match_pattern": "x", "action": "remove"}]},
+            headers=admin_headers,
+        )
+        assert bad_imp.status_code == 400
+
+        # Auto-sort cleanup_first: remove -> alias -> set_age_rating
+        sort_res = await client.post(
+            "/admin/api/metadata/rules/auto-sort",
+            json={"strategy": "cleanup_first"},
+            headers=admin_headers,
+        )
+        assert sort_res.status_code == 200
+        sorted_actions = [r["action"] for r in sort_res.json()["rules"]]
+        assert sorted_actions == ["remove", "alias", "set_age_rating"]
+
+        # Export JSON contains portable fields cleanly
+        exp_res = await client.get("/admin/api/metadata/rules/export", headers=admin_headers)
+        assert exp_res.status_code == 200
+        exp_rules = exp_res.json()["rules"]
+        assert len(exp_rules) == 3
+        assert [r["action"] for r in exp_rules] == ["remove", "alias", "set_age_rating"]
+
+        # Append mode works too
+        app_res = await client.post(
+            "/admin/api/metadata/rules/import",
+            json={"mode": "append", "rules": [exp_rules[0]]},
+            headers=admin_headers,
+        )
+        assert app_res.status_code == 200
+        assert len(app_res.json()["rules"]) == 4
+
+        # Verify /metadata renders new controls
+        res_html = await client.get("/metadata")
+        assert res_html.status_code == 200
+        assert "btn-autosort-rules" in res_html.text
+        assert "btn-export-rules" in res_html.text
+        assert "btn-import-rules" in res_html.text
+        assert "tab-panel-duplicates" in res_html.text
+
+        # Clean up imported rules
+        for r in app_res.json()["rules"]:
+            await client.delete(f"/admin/api/metadata/rules/{r['id']}", headers=admin_headers)
+
+
+
+
 
 
 

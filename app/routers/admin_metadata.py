@@ -1,5 +1,6 @@
 import logging
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Literal, Optional
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel
@@ -8,7 +9,12 @@ from app.config import settings
 from app.database import Database
 from app.routers.admin_webui import require_admin_session, templates
 from app.services.auth import AuthService
-from app.services.metadata_rules import MetadataRuleService, validate_rule_payload
+from app.services.metadata_rules import (
+    MetadataRuleService,
+    find_taxonomy_duplicates,
+    sort_rules_by_strategy,
+    validate_rule_payload,
+)
 
 logger = logging.getLogger("grimmory_proxy.admin_metadata")
 
@@ -32,6 +38,15 @@ class MetadataRuleApplyRequest(BaseModel):
 class MetadataRulePreviewRequest(BaseModel):
     limit: int = 50
     rules: Optional[List[Dict[str, Any]]] = None
+
+
+class MetadataRuleImportRequest(BaseModel):
+    rules: List[Dict[str, Any]]
+    mode: Literal["append", "replace"] = "append"
+
+
+class MetadataRuleAutoSortRequest(BaseModel):
+    strategy: Literal["cleanup_first", "enrich_first"] = "cleanup_first"
 
 
 def get_admin_metadata_router(
@@ -83,9 +98,11 @@ def get_admin_metadata_router(
                 "summary": summary,
                 "rules": rules,
                 "job_status": metadata_rule_service.get_status(),
-                "metadata_rules_enabled": settings.metadata_rules_enabled,
-                "metadata_rules_writeback_enabled": settings.metadata_rules_writeback_enabled,
-                "metadata_rules_interval_minutes": settings.metadata_rules_interval_minutes,
+                "meta_config": {
+                    "metadata_rules_enabled": settings.metadata_rules_enabled,
+                    "metadata_rules_writeback_enabled": settings.metadata_rules_writeback_enabled,
+                    "metadata_rules_interval_minutes": settings.metadata_rules_interval_minutes,
+                },
                 "app_version": settings.app_version,
                 "grimmory_url": settings.grimmory_url,
                 "grimmory_public_url": settings.public_grimmory_url,
@@ -170,6 +187,24 @@ def get_admin_metadata_router(
             "size": size,
         }
 
+    @router.get("/admin/api/metadata/duplicates")
+    async def get_taxonomy_duplicates(
+        request: Request,
+        kind: str = Query("tag"),
+        library_id: Optional[int] = Query(None),
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        if kind not in ("author", "tag", "genre", "mood", "publisher"):
+            raise HTTPException(status_code=400, detail="kind must be one of: author, tag, genre, mood, publisher")
+        items = await db.get_all_taxonomy_counts(kind=kind, library_id=library_id)
+        groups = find_taxonomy_duplicates(items, kind=kind)
+        return {
+            "kind": kind,
+            "library_id": library_id,
+            "total_groups": len(groups),
+            "groups": groups,
+        }
+
     @router.get("/admin/api/metadata/rules")
     async def list_metadata_rules(request: Request) -> Dict[str, Any]:
         await require_admin_session(request)
@@ -193,6 +228,62 @@ def get_admin_metadata_router(
         rule = await db.create_metadata_rule(cleaned)
         logger.info(f"Admin '{user.username}' created metadata rule #{rule['id']} ({rule['action']})")
         return {"rule": rule}
+
+    @router.get("/admin/api/metadata/rules/export")
+    async def export_metadata_rules(request: Request) -> Dict[str, Any]:
+        await require_admin_session(request)
+        rules = await db.get_metadata_rules(enabled_only=False)
+        portable_keys = (
+            "name", "enabled", "source_field", "match_type", "match_pattern",
+            "conditions", "action", "target_field", "target_value", "age_rating",
+            "content_rating", "age_rating_mode", "library_id", "stop_on_match",
+        )
+        exported = [{k: r.get(k) for k in portable_keys} for r in rules]
+        return {
+            "version": settings.app_version,
+            "exported_at": datetime.now(timezone.utc).isoformat(),
+            "rules": exported,
+        }
+
+    @router.post("/admin/api/metadata/rules/import")
+    async def import_metadata_rules(
+        request: Request,
+        payload: MetadataRuleImportRequest,
+    ) -> Dict[str, Any]:
+        user = await require_admin_session(request)
+        validated_rules: List[Dict[str, Any]] = []
+        for idx, raw_rule in enumerate(payload.rules):
+            if not isinstance(raw_rule, dict):
+                raise HTTPException(status_code=400, detail=f"Rule {idx + 1}: JSON object required")
+            try:
+                validated_rules.append(validate_rule_payload(raw_rule, partial=False))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"Rule {idx + 1}: {exc}") from exc
+
+        all_rules = await db.replace_or_append_metadata_rules(validated_rules, mode=payload.mode)
+        logger.info(
+            f"Admin '{user.username}' imported {len(validated_rules)} metadata rule(s) (mode={payload.mode})"
+        )
+        return {
+            "imported_count": len(validated_rules),
+            "mode": payload.mode,
+            "rules": all_rules,
+        }
+
+    @router.post("/admin/api/metadata/rules/auto-sort")
+    async def auto_sort_metadata_rules(
+        request: Request,
+        payload: MetadataRuleAutoSortRequest,
+    ) -> Dict[str, Any]:
+        user = await require_admin_session(request)
+        rules = await db.get_metadata_rules(enabled_only=False)
+        sorted_rules = sort_rules_by_strategy(rules, strategy=payload.strategy)
+        updated_rules = await db.reorder_metadata_rules([int(r["id"]) for r in sorted_rules])
+        logger.info(f"Admin '{user.username}' auto-sorted metadata rules (strategy={payload.strategy})")
+        return {
+            "strategy": payload.strategy,
+            "rules": updated_rules,
+        }
 
     @router.put("/admin/api/metadata/rules/{rule_id}")
     async def update_metadata_rule(rule_id: int, request: Request) -> Dict[str, Any]:

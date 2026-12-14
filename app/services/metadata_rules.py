@@ -2,10 +2,13 @@ import asyncio
 import copy
 import json
 import logging
+import random
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
+
+import httpx
 
 from app.clients.grimmory import grimmory_client
 from app.config import settings
@@ -43,6 +46,183 @@ VALID_ACTIONS = ("alias", "remove", "copy_to", "move_to", "add_to", "remove_from
 CONDITIONAL_ACTIONS = ("add_to", "remove_from", "set_age_rating")
 VALID_AGE_RATING_MODES = ("max", "overwrite")
 
+RETRYABLE_WRITEBACK_STATUS_CODES = frozenset({400, 408, 409, 423, 429, 500, 502, 503, 504})
+
+AUTO_SORT_STRATEGIES: Dict[str, Dict[str, int]] = {
+    "cleanup_first": {
+        "remove": 0,
+        "alias": 1,
+        "move_to": 2,
+        "copy_to": 3,
+        "add_to": 4,
+        "remove_from": 5,
+        "set_age_rating": 6,
+    },
+    "enrich_first": {
+        "alias": 0,
+        "copy_to": 1,
+        "move_to": 2,
+        "add_to": 3,
+        "remove_from": 4,
+        "set_age_rating": 5,
+        "remove": 6,
+    },
+}
+
+
+def sort_rules_by_strategy(rules: List[Dict[str, Any]], strategy: str = "cleanup_first") -> List[Dict[str, Any]]:
+    """Stably sorts metadata rules according to an execution strategy."""
+    order_map = AUTO_SORT_STRATEGIES.get(strategy)
+    if order_map is None:
+        raise ValueError(f"strategy must be one of {tuple(AUTO_SORT_STRATEGIES.keys())}")
+    indexed = list(enumerate(rules))
+    indexed.sort(key=lambda pair: (order_map.get(str(pair[1].get("action") or "").lower(), 99), pair[0]))
+    return [pair[1] for pair in indexed]
+
+
+def _singularize_ascii_key(norm_alnum: str) -> Optional[str]:
+    """Conservative English singular stem for detecting plural/singular duplicates."""
+    if len(norm_alnum) < 4 or not norm_alnum.isascii():
+        return None
+    if len(norm_alnum) >= 5 and norm_alnum.endswith("ies"):
+        return norm_alnum[:-3] + "y"
+    if len(norm_alnum) >= 5 and norm_alnum.endswith(("ches", "shes", "xes", "zes")):
+        return norm_alnum[:-2]
+    if norm_alnum.endswith("s") and not norm_alnum.endswith(("ss", "us", "is")):
+        return norm_alnum[:-1]
+    return None
+
+
+def find_taxonomy_duplicates(items: List[Dict[str, Any]], kind: str) -> List[Dict[str, Any]]:
+    """
+    Detects likely duplicate or near-duplicate taxonomy terms across casing,
+    punctuation/spacing, singular/plural forms, and author name ordering.
+    """
+    collapsed: Dict[str, Dict[str, Any]] = {}
+    for row in items:
+        name = str(row.get("name") or "").strip()
+        if not name:
+            continue
+        cnt = int(row.get("count") or 0)
+        if name in collapsed:
+            collapsed[name]["count"] += cnt
+        else:
+            collapsed[name] = {"name": name, "count": cnt}
+
+    nodes = list(collapsed.values())
+    n = len(nodes)
+    if n < 2:
+        return []
+
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int, reasons_map: Dict[Tuple[int, int], str], reason: str) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+            reasons_map[(min(a, b), max(a, b))] = reason
+
+    punct_buckets: Dict[str, List[int]] = {}
+    plural_buckets: Dict[str, List[int]] = {}
+    author_buckets: Dict[Tuple[str, ...], List[int]] = {}
+    pair_reasons: Dict[Tuple[int, int], str] = {}
+
+    for idx, node in enumerate(nodes):
+        raw_name = node["name"]
+        norm_key = re.sub(r"[\W_]+", "", raw_name.lower(), flags=re.UNICODE)
+        if norm_key:
+            punct_buckets.setdefault(norm_key, []).append(idx)
+            if kind != "author":
+                stem = _singularize_ascii_key(norm_key) or norm_key
+                plural_buckets.setdefault(stem, []).append(idx)
+        if kind == "author":
+            stripped = _AUTHOR_PREFIX_RE.sub("", raw_name).strip().lower()
+            tokens = sorted(tok for tok in re.split(r"[\s,]+", stripped) if tok)
+            if len(tokens) >= 2:
+                author_buckets.setdefault(tuple(tokens), []).append(idx)
+
+    for idxs in punct_buckets.values():
+        if len(idxs) > 1:
+            base = idxs[0]
+            for other in idxs[1:]:
+                _union(base, other, pair_reasons, "casing / punctuation / spacing")
+
+    for idxs in plural_buckets.values():
+        if len(idxs) > 1:
+            base = idxs[0]
+            for other in idxs[1:]:
+                _union(base, other, pair_reasons, "singular / plural")
+
+    for idxs in author_buckets.values():
+        if len(idxs) > 1:
+            base = idxs[0]
+            for other in idxs[1:]:
+                _union(base, other, pair_reasons, "author name order / prefix")
+
+    components: Dict[int, List[int]] = {}
+    for idx in range(n):
+        components.setdefault(_find(idx), []).append(idx)
+
+    groups: List[Dict[str, Any]] = []
+    for root, member_idxs in components.items():
+        if len(member_idxs) < 2:
+            continue
+        members = [nodes[i] for i in member_idxs]
+        members_sorted = sorted(
+            members,
+            key=lambda m: (
+                -int(m["count"]),
+                -(1 if any(c.isupper() for c in m["name"]) else 0),
+                -(1 if re.search(r"[-&\s]", m["name"]) else 0),
+                -len(m["name"]),
+                m["name"].lower(),
+            ),
+        )
+        canonical = members_sorted[0]
+        variants = members_sorted[1:]
+        comp_reasons: Set[str] = set()
+        idx_set = set(member_idxs)
+        for (a, b), rsn in pair_reasons.items():
+            if a in idx_set and b in idx_set:
+                comp_reasons.add(rsn)
+        if "author name order / prefix" in comp_reasons:
+            reason_label = "author name order / prefix"
+        elif "singular / plural" in comp_reasons and "casing / punctuation / spacing" in comp_reasons:
+            reason_label = "casing, punctuation & plural"
+        elif "singular / plural" in comp_reasons:
+            reason_label = "singular / plural"
+        else:
+            reason_label = "casing / punctuation / spacing"
+
+        groups.append({
+            "reason": reason_label,
+            "canonical": canonical["name"],
+            "canonical_count": canonical["count"],
+            "variants": [{"name": v["name"], "count": v["count"]} for v in variants],
+            "total_books": sum(int(m["count"]) for m in members),
+        })
+
+    groups.sort(key=lambda g: (-int(g["total_books"]), g["canonical"].lower()))
+    return groups
+
+
+def _is_retryable_writeback_error(exc: Exception) -> Tuple[bool, str]:
+    """Classifies upstream Grimmory writeback exceptions as transient/retryable vs permanent."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        body_snippet = (exc.response.text or "").strip().replace("\n", " ")[:120]
+        detail = f"HTTP {code}" + (f" ({body_snippet})" if body_snippet else "")
+        return (code in RETRYABLE_WRITEBACK_STATUS_CODES), detail
+    if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, TimeoutError)):
+        return True, exc.__class__.__name__
+    return False, str(exc)
+
 _AUTHOR_PREFIX_RE = re.compile(r"^(?:author|artist|writer|creator|by)\s*:\s*", re.IGNORECASE)
 _WHITESPACE_RE = re.compile(r"\s+")
 
@@ -60,6 +240,42 @@ def _split_target_values(target_value: Optional[str]) -> List[str]:
     if not target_value:
         return []
     return _dedupe_strings([part.strip() for part in str(target_value).split(",")])
+
+
+def validate_condition_payload(cond: Any) -> Dict[str, str]:
+    """Validates and normalizes a single extra AND condition object on a metadata rule."""
+    if not isinstance(cond, dict):
+        raise ValueError("Each condition must be an object")
+
+    sf = str(cond.get("source_field") or "").strip().lower()
+    if sf not in VALID_FIELDS:
+        raise ValueError(f"condition source_field must be one of {VALID_FIELDS}")
+
+    mt = str(cond.get("match_type") or "case_insensitive").strip().lower()
+    if mt not in VALID_MATCH_TYPES:
+        raise ValueError(f"condition match_type must be one of {VALID_MATCH_TYPES}")
+
+    if mt in DYNAMIC_AUTHOR_MATCH_TYPES and sf == "author":
+        raise ValueError("Dynamic author match types cannot be used when condition source_field is 'author'")
+
+    mp = str(cond.get("match_pattern") or "").strip()
+    if not mp:
+        if mt in (*DYNAMIC_AUTHOR_MATCH_TYPES, "not_exists"):
+            mp = "*"
+        else:
+            raise ValueError("condition match_pattern cannot be empty")
+
+    if mt == "regex":
+        try:
+            re.compile(mp, re.IGNORECASE)
+        except re.error as exc:
+            raise ValueError(f"Invalid condition regular expression: {exc}") from exc
+
+    return {
+        "source_field": sf,
+        "match_type": mt,
+        "match_pattern": mp,
+    }
 
 
 def validate_rule_payload(data: Dict[str, Any], partial: bool = False) -> Dict[str, Any]:
@@ -175,6 +391,15 @@ def validate_rule_payload(data: Dict[str, Any], partial: bool = False) -> Dict[s
 
     if not partial or "stop_on_match" in data:
         cleaned["stop_on_match"] = bool(data.get("stop_on_match", False))
+
+    if not partial or "conditions" in data:
+        raw_conds = data.get("conditions")
+        if raw_conds is None:
+            cleaned["conditions"] = []
+        elif not isinstance(raw_conds, list):
+            raise ValueError("conditions must be a list")
+        else:
+            cleaned["conditions"] = [validate_condition_payload(c) for c in raw_conds]
 
     # Cross-field validation when action/match_type are present
     effective_mt = cleaned.get("match_type")
@@ -524,6 +749,17 @@ def _evaluate_description_rule(
 
 
 @dataclass(frozen=True, slots=True)
+class CompiledCondition:
+    """Pre-normalized extra AND condition compiled once for catalog batch evaluation."""
+
+    source_field: str
+    match_type: str
+    pattern: str
+    pattern_lower: str
+    compiled_re: Optional[re.Pattern]
+
+
+@dataclass(frozen=True, slots=True)
 class CompiledRule:
     """Pre-normalized, pre-compiled representation of an enabled metadata rule."""
 
@@ -543,6 +779,7 @@ class CompiledRule:
     age_rating_mode: str
     library_id: Optional[int]
     stop_on_match: bool
+    conditions: Tuple[CompiledCondition, ...] = ()
 
 
 def compile_rules(rules: Iterable[Dict[str, Any]]) -> List[CompiledRule]:
@@ -584,6 +821,34 @@ def compile_rules(rules: Iterable[Dict[str, Any]]) -> List[CompiledRule]:
         rid_raw = rule.get("id")
         rule_id = int(rid_raw) if rid_raw is not None else None
 
+        compiled_conds: List[CompiledCondition] = []
+        raw_conds = rule.get("conditions") or ()
+        if isinstance(raw_conds, list):
+            for cond in raw_conds:
+                if not isinstance(cond, dict):
+                    continue
+                c_sf = str(cond.get("source_field") or "").lower()
+                c_mt = str(cond.get("match_type") or "case_insensitive").lower()
+                c_mp = str(cond.get("match_pattern") or "")
+                if c_sf not in VALID_FIELDS or c_mt not in VALID_MATCH_TYPES:
+                    continue
+                if c_mt in DYNAMIC_AUTHOR_MATCH_TYPES and c_sf == "author":
+                    continue
+                if not c_mp:
+                    if c_mt in (*DYNAMIC_AUTHOR_MATCH_TYPES, "not_exists"):
+                        c_mp = "*"
+                    else:
+                        continue
+                compiled_conds.append(
+                    CompiledCondition(
+                        source_field=c_sf,
+                        match_type=c_mt,
+                        pattern=c_mp,
+                        pattern_lower=c_mp.lower(),
+                        compiled_re=_compile_rule_regex(cond),
+                    )
+                )
+
         compiled.append(
             CompiledRule(
                 rule_id=rule_id,
@@ -602,27 +867,135 @@ def compile_rules(rules: Iterable[Dict[str, Any]]) -> List[CompiledRule]:
                 age_rating_mode=str(rule.get("age_rating_mode") or "max").lower(),
                 library_id=library_id,
                 stop_on_match=bool(rule.get("stop_on_match")),
+                conditions=tuple(compiled_conds),
             )
         )
     return compiled
 
 
-def _evaluate_not_exists(state: Dict[str, Any], crule: CompiledRule) -> bool:
-    pat_check = crule.pattern.strip()
+def rules_need_catalog_authors(compiled_rules: Iterable[CompiledRule]) -> bool:
+    """Returns True if any rule or extra condition uses `matches_any_author`."""
+    return any(
+        cr.match_type == "matches_any_author"
+        or any(c.match_type == "matches_any_author" for c in cr.conditions)
+        for cr in compiled_rules
+    )
+
+
+def _evaluate_not_exists_fields(state: Dict[str, Any], source_field: str, pattern: str) -> bool:
+    pat_check = pattern.strip()
     pat_lower = pat_check.lower()
     is_empty_check = pat_check in ("", "*")
-    sf = crule.source_field
-    if sf == "description":
+    if source_field == "description":
         return (not state["description"].strip()) if is_empty_check else (pat_lower not in state["description"].lower())
-    if sf == "publisher":
+    if source_field == "publisher":
         return (not state["publisher"].strip()) if is_empty_check else (state["publisher"].strip().lower() != pat_lower)
-    if sf == "author":
+    if source_field == "author":
         if is_empty_check:
             return len(state["author"]) == 0
         return not any(a["name"].strip().lower() == pat_lower for a in state["author"])
     if is_empty_check:
-        return len(state[sf]) == 0
-    return not any(v.strip().lower() == pat_lower for v in state[sf])
+        return len(state[source_field]) == 0
+    return not any(v.strip().lower() == pat_lower for v in state[source_field])
+
+
+def _evaluate_not_exists(state: Dict[str, Any], crule: CompiledRule) -> bool:
+    return _evaluate_not_exists_fields(state, crule.source_field, crule.pattern)
+
+
+def _resolve_dynamic_author_variants(
+    match_type: str,
+    library_id: Optional[int],
+    before_authors: List[Dict[str, str]],
+    current_authors: List[Dict[str, str]],
+    catalog_author_variants: Optional[Set[str]],
+    catalog_authors_by_lib: Optional[Dict[Optional[int], Set[str]]],
+) -> Optional[Set[str]]:
+    if match_type == "matches_book_authors":
+        author_names = [a["name"] for a in before_authors] + [a["name"] for a in current_authors]
+        return build_author_variant_set(author_names)
+    if match_type == "matches_any_author":
+        if catalog_authors_by_lib is not None:
+            return catalog_authors_by_lib.get(library_id, set())
+        if catalog_author_variants is not None:
+            return catalog_author_variants
+        author_names = [a["name"] for a in before_authors] + [a["name"] for a in current_authors]
+        return build_author_variant_set(author_names)
+    return None
+
+
+def _evaluate_condition_predicate(
+    state: Dict[str, Any],
+    cond: CompiledCondition,
+    before_authors: List[Dict[str, str]],
+    rule_library_id: Optional[int],
+    catalog_author_variants: Optional[Set[str]],
+    catalog_authors_by_lib: Optional[Dict[Optional[int], Set[str]]],
+) -> bool:
+    """Evaluates a single extra AND condition without mutating state."""
+    if cond.match_type == "not_exists":
+        return _evaluate_not_exists_fields(state, cond.source_field, cond.pattern)
+
+    dyn_variants = _resolve_dynamic_author_variants(
+        cond.match_type,
+        rule_library_id,
+        before_authors,
+        state["author"],
+        catalog_author_variants,
+        catalog_authors_by_lib,
+    )
+    sf = cond.source_field
+    if sf == "description":
+        matched, _ = _evaluate_description_rule(
+            state["description"],
+            cond.match_type,
+            cond.pattern,
+            cond.compiled_re,
+            "add_to",
+            None,
+            dynamic_author_variants=dyn_variants,
+            pattern_lower=cond.pattern_lower,
+        )
+        return matched
+    if sf == "publisher":
+        if not state["publisher"]:
+            return False
+        matched, _ = _match_and_substitute(
+            state["publisher"],
+            cond.match_type,
+            cond.pattern,
+            cond.compiled_re,
+            None,
+            dynamic_author_variants=dyn_variants,
+            pattern_lower=cond.pattern_lower,
+        )
+        return matched
+    if sf == "author":
+        if cond.match_type in DYNAMIC_AUTHOR_MATCH_TYPES:
+            return False
+        return any(
+            _match_and_substitute(
+                a["name"],
+                cond.match_type,
+                cond.pattern,
+                cond.compiled_re,
+                None,
+                pattern_lower=cond.pattern_lower,
+            )[0]
+            for a in state["author"]
+        )
+    return any(
+        _match_and_substitute(
+            v,
+            cond.match_type,
+            cond.pattern,
+            cond.compiled_re,
+            None,
+            dynamic_author_variants=dyn_variants,
+            pattern_lower=cond.pattern_lower,
+        )[0]
+        for v in state[sf]
+    )
 
 
 def _apply_conditional_action(state: Dict[str, Any], crule: CompiledRule) -> None:
@@ -753,19 +1126,27 @@ def evaluate_book_rules(
         if crule.library_id is not None and crule.library_id != lib_id_int:
             continue
 
-        dynamic_author_variants: Optional[Set[str]] = None
-        if crule.match_type == "matches_book_authors":
-            author_names = [a["name"] for a in before_authors] + [a["name"] for a in state["author"]]
-            dynamic_author_variants = build_author_variant_set(author_names)
-        elif crule.match_type == "matches_any_author":
-            if catalog_authors_by_lib is not None:
-                scope_key = crule.library_id
-                dynamic_author_variants = catalog_authors_by_lib.get(scope_key, set())
-            elif catalog_author_variants is not None:
-                dynamic_author_variants = catalog_author_variants
-            else:
-                author_names = [a["name"] for a in before_authors] + [a["name"] for a in state["author"]]
-                dynamic_author_variants = build_author_variant_set(author_names)
+        if crule.conditions and not all(
+            _evaluate_condition_predicate(
+                state,
+                cond,
+                before_authors,
+                crule.library_id,
+                catalog_author_variants,
+                catalog_authors_by_lib,
+            )
+            for cond in crule.conditions
+        ):
+            continue
+
+        dynamic_author_variants = _resolve_dynamic_author_variants(
+            crule.match_type,
+            crule.library_id,
+            before_authors,
+            state["author"],
+            catalog_author_variants,
+            catalog_authors_by_lib,
+        )
 
         matched_this_rule = False
         sf = crule.source_field
@@ -1099,7 +1480,7 @@ class MetadataRuleService:
         compiled = compile_rules(rules)
         books = await self.db.get_all_active_books_for_rules()
 
-        needs_catalog_authors = any(cr.match_type == "matches_any_author" for cr in compiled)
+        needs_catalog_authors = rules_need_catalog_authors(compiled)
         parsed_books = [
             (
                 row,
@@ -1161,16 +1542,22 @@ class MetadataRuleService:
         self,
         items: List[Tuple[int, Dict[str, Any], Dict[str, bool], Dict[str, Any]]],
         token: Optional[str] = None,
+        max_retries: int = 3,
+        base_delay: float = 0.5,
     ) -> Tuple[int, int]:
         """
-        Pushes rule-modified fields back to Grimmory with bounded concurrency.
+        Pushes rule-modified fields back to Grimmory with bounded concurrency and retries
+        for transient server-busy errors (e.g. HTTP 400, 409, 429, 5xx, network/timeouts).
         `items` is a list of `(book_id, writeback_metadata, writeback_clear_flags, updated_upstream_dict)`.
         Returns `(written_count, error_count)`.
         """
         if not items:
             return 0, 0
 
-        sem = asyncio.Semaphore(max(1, settings.sync_concurrency))
+        # Cap concurrent PUT /metadata requests to reduce Grimmory JPA/DB contention
+        concurrency = min(max(1, settings.sync_concurrency), 3)
+        sem = asyncio.Semaphore(concurrency)
+        total_attempts = 1 + max(0, int(max_retries))
         written = 0
         errors = 0
 
@@ -1182,21 +1569,48 @@ class MetadataRuleService:
         ) -> None:
             nonlocal written, errors
             async with sem:
-                try:
-                    await grimmory_client.update_book_metadata(
-                        book_id=book_id,
-                        metadata=wb_meta,
-                        token=token,
-                        clear_flags=wb_clear or None,
-                    )
-                    await self.db.update_book_upstream_raw_json(book_id, json.dumps(new_upstream))
-                    written += 1
-                    self.status["written_back_books"] = written
-                except Exception as exc:
-                    errors += 1
-                    self.status["error_count"] = errors
-                    logger.warning(f"Grimmory metadata writeback failed for book {book_id}: {exc}")
-                    self._log(f"ERROR writeback book {book_id}: {exc}")
+                for attempt in range(total_attempts):
+                    try:
+                        await grimmory_client.update_book_metadata(
+                            book_id=book_id,
+                            metadata=wb_meta,
+                            token=token,
+                            clear_flags=wb_clear or None,
+                        )
+                        await self.db.update_book_upstream_raw_json(book_id, json.dumps(new_upstream))
+                        written += 1
+                        self.status["written_back_books"] = written
+                        if attempt > 0:
+                            msg = (
+                                f"Recovered writeback for book {book_id} "
+                                f"on attempt {attempt + 1}/{total_attempts}"
+                            )
+                            logger.info(msg)
+                            self._log(msg)
+                        return
+                    except Exception as exc:
+                        retryable, reason = _is_retryable_writeback_error(exc)
+                        if retryable and (attempt + 1) < total_attempts:
+                            delay = (
+                                base_delay * (2 ** attempt) + random.uniform(0.0, base_delay * 0.25)
+                                if base_delay > 0
+                                else 0.0
+                            )
+                            retry_msg = (
+                                f"RETRY writeback book {book_id} "
+                                f"(attempt {attempt + 1}/{total_attempts}, {reason}): "
+                                f"waiting {delay:.2f}s..."
+                            )
+                            logger.info(retry_msg)
+                            self._log(retry_msg)
+                            await asyncio.sleep(delay)
+                            continue
+
+                        errors += 1
+                        self.status["error_count"] = errors
+                        logger.warning(f"Grimmory metadata writeback failed for book {book_id}: {reason}")
+                        self._log(f"ERROR writeback book {book_id}: {reason}")
+                        return
 
         await asyncio.gather(*[_push_one(*item) for item in items])
         return written, errors
@@ -1235,7 +1649,7 @@ class MetadataRuleService:
                     for row in books
                 ]
 
-                needs_catalog_authors = any(cr.match_type == "matches_any_author" for cr in compiled)
+                needs_catalog_authors = rules_need_catalog_authors(compiled)
                 catalog_authors_by_lib = (
                     build_catalog_author_variants_by_lib((lib_id, up_dict) for _, lib_id, _, _, up_dict in parsed_rows)
                     if needs_catalog_authors

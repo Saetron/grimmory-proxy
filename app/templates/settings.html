@@ -31,7 +31,7 @@
   <form id="settings-form" onsubmit="event.preventDefault(); saveSettings();">
     <!-- Section 1: Grimmory Upstream -->
     <div class="panel-card" style="margin-bottom: 1.5rem;">
-      <div class="panel-header">
+      <div class="panel-header" style="flex-wrap: wrap; gap: 0.75rem;">
         <div class="panel-title">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
@@ -39,6 +39,7 @@
           </svg>
           <span>Grimmory Upstream Connection</span>
         </div>
+        <button type="button" id="btn-test-connection" onclick="testGrimmoryConnection()" class="btn btn-secondary btn-sm">Test Connection</button>
       </div>
 
       <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem;">
@@ -66,6 +67,8 @@
           <span style="font-size: 0.75rem; color: var(--color-text-muted);">Password for the sync user account above.</span>
         </div>
       </div>
+
+      <div id="test-connection-result" style="display: none; margin-top: 0.9rem; padding: 0.7rem 0.9rem; border-radius: var(--radius-md); font-size: 0.82rem; font-weight: 500;"></div>
     </div>
 
     <!-- Section 2: Reader Image Compression -->
@@ -175,30 +178,56 @@
           </select>
           <span style="font-size: 0.75rem; color: var(--color-text-muted);">Whether to automatically sync the catalog upon application boot.</span>
         </div>
+      </div>
+    </div>
 
+    <!-- Section 4: Metadata Rules, Writeback & Schedule -->
+    <div id="metadata-rules-settings" class="panel-card" style="margin-bottom: 1.5rem;">
+      <div class="panel-header">
+        <div class="panel-title">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"></path>
+            <line x1="7" y1="7" x2="7.01" y2="7"></line>
+          </svg>
+          <span>Metadata Rules, Writeback &amp; Schedule</span>
+        </div>
+        <a href="/metadata" class="btn btn-ghost btn-sm">Open Metadata Rules</a>
+      </div>
+
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem;">
         <div class="form-group" style="margin-bottom: 0;">
-          <label for="metadata_rules_enabled">Apply Metadata Rules on Sync</label>
+          <label for="metadata_rules_enabled">Auto-Apply During Catalog Sync</label>
           <select id="metadata_rules_enabled" name="metadata_rules_enabled" class="form-control">
-            <option value="true" {% if settings.metadata_rules_enabled %}selected{% endif %}>Enabled (Apply configured rules during sync)</option>
-            <option value="false" {% if not settings.metadata_rules_enabled %}selected{% endif %}>Disabled</option>
+            <option value="true" {% if settings.metadata_rules_enabled %}selected{% endif %}>Enabled (Apply rules automatically on sync)</option>
+            <option value="false" {% if not settings.metadata_rules_enabled %}selected{% endif %}>Disabled (Manual or scheduled run only)</option>
           </select>
-          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Runs taxonomy alias, removal, move/copy, and age-rating rules on synced books.</span>
+          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Runs taxonomy rewrite, removal, conditional AND, description, and rating rules during sync.</span>
         </div>
 
         <div class="form-group" style="margin-bottom: 0;">
-          <label for="metadata_rules_writeback_enabled">Grimmory Writeback Mode</label>
+          <label for="metadata_rules_writeback_enabled">Modification Scope</label>
           <select id="metadata_rules_writeback_enabled" name="metadata_rules_writeback_enabled" class="form-control">
-            <option value="false" {% if not settings.metadata_rules_writeback_enabled %}selected{% endif %}>Proxy-Side Only (Recommended — never modifies Grimmory)</option>
-            <option value="true" {% if settings.metadata_rules_writeback_enabled %}selected{% endif %}>Sync Changes Back to Grimmory</option>
+            <option value="false" {% if not settings.metadata_rules_writeback_enabled %}selected{% endif %}>Proxy-Side Only (Safe — never modifies Grimmory)</option>
+            <option value="true" {% if settings.metadata_rules_writeback_enabled %}selected{% endif %}>Write Back to Grimmory (Syncs rule edits upstream)</option>
           </select>
-          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Controls whether rule edits to authors, tags, genres (categories), moods, publishers, descriptions, and age/content ratings are written back upstream.</span>
+          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Controls whether rule edits to authors, tags, genres (categories), moods, publishers, descriptions, and age/content ratings push back to Grimmory.</span>
         </div>
 
         <div class="form-group" style="margin-bottom: 0;">
-          <label for="metadata_rules_interval_minutes">Scheduled Metadata Rules Interval (Minutes)</label>
+          <label for="metadata_rules_interval_minutes">Scheduled Rule Interval (Minutes)</label>
           <input type="number" id="metadata_rules_interval_minutes" name="metadata_rules_interval_minutes" class="form-control" value="{{ settings.metadata_rules_interval_minutes }}" min="0">
           <span style="font-size: 0.75rem; color: var(--color-text-muted);">Periodic interval to re-apply enabled metadata rules automatically (0 to disable).</span>
         </div>
+      </div>
+
+      <div style="margin-top: 0.85rem; display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+        <span id="settings-meta-schedule-info" class="chip-pill">
+          {% if settings.metadata_rules_interval_minutes and settings.metadata_rules_interval_minutes > 0 %}
+            Periodic schedule: Every {{ settings.metadata_rules_interval_minutes }} min{% if metadata_job_status and metadata_job_status.next_run_at %} (next: {{ metadata_job_status.next_run_at[:19].replace('T', ' ') }} UTC){% endif %}
+          {% else %}
+            Periodic schedule: Disabled (0 min)
+          {% endif %}
+        </span>
       </div>
     </div>
 
@@ -359,6 +388,7 @@ async function saveRawJson() {
     if (res.ok && data.success) {
       showSettingsBanner(data.message || "Settings updated and saved to config file successfully.", "success");
       ta.value = JSON.stringify(data.settings, null, 2);
+      updateSettingsMetaSchedulePill(data.settings, data.metadata_job_status);
     } else {
       showSettingsBanner(data.detail || data.message || "Failed to save settings.", "danger");
     }
@@ -366,6 +396,20 @@ async function saveRawJson() {
     showSettingsBanner("Error connecting to server: " + err.message, "danger");
   } finally {
     if (btn) btn.disabled = false;
+  }
+}
+
+function updateSettingsMetaSchedulePill(cfg, jobStatus) {
+  const pill = document.getElementById("settings-meta-schedule-info");
+  if (!pill || !cfg) return;
+  const interval = Number(cfg.metadata_rules_interval_minutes || 0);
+  if (interval > 0) {
+    const nextStr = jobStatus && jobStatus.next_run_at
+      ? ` (next: ${jobStatus.next_run_at.slice(0, 19).replace("T", " ")} UTC)`
+      : "";
+    pill.textContent = `Periodic schedule: Every ${interval} min${nextStr}`;
+  } else {
+    pill.textContent = "Periodic schedule: Disabled (0 min)";
   }
 }
 
@@ -402,6 +446,7 @@ async function saveSettings() {
       if (ta && data.settings) {
         ta.value = JSON.stringify(data.settings, null, 2);
       }
+      updateSettingsMetaSchedulePill(data.settings, data.metadata_job_status);
     } else {
       showSettingsBanner(data.detail || data.message || "Failed to save configuration.", "danger");
     }
@@ -411,6 +456,73 @@ async function saveSettings() {
     if (btn) {
       btn.disabled = false;
       btn.innerHTML = origHtml;
+    }
+  }
+}
+
+async function testGrimmoryConnection() {
+  const btn = document.getElementById("btn-test-connection");
+  const resultBox = document.getElementById("test-connection-result");
+  const urlVal = (document.getElementById("grimmory_url")?.value || "").trim();
+  const userVal = (document.getElementById("sync_username")?.value || "").trim();
+  const passVal = document.getElementById("sync_password")?.value || "";
+
+  const origText = btn ? btn.textContent : "Test Connection";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Testing...";
+  }
+  if (resultBox) {
+    resultBox.style.display = "block";
+    resultBox.style.background = "rgba(59, 130, 246, 0.12)";
+    resultBox.style.border = "1px solid rgba(59, 130, 246, 0.3)";
+    resultBox.style.color = "#60a5fa";
+    resultBox.textContent = "Probing Grimmory server and credentials...";
+  }
+
+  try {
+    const res = await fetch("/admin/api/settings/test-connection", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        grimmory_url: urlVal,
+        sync_username: userVal,
+        sync_password: passVal,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.detail || "Connection check failed");
+    }
+    const ok = Boolean(data.success);
+    const warnOnly = Boolean(data.reachable && !data.authenticated && !ok);
+    if (resultBox) {
+      if (ok && data.authenticated) {
+        resultBox.style.background = "var(--color-success-bg)";
+        resultBox.style.border = "1px solid var(--color-success-border)";
+        resultBox.style.color = "#4ade80";
+      } else if (ok || warnOnly) {
+        resultBox.style.background = "rgba(245, 158, 11, 0.14)";
+        resultBox.style.border = "1px solid rgba(245, 158, 11, 0.35)";
+        resultBox.style.color = "#fbbf24";
+      } else {
+        resultBox.style.background = "var(--color-danger-bg)";
+        resultBox.style.border = "1px solid var(--color-danger-border)";
+        resultBox.style.color = "#f87171";
+      }
+      resultBox.textContent = data.message || (ok ? "Connected." : "Connection failed.");
+    }
+  } catch (err) {
+    if (resultBox) {
+      resultBox.style.background = "var(--color-danger-bg)";
+      resultBox.style.border = "1px solid var(--color-danger-border)";
+      resultBox.style.color = "#f87171";
+      resultBox.textContent = "Error testing connection: " + err.message;
+    }
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText;
     }
   }
 }
