@@ -1,0 +1,300 @@
+"""Admin WebUI & JSON API router for Metadata Mapping Queue & Provider Management."""
+
+import logging
+from typing import Any, Dict, List, Literal, Optional
+from fastapi import APIRouter, HTTPException, Query, Request, Response, status
+from fastapi.responses import HTMLResponse, RedirectResponse
+from pydantic import BaseModel, Field
+
+from app.config import settings
+from app.database import Database
+from app.routers.admin_webui import require_admin_session, templates
+from app.services.auth import AuthService
+from app.services.metadata_mapping import ALL_PROVIDERS, DEFAULT_PROVIDERS, MAPPING_FIELDS, MetadataMappingService
+
+logger = logging.getLogger("grimmory-proxy.admin_mapping")
+
+
+class MangaBakaDownloadRequest(BaseModel):
+    force: bool = False
+
+
+class EnqueueMappingRequest(BaseModel):
+    target_type: Literal["series", "book"] = "series"
+    library_id: Optional[int] = None
+    target_ids: Optional[List[str]] = None
+    missing_only: bool = True
+    providers: Optional[List[str]] = None
+    include_rejected: bool = False
+    auto_start: bool = True
+
+
+class ManualSearchRequest(BaseModel):
+    query: str = ""
+    providers: Optional[List[str]] = None
+
+
+class SelectCandidateRequest(BaseModel):
+    candidate_index: int = Field(ge=0)
+
+
+class ApproveMappingRequest(BaseModel):
+    merge_mode: Literal["fill_missing", "overwrite"] = "fill_missing"
+    selected_fields: Optional[List[str]] = None
+    apply_rules: bool = True
+    writeback: bool = True
+
+
+class ClearQueueRequest(BaseModel):
+    status: Optional[str] = None
+
+
+def get_admin_mapping_router(
+    db: Database,
+    mapping_service: MetadataMappingService,
+) -> APIRouter:
+    router = APIRouter(tags=["Admin Metadata Mapping"])
+
+    @router.get("/mapping", response_class=HTMLResponse, include_in_schema=False)
+    @router.get("/admin/mapping", response_class=HTMLResponse, include_in_schema=False)
+    async def mapping_page(request: Request) -> Response:
+        user = await AuthService.get_current_user_optional(request)
+        if not user:
+            return RedirectResponse(url="/admin/login", status_code=status.HTTP_302_FOUND)
+
+        try:
+            libraries = await db.get_libraries()
+        except Exception:
+            libraries = []
+
+        try:
+            counts = await db.get_mapping_queue_counts()
+        except Exception:
+            counts = {}
+
+        return templates.TemplateResponse(
+            request=request,
+            name="mapping.html",
+            context={
+                "user": user,
+                "active_page": "mapping",
+                "app_version": settings.app_version,
+                "libraries": libraries,
+                "counts": counts,
+                "mangabaka_status": mapping_service.mangabaka_manager.get_status(),
+                "koakuma_status": mapping_service.get_koakuma_status(),
+                "worker_status": mapping_service.get_worker_status(),
+                "all_providers": list(ALL_PROVIDERS),
+                "default_providers": list(DEFAULT_PROVIDERS),
+                "mapping_fields": list(MAPPING_FIELDS),
+            },
+        )
+
+    @router.get("/admin/api/mapping/status")
+    async def get_mapping_status(request: Request) -> Dict[str, Any]:
+        await require_admin_session(request)
+        counts = await db.get_mapping_queue_counts()
+        return {
+            "counts": counts,
+            "mangabaka_status": mapping_service.mangabaka_manager.get_status(),
+            "koakuma_status": mapping_service.get_koakuma_status(),
+            "worker_status": mapping_service.get_worker_status(),
+            "all_providers": list(ALL_PROVIDERS),
+            "default_providers": list(DEFAULT_PROVIDERS),
+            "mapping_fields": list(MAPPING_FIELDS),
+        }
+
+    @router.post("/admin/api/mapping/mangabaka/download")
+    async def download_mangabaka_dump(
+        request: Request,
+        body: Optional[MangaBakaDownloadRequest] = None,
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        force = body.force if body else False
+        result = mapping_service.mangabaka_manager.start_download(force=force)
+        return {
+            **result,
+            "mangabaka_status": mapping_service.mangabaka_manager.get_status(),
+        }
+
+    @router.post("/admin/api/mapping/enqueue")
+    async def enqueue_mapping_items(
+        request: Request,
+        body: EnqueueMappingRequest,
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        try:
+            res = await mapping_service.enqueue_from_catalog(
+                target_type=body.target_type,
+                library_id=body.library_id,
+                target_ids=body.target_ids,
+                missing_only=body.missing_only,
+                providers=body.providers,
+                include_rejected=body.include_rejected,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        counts = await db.get_mapping_queue_counts()
+        worker_result = None
+        if body.auto_start and (res.get("queued", 0) > 0 or counts.get("pending_fetch", 0) > 0):
+            worker_result = mapping_service.start_worker()
+
+        return {
+            **res,
+            "counts": counts,
+            "worker": worker_result or mapping_service.get_worker_status(),
+        }
+
+    @router.post("/admin/api/mapping/worker/start")
+    async def start_mapping_worker(request: Request) -> Dict[str, Any]:
+        await require_admin_session(request)
+        return mapping_service.start_worker()
+
+    @router.post("/admin/api/mapping/worker/stop")
+    async def stop_mapping_worker(request: Request) -> Dict[str, Any]:
+        await require_admin_session(request)
+        return mapping_service.stop_worker()
+
+    @router.get("/admin/api/mapping/queue")
+    async def list_mapping_queue(
+        request: Request,
+        status_filter: Optional[str] = Query(default=None, alias="status"),
+        target_type: Optional[str] = Query(default=None),
+        library_id: Optional[int] = Query(default=None),
+        page: int = Query(default=0, ge=0),
+        size: int = Query(default=50, ge=1, le=200),
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        items, total = await db.get_mapping_queue(
+            status=status_filter or None,
+            target_type=target_type or None,
+            library_id=library_id,
+            limit=size,
+            offset=page * size,
+        )
+        counts = await db.get_mapping_queue_counts()
+        return {
+            "items": items,
+            "total": total,
+            "page": page,
+            "size": size,
+            "counts": counts,
+        }
+
+    @router.get("/admin/api/mapping/queue/{queue_id}/preview")
+    async def preview_mapping_item(
+        queue_id: int,
+        request: Request,
+        merge_mode: Literal["fill_missing", "overwrite"] = Query(default="fill_missing"),
+        fields: Optional[str] = Query(default=None),
+        apply_rules: bool = Query(default=True),
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        selected_fields = [f.strip() for f in fields.split(",") if f.strip()] if fields is not None and fields.strip() else None
+        if fields is not None and not fields.strip():
+            selected_fields = []
+        try:
+            preview = await mapping_service.preview_approval(
+                queue_id,
+                merge_mode=merge_mode,
+                selected_fields=selected_fields,
+                apply_rules=apply_rules,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if preview is None:
+            raise HTTPException(status_code=404, detail="Mapping queue item not found")
+        return preview
+
+    @router.post("/admin/api/mapping/queue/{queue_id}/search")
+    async def search_mapping_item(
+        queue_id: int,
+        request: Request,
+        body: ManualSearchRequest,
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        try:
+            item = await mapping_service.fetch_item(
+                queue_id,
+                custom_query=body.query,
+                providers=body.providers,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if item is None:
+            raise HTTPException(status_code=404, detail="Mapping queue item not found")
+        counts = await db.get_mapping_queue_counts()
+        return {"item": item, "counts": counts}
+
+    @router.post("/admin/api/mapping/queue/{queue_id}/select")
+    async def select_mapping_candidate(
+        queue_id: int,
+        request: Request,
+        body: SelectCandidateRequest,
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        try:
+            item = await mapping_service.select_candidate(queue_id, body.candidate_index)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if item is None:
+            raise HTTPException(status_code=404, detail="Mapping queue item not found")
+        counts = await db.get_mapping_queue_counts()
+        return {"item": item, "counts": counts}
+
+    @router.post("/admin/api/mapping/queue/{queue_id}/approve")
+    async def approve_mapping_item(
+        queue_id: int,
+        request: Request,
+        body: Optional[ApproveMappingRequest] = None,
+    ) -> Dict[str, Any]:
+        user = await require_admin_session(request)
+        req = body or ApproveMappingRequest()
+        try:
+            result = await mapping_service.approve_item(
+                queue_id,
+                merge_mode=req.merge_mode,
+                selected_fields=req.selected_fields,
+                apply_rules=req.apply_rules,
+                writeback=req.writeback,
+                token=getattr(user, "token", None),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if result is None:
+            raise HTTPException(status_code=404, detail="Mapping queue item not found")
+        counts = await db.get_mapping_queue_counts()
+        return {**result, "counts": counts}
+
+    @router.post("/admin/api/mapping/queue/{queue_id}/reject")
+    async def reject_mapping_item(queue_id: int, request: Request) -> Dict[str, Any]:
+        await require_admin_session(request)
+        existing = await db.get_mapping_queue_item(queue_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="Mapping queue item not found")
+        item = await db.update_mapping_queue_item(queue_id, {"status": "rejected", "error_message": None})
+        counts = await db.get_mapping_queue_counts()
+        return {"item": item, "counts": counts}
+
+    @router.delete("/admin/api/mapping/queue/{queue_id}")
+    async def delete_mapping_item(queue_id: int, request: Request) -> Dict[str, Any]:
+        await require_admin_session(request)
+        deleted = await db.delete_mapping_queue_item(queue_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Mapping queue item not found")
+        counts = await db.get_mapping_queue_counts()
+        return {"deleted": True, "counts": counts}
+
+    @router.post("/admin/api/mapping/queue/clear")
+    async def clear_mapping_queue(
+        request: Request,
+        body: Optional[ClearQueueRequest] = None,
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        status_filter = body.status if body else None
+        removed = await db.clear_mapping_queue(status=status_filter or None)
+        counts = await db.get_mapping_queue_counts()
+        return {"removed": removed, "counts": counts}
+
+    return router

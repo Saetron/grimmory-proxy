@@ -5,7 +5,7 @@
 {% block content %}
 {% set tax = stats.taxonomy_counts | default({}) %}
 {% set read_act = stats.reading_activity | default({}) %}
-{% set distinct_tax_total = (tax.authors_count | default(0)) + (tax.tags_count | default(0)) + (tax.genres_count | default(0)) + (tax.moods_count | default(0)) + (tax.publishers_count | default(0)) %}
+{% set distinct_tax_total = (tax.authors_count | default(0)) + (tax.tags_count | default(0)) + (tax.genres_count | default(0)) + (tax.moods_count | default(0)) + (tax.publishers_count | default(0)) + (tax.languages_count | default(0)) %}
 {% set total_kb = stats.total_file_size_kb | default(0) %}
 
 <div style="max-width: 1240px; margin: 0 auto;">
@@ -528,7 +528,7 @@
       <div>
         <div class="panel-title">Top Taxonomy Highlights</div>
         <p style="color: var(--color-text-muted); font-size: 0.8rem; margin-top: 0.2rem;">
-          Top 10 entries across Genres ({{ "{:,}".format(tax.genres_count | default(0)) }}), Tags ({{ "{:,}".format(tax.tags_count | default(0)) }}), Authors ({{ "{:,}".format(tax.authors_count | default(0)) }}), Moods ({{ "{:,}".format(tax.moods_count | default(0)) }}), and Publishers ({{ "{:,}".format(tax.publishers_count | default(0)) }}).
+          Top 10 entries across Genres ({{ "{:,}".format(tax.genres_count | default(0)) }}), Tags ({{ "{:,}".format(tax.tags_count | default(0)) }}), Authors ({{ "{:,}".format(tax.authors_count | default(0)) }}), Moods ({{ "{:,}".format(tax.moods_count | default(0)) }}), Publishers ({{ "{:,}".format(tax.publishers_count | default(0)) }}), and Languages ({{ "{:,}".format(tax.languages_count | default(0)) }}).
         </p>
       </div>
       <div id="stats-tax-tabs" style="display: flex; gap: 0.35rem; flex-wrap: wrap;">
@@ -537,6 +537,7 @@
         <button type="button" class="tab-btn" data-kind="authors">Authors</button>
         <button type="button" class="tab-btn" data-kind="moods">Moods</button>
         <button type="button" class="tab-btn" data-kind="publishers">Publishers</button>
+        <button type="button" class="tab-btn" data-kind="languages">Languages</button>
       </div>
     </div>
 

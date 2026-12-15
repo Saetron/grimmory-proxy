@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.4] - 2026-12-15
+
+### Added
+- **External Metadata Mapping Queue & Provider Integrations**:
+  - Added a dedicated `/mapping` (`/admin/mapping`) Admin WebUI and `/admin/api/mapping/*` management API (`app/routers/admin_mapping.py`, `app/services/metadata_mapping.py`, `app/templates/mapping.html`, `app/static/mapping.js`) to queue series or individual books (`metadata_mapping_queue`), inspect candidate matches or paste direct provider URLs, preview live before/after diffs with active Metadata Rules applied, and approve metadata locally or write back to Grimmory.
+  - Added **Series-to-Volume Metadata Spreading**: approving a series-level match automatically merges and spreads approved metadata across every active volume in the series (both locally in SQLite and via Grimmory book metadata writebacks), leaving cover images untouched.
+  - Added **MangaBaka Local SQLite v2 Provider** (`app/services/metadata_providers/mangabaka.py`) with `MangaBakaDumpManager` for downloading, SHA-256 verifying, extracting, and indexing MangaBaka daily SQLite v2 dumps (`MANGABAKA_DB_PATH` / `./data/mangabaka.sqlite`), including spoiler tag filtering, `content_rating` mapping, `original_language`, and BOOK☆WALKER link discovery.
+  - Added **J-Novel Club Provider** (`app/services/metadata_providers/jnovel.py`) using `labs.j-novel.club` JSON APIs (`?format=json`) for series and volume search/fetch, creator role attribution, tags, and release dates.
+  - Added **BOOK☆WALKER Provider** (`app/services/metadata_providers/bookwalker.py`) supporting `/volume/...` and `/series/...` URL scraping (JSON-LD metadata, browse facet tags/authors/publisher, and parent series enrichment) with clean failure reporting on Cloudflare anti-bot challenges.
+  - Added **Koakuma Provider** (`app/services/metadata_providers/koakuma.py`) supporting Koakuma JSON:API 1.1 endpoints (`/api/v1/galleries`, `/api/v1/galleries/{id}`), configurable base URL (`KOAKUMA_URL`) and Bearer API key (`KOAKUMA_API_KEY`, required by Koakuma for gallery tags), tag namespace splitting (`artist`/`group`/`cosplayer` &rarr; authors, descriptive namespaces &rarr; tags), category rating/genre mapping, language normalization, search query sanitization, and rate-limit compliance.
+- **Language Taxonomy Support**:
+  - Added normalized `languages` and `book_languages` SQLite tables (`app/database.py`), `extract_language()` (`app/services/mapper.py`), and `language` support across Metadata Rules (`alias`, `remove`, `move_to`, `copy_to`, `add_to`, `remove_from`, multi-condition `AND`, and Grimmory writeback + `clearFlags`), `/metadata` KPIs / Taxonomy Browser / Duplicate Finder, and `/stats` completeness & Top Taxonomy highlights.
+
+### Changed
+- Added `MANGABAKA_DB_PATH`, `KOAKUMA_URL`, and `KOAKUMA_API_KEY` configuration settings (`app/config.py`, `/settings#mapping-providers-settings`) and updated `docs/configuration.md` and `docs/endpoints.md`.
+
 ## [1.14.3] - 2026-12-14
 
 ### Added
@@ -524,6 +540,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+[1.14.4]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.4
 [1.14.3]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.3
 [1.14.2]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.2
 [1.14.1]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.1

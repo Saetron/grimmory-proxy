@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from app.clients.grimmory import grimmory_client
 from app.config import settings
 from app.database import Database
+from app.routers.admin_mapping import get_admin_mapping_router
 from app.routers.admin_metadata import get_admin_metadata_router
 from app.routers.admin_webui import get_admin_router
 from app.routers.komga_auth import router as auth_router
@@ -26,6 +27,7 @@ from app.routers.komga_series import get_series_router
 from app.routers.koreader import get_koreader_router
 from app.services.log_buffer import proxy_log_handler
 from app.services.mapper import parse_raw_json
+from app.services.metadata_mapping import MetadataMappingService
 from app.services.metadata_rules import MetadataRuleService
 from app.services.page_calculator import PageCalculator
 from app.services.sync import SyncService
@@ -45,6 +47,7 @@ db = Database(db_path=settings.database_path)
 user_sync_service.set_db(db)
 page_calculator = PageCalculator(db=db)
 metadata_rule_service = MetadataRuleService(db=db)
+metadata_mapping_service = MetadataMappingService(db=db, metadata_rule_service=metadata_rule_service)
 sync_service = SyncService(db=db, page_calculator=page_calculator, metadata_rule_service=metadata_rule_service)
 
 
@@ -54,6 +57,7 @@ async def lifespan(app: FastAPI):
     settings.ensure_directories()
     await db.connect()
     await db.cleanup_stale_page_calc_jobs()
+    await db.reset_stale_fetching_mapping_items()
     await db.checkpoint("TRUNCATE")
     from app.services.memory import release_memory
     release_memory()
@@ -72,6 +76,7 @@ async def lifespan(app: FastAPI):
     from app.services.reading_sessions import reading_session_tracker
     await reading_session_tracker.flush_all()
     await db.checkpoint("TRUNCATE")
+    await metadata_mapping_service.close()
     await grimmory_client.close()
 
 
@@ -139,6 +144,7 @@ app.include_router(
     )
 )
 app.include_router(get_admin_metadata_router(db, metadata_rule_service))
+app.include_router(get_admin_mapping_router(db, metadata_mapping_service))
 
 
 def _safe_grimmory_redirect(path_suffix: str, query: str = "") -> RedirectResponse:

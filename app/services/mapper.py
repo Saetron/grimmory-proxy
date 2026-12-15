@@ -152,6 +152,17 @@ def extract_publisher(data: Dict[str, Any]) -> str:
     return ""
 
 
+def extract_language(data: Dict[str, Any]) -> str:
+    """Extracts a language code/label string from book or metadata dict if present."""
+    if not isinstance(data, dict):
+        return ""
+    meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    for source in (meta.get("language"), data.get("language")):
+        if isinstance(source, str) and source.strip():
+            return source.strip()
+    return ""
+
+
 def extract_genres(data: Dict[str, Any]) -> List[str]:
     return _extract_string_list(data, ("genres", "genre", "categories", "category"))
 

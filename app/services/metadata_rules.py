@@ -20,6 +20,7 @@ from app.services.mapper import (
     extract_authors_data,
     extract_content_rating,
     extract_genres,
+    extract_language,
     extract_moods,
     extract_publisher,
     extract_summary,
@@ -30,8 +31,8 @@ from app.services.mapper import (
 
 logger = logging.getLogger("grimmory_proxy.metadata_rules")
 
-VALID_TAXONOMY_FIELDS = ("author", "tag", "genre", "mood", "publisher")
-VALID_FIELDS = ("author", "tag", "genre", "mood", "publisher", "description")
+VALID_TAXONOMY_FIELDS = ("author", "tag", "genre", "mood", "publisher", "language")
+VALID_FIELDS = ("author", "tag", "genre", "mood", "publisher", "language", "description")
 DYNAMIC_AUTHOR_MATCH_TYPES = ("matches_book_authors", "matches_any_author")
 VALID_MATCH_TYPES = (
     "exact",
@@ -232,6 +233,7 @@ _FIELD_PLURAL = {
     "genre": "genres",
     "mood": "moods",
     "publisher": "publishers",
+    "language": "languages",
 }
 
 
@@ -619,6 +621,14 @@ def build_grimmory_writeback_payload(
             payload_meta["publisher"] = ""
             clear_flags["publisher"] = True
 
+    if before.get("language", "") != after.get("language", ""):
+        new_lang = after.get("language", "")
+        if new_lang:
+            payload_meta["language"] = new_lang
+        else:
+            payload_meta["language"] = ""
+            clear_flags["language"] = True
+
     if before.get("age_rating") != after.get("age_rating"):
         if after.get("age_rating") is not None:
             payload_meta["ageRating"] = after["age_rating"]
@@ -670,6 +680,8 @@ def merge_writeback_into_upstream(
             up_meta.pop("imprint", None)
             for top_p in ("publisher", "publishers", "imprint"):
                 updated_up.pop(top_p, None)
+        elif k == "language":
+            updated_up.pop("language", None)
     if writeback_clear_flags and writeback_clear_flags.get("ageRating"):
         up_meta.pop("ageRating", None)
         up_meta.pop("age_rating", None)
@@ -684,6 +696,9 @@ def merge_writeback_into_upstream(
         for pub_k in ("publisher", "publishers", "imprint"):
             up_meta.pop(pub_k, None)
             updated_up.pop(pub_k, None)
+    if writeback_clear_flags and writeback_clear_flags.get("language"):
+        up_meta.pop("language", None)
+        updated_up.pop("language", None)
     return updated_up
 
 
@@ -888,8 +903,9 @@ def _evaluate_not_exists_fields(state: Dict[str, Any], source_field: str, patter
     is_empty_check = pat_check in ("", "*")
     if source_field == "description":
         return (not state["description"].strip()) if is_empty_check else (pat_lower not in state["description"].lower())
-    if source_field == "publisher":
-        return (not state["publisher"].strip()) if is_empty_check else (state["publisher"].strip().lower() != pat_lower)
+    if source_field in ("publisher", "language"):
+        val = state[source_field]
+        return (not val.strip()) if is_empty_check else (val.strip().lower() != pat_lower)
     if source_field == "author":
         if is_empty_check:
             return len(state["author"]) == 0
@@ -957,11 +973,11 @@ def _evaluate_condition_predicate(
             pattern_lower=cond.pattern_lower,
         )
         return matched
-    if sf == "publisher":
-        if not state["publisher"]:
+    if sf in ("publisher", "language"):
+        if not state[sf]:
             return False
         matched, _ = _match_and_substitute(
-            state["publisher"],
+            state[sf],
             cond.match_type,
             cond.pattern,
             cond.compiled_re,
@@ -1006,17 +1022,17 @@ def _apply_conditional_action(state: Dict[str, Any], crule: CompiledRule) -> Non
             for v in crule.target_values:
                 state["author"].append({"name": v, "role": "writer"})
             state["author"] = _dedupe_authors(state["author"])
-        elif tf == "publisher":
-            state["publisher"] = crule.target_values[0]
+        elif tf in ("publisher", "language"):
+            state[tf] = crule.target_values[0]
         elif tf in ("tag", "genre", "mood"):
             state[tf].extend(crule.target_values)
             state[tf] = _dedupe_strings(state[tf])
     elif action == "remove_from" and tf and crule.remove_set:
         if tf == "author":
             state["author"] = [a for a in state["author"] if a["name"].strip().lower() not in crule.remove_set]
-        elif tf == "publisher":
-            if state["publisher"].strip().lower() in crule.remove_set:
-                state["publisher"] = ""
+        elif tf in ("publisher", "language"):
+            if state[tf].strip().lower() in crule.remove_set:
+                state[tf] = ""
         elif tf in ("tag", "genre", "mood"):
             state[tf] = [v for v in state[tf] if v.strip().lower() not in crule.remove_set]
     elif action == "set_age_rating":
@@ -1056,6 +1072,11 @@ def _canonicalize_book_raw(
     meta.pop("publishers", None)
     meta.pop("imprint", None)
 
+    if after["language"]:
+        meta["language"] = after["language"]
+    else:
+        meta.pop("language", None)
+
     if after["description"] != before["description"]:
         meta["description"] = after["description"]
         for stale_desc_key in ("summary", "synopsis"):
@@ -1080,7 +1101,7 @@ def _canonicalize_book_raw(
         meta.pop(stale_meta_key, None)
     for stale_top_key in (
         "authors", "author", "tags", "tag", "keywords", "categories", "category",
-        "genres", "genre", "moods", "mood", "publisher", "publishers", "imprint",
+        "genres", "genre", "moods", "mood", "publisher", "publishers", "imprint", "language",
         "ageRating", "age_rating", "contentRating", "content_rating",
     ):
         transformed.pop(stale_top_key, None)
@@ -1104,6 +1125,7 @@ def evaluate_book_rules(
     before_genres = extract_genres(raw_book)
     before_moods = extract_moods(raw_book)
     before_publisher = extract_publisher(raw_book)
+    before_language = extract_language(raw_book)
     before_description = extract_summary(raw_book)
     before_age = extract_age_rating(raw_book)
     before_content = extract_content_rating(raw_book)
@@ -1114,6 +1136,7 @@ def evaluate_book_rules(
         "genre": list(before_genres),
         "mood": list(before_moods),
         "publisher": before_publisher,
+        "language": before_language,
         "description": before_description,
         "age_rating": before_age,
         "content_rating": before_content,
@@ -1167,11 +1190,11 @@ def evaluate_book_rules(
                 dynamic_author_variants=dynamic_author_variants,
                 pattern_lower=crule.pattern_lower,
             )
-        elif sf == "publisher":
-            if state["publisher"]:
-                orig_pub = state["publisher"]
+        elif sf in ("publisher", "language"):
+            if state[sf]:
+                orig_val = state[sf]
                 matched, substituted = _match_and_substitute(
-                    orig_pub,
+                    orig_val,
                     mt,
                     crule.pattern,
                     crule.compiled_re,
@@ -1182,19 +1205,19 @@ def evaluate_book_rules(
                 if matched:
                     matched_this_rule = True
                     if action == "alias" and substituted:
-                        state["publisher"] = substituted
+                        state[sf] = substituted
                     elif action == "remove":
-                        state["publisher"] = ""
+                        state[sf] = ""
                     elif action in ("copy_to", "move_to"):
                         if action == "move_to":
-                            state["publisher"] = ""
-                        val_to_push = substituted or orig_pub
+                            state[sf] = ""
+                        val_to_push = substituted or orig_val
                         if tf and val_to_push:
                             if tf == "author":
                                 state["author"].append({"name": val_to_push, "role": "writer"})
                                 state["author"] = _dedupe_authors(state["author"])
-                            elif tf == "publisher":
-                                state["publisher"] = val_to_push
+                            elif tf in ("publisher", "language"):
+                                state[tf] = val_to_push
                             else:
                                 state[tf].append(val_to_push)
                                 state[tf] = _dedupe_strings(state[tf])
@@ -1226,8 +1249,8 @@ def evaluate_book_rules(
                     if tf and substituted:
                         if tf == "author":
                             new_authors.append({"name": substituted, "role": item.get("role", "writer")})
-                        elif tf == "publisher":
-                            state["publisher"] = substituted
+                        elif tf in ("publisher", "language"):
+                            state[tf] = substituted
                         else:
                             state[tf].append(substituted)
                 elif action in CONDITIONAL_ACTIONS:
@@ -1235,7 +1258,7 @@ def evaluate_book_rules(
 
             if matched_this_rule:
                 state["author"] = _dedupe_authors(new_authors)
-                if tf and tf not in ("author", "publisher") and action in ("copy_to", "move_to"):
+                if tf and tf not in ("author", "publisher", "language") and action in ("copy_to", "move_to"):
                     state[tf] = _dedupe_strings(state[tf])
         else:
             new_vals: List[str] = []
@@ -1264,8 +1287,8 @@ def evaluate_book_rules(
                     if tf and substituted:
                         if tf == "author":
                             state["author"].append({"name": substituted, "role": "writer"})
-                        elif tf == "publisher":
-                            state["publisher"] = substituted
+                        elif tf in ("publisher", "language"):
+                            state[tf] = substituted
                         else:
                             state[tf].append(substituted)
                 elif action in CONDITIONAL_ACTIONS:
@@ -1276,7 +1299,7 @@ def evaluate_book_rules(
                 if tf and action in ("copy_to", "move_to"):
                     if tf == "author":
                         state["author"] = _dedupe_authors(state["author"])
-                    elif tf != "publisher":
+                    elif tf not in ("publisher", "language"):
                         state[tf] = _dedupe_strings(state[tf])
 
         if matched_this_rule:
@@ -1293,6 +1316,7 @@ def evaluate_book_rules(
         "genres": before_genres,
         "moods": before_moods,
         "publisher": before_publisher,
+        "language": before_language,
         "description": before_description,
         "age_rating": before_age,
         "content_rating": before_content,
@@ -1303,6 +1327,7 @@ def evaluate_book_rules(
         "genres": state["genre"],
         "moods": state["mood"],
         "publisher": state["publisher"],
+        "language": state["language"],
         "description": state["description"],
         "age_rating": state["age_rating"],
         "content_rating": state["content_rating"],
@@ -1338,6 +1363,7 @@ def _reaggregate_series_payload(
     agg_genres: List[str] = []
     agg_moods: List[str] = []
     agg_publisher = ""
+    agg_language = ""
     agg_summary = ""
     max_age: Optional[int] = None
     max_content: Optional[str] = None
@@ -1351,6 +1377,10 @@ def _reaggregate_series_payload(
             b_pub = extract_publisher(b_data)
             if b_pub:
                 agg_publisher = b_pub
+        if not agg_language:
+            b_lang = extract_language(b_data)
+            if b_lang:
+                agg_language = b_lang
         if not agg_summary:
             b_sum = extract_summary(b_data)
             if b_sum:
@@ -1365,6 +1395,10 @@ def _reaggregate_series_payload(
     s_raw["genres"] = _dedupe_strings(agg_genres)
     s_raw["moods"] = _dedupe_strings(agg_moods)
     s_raw["publisher"] = agg_publisher
+    if agg_language:
+        s_raw["language"] = agg_language
+    elif not s_raw.get("language"):
+        s_raw["language"] = "en"
     s_raw["summary"] = agg_summary
     if max_age is not None:
         s_raw["ageRating"] = max_age

@@ -19,6 +19,7 @@ from app.services.mapper import (
     extract_authors_data,
     extract_content_rating,
     extract_genres,
+    extract_language,
     extract_moods,
     extract_publisher,
     extract_summary,
@@ -341,7 +342,7 @@ class SyncService:
                 b_age_rating = extract_age_rating(b)
                 b_content_rating = extract_content_rating(b)
                 b_summary = extract_summary(b)
-                b_lang = meta.get("language") or b.get("language") or "en"
+                b_lang = extract_language(b) or "en"
 
                 # Series name heuristic: if book has an explicit seriesName, preserve it;
                 # otherwise for standalone books, disambiguate by appending ' - Author Name' ONLY

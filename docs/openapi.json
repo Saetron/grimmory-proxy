@@ -3,7 +3,7 @@
   "info": {
     "title": "grimmory-proxy API",
     "description": "Complete Komga v1.12.0 and Admin WebUI API specification for grimmory-proxy.",
-    "version": "1.14.3"
+    "version": "1.14.4"
   },
   "paths": {
     "/actuator/info": {
@@ -7385,6 +7385,665 @@
           }
         }
       }
+    },
+    "/admin/api/mapping/status": {
+      "get": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Get Mapping Status",
+        "operationId": "get_mapping_status_admin_api_mapping_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Mapping Status Admin Api Mapping Status Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/mapping/mangabaka/download": {
+      "post": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Download Mangabaka Dump",
+        "operationId": "download_mangabaka_dump_admin_api_mapping_mangabaka_download_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MangaBakaDownloadRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Download Mangabaka Dump Admin Api Mapping Mangabaka Download Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/mapping/enqueue": {
+      "post": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Enqueue Mapping Items",
+        "operationId": "enqueue_mapping_items_admin_api_mapping_enqueue_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnqueueMappingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Enqueue Mapping Items Admin Api Mapping Enqueue Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/mapping/worker/start": {
+      "post": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Start Mapping Worker",
+        "operationId": "start_mapping_worker_admin_api_mapping_worker_start_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Start Mapping Worker Admin Api Mapping Worker Start Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/mapping/worker/stop": {
+      "post": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Stop Mapping Worker",
+        "operationId": "stop_mapping_worker_admin_api_mapping_worker_stop_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Stop Mapping Worker Admin Api Mapping Worker Stop Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/mapping/queue": {
+      "get": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "List Mapping Queue",
+        "operationId": "list_mapping_queue_admin_api_mapping_queue_get",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "target_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Target Type"
+            }
+          },
+          {
+            "name": "library_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Library Id"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Page"
+            }
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Size"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Mapping Queue Admin Api Mapping Queue Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/mapping/queue/{queue_id}/preview": {
+      "get": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Preview Mapping Item",
+        "operationId": "preview_mapping_item_admin_api_mapping_queue__queue_id__preview_get",
+        "parameters": [
+          {
+            "name": "queue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Queue Id"
+            }
+          },
+          {
+            "name": "merge_mode",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "fill_missing",
+                "overwrite"
+              ],
+              "type": "string",
+              "default": "fill_missing",
+              "title": "Merge Mode"
+            }
+          },
+          {
+            "name": "fields",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Fields"
+            }
+          },
+          {
+            "name": "apply_rules",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Apply Rules"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Preview Mapping Item Admin Api Mapping Queue  Queue Id  Preview Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/mapping/queue/{queue_id}/search": {
+      "post": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Search Mapping Item",
+        "operationId": "search_mapping_item_admin_api_mapping_queue__queue_id__search_post",
+        "parameters": [
+          {
+            "name": "queue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Queue Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ManualSearchRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Search Mapping Item Admin Api Mapping Queue  Queue Id  Search Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/mapping/queue/{queue_id}/select": {
+      "post": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Select Mapping Candidate",
+        "operationId": "select_mapping_candidate_admin_api_mapping_queue__queue_id__select_post",
+        "parameters": [
+          {
+            "name": "queue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Queue Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SelectCandidateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Select Mapping Candidate Admin Api Mapping Queue  Queue Id  Select Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/mapping/queue/{queue_id}/approve": {
+      "post": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Approve Mapping Item",
+        "operationId": "approve_mapping_item_admin_api_mapping_queue__queue_id__approve_post",
+        "parameters": [
+          {
+            "name": "queue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Queue Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ApproveMappingRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Approve Mapping Item Admin Api Mapping Queue  Queue Id  Approve Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/mapping/queue/{queue_id}/reject": {
+      "post": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Reject Mapping Item",
+        "operationId": "reject_mapping_item_admin_api_mapping_queue__queue_id__reject_post",
+        "parameters": [
+          {
+            "name": "queue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Queue Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Reject Mapping Item Admin Api Mapping Queue  Queue Id  Reject Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/mapping/queue/{queue_id}": {
+      "delete": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Delete Mapping Item",
+        "operationId": "delete_mapping_item_admin_api_mapping_queue__queue_id__delete",
+        "parameters": [
+          {
+            "name": "queue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Queue Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Mapping Item Admin Api Mapping Queue  Queue Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/mapping/queue/clear": {
+      "post": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Clear Mapping Queue",
+        "operationId": "clear_mapping_queue_admin_api_mapping_queue_clear_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ClearQueueRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Clear Mapping Queue Admin Api Mapping Queue Clear Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -7457,6 +8116,45 @@
           "key"
         ],
         "title": "ApiKeyDto"
+      },
+      "ApproveMappingRequest": {
+        "properties": {
+          "merge_mode": {
+            "type": "string",
+            "enum": [
+              "fill_missing",
+              "overwrite"
+            ],
+            "title": "Merge Mode",
+            "default": "fill_missing"
+          },
+          "selected_fields": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selected Fields"
+          },
+          "apply_rules": {
+            "type": "boolean",
+            "title": "Apply Rules",
+            "default": true
+          },
+          "writeback": {
+            "type": "boolean",
+            "title": "Writeback",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "ApproveMappingRequest"
       },
       "AuthorDto": {
         "properties": {
@@ -7806,6 +8504,23 @@
         "type": "object",
         "title": "ClaimStatusDto"
       },
+      "ClearQueueRequest": {
+        "properties": {
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          }
+        },
+        "type": "object",
+        "title": "ClearQueueRequest"
+      },
       "ClientSettingDto": {
         "properties": {
           "value": {
@@ -7897,6 +8612,75 @@
           "name"
         ],
         "title": "CollectionDto"
+      },
+      "EnqueueMappingRequest": {
+        "properties": {
+          "target_type": {
+            "type": "string",
+            "enum": [
+              "series",
+              "book"
+            ],
+            "title": "Target Type",
+            "default": "series"
+          },
+          "library_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Library Id"
+          },
+          "target_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Ids"
+          },
+          "missing_only": {
+            "type": "boolean",
+            "title": "Missing Only",
+            "default": true
+          },
+          "providers": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Providers"
+          },
+          "include_rejected": {
+            "type": "boolean",
+            "title": "Include Rejected",
+            "default": false
+          },
+          "auto_start": {
+            "type": "boolean",
+            "title": "Auto Start",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "EnqueueMappingRequest"
       },
       "GrimmoryConnectionTestRequest": {
         "properties": {
@@ -8258,6 +9042,42 @@
           "name"
         ],
         "title": "LibraryDto"
+      },
+      "MangaBakaDownloadRequest": {
+        "properties": {
+          "force": {
+            "type": "boolean",
+            "title": "Force",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "MangaBakaDownloadRequest"
+      },
+      "ManualSearchRequest": {
+        "properties": {
+          "query": {
+            "type": "string",
+            "title": "Query",
+            "default": ""
+          },
+          "providers": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Providers"
+          }
+        },
+        "type": "object",
+        "title": "ManualSearchRequest"
       },
       "MediaDto": {
         "properties": {
@@ -9081,6 +9901,20 @@
         },
         "type": "object",
         "title": "ReadProgressUpdateDto"
+      },
+      "SelectCandidateRequest": {
+        "properties": {
+          "candidate_index": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Candidate Index"
+          }
+        },
+        "type": "object",
+        "required": [
+          "candidate_index"
+        ],
+        "title": "SelectCandidateRequest"
       },
       "SeriesDto": {
         "properties": {

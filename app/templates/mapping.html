@@ -1,0 +1,305 @@
+{% extends "base.html" %}
+
+{% block title %}Metadata Mapping - Grimmory Proxy Admin{% endblock %}
+
+{% block content %}
+<div style="max-width: 1280px; margin: 0 auto;">
+  <div style="margin-bottom: 1.5rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem;">
+    <div>
+      <h1 style="font-size: 1.5rem; font-weight: 800; color: var(--color-text-strong); display: flex; align-items: center; gap: 0.6rem;">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="11" cy="11" r="8"></circle>
+          <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          <path d="M11 8v6"></path>
+          <path d="M8 11h6"></path>
+        </svg>
+        <span>External Metadata Mapping</span>
+      </h1>
+      <p style="color: var(--color-text-muted); font-size: 0.875rem; margin-top: 0.25rem;">
+        Queue series or standalone books, fetch metadata from MangaBaka, J-Novel Club, BOOK☆WALKER, and Koakuma, preview Metadata Rules transformations, and approve writebacks to Grimmory.
+      </p>
+    </div>
+    <div style="display: flex; gap: 0.5rem; align-items: center;">
+      <a href="/metadata" class="btn btn-secondary btn-sm">Metadata Rules &amp; Taxonomy</a>
+    </div>
+  </div>
+
+  <!-- Notification Banner -->
+  <div id="mapping-banner" class="alert" style="display: none; margin-bottom: 1rem;"></div>
+
+  <!-- Top Cards: MangaBaka Local DB & Queue Builder / Worker -->
+  <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 1rem; margin-bottom: 1.25rem;">
+    <!-- MangaBaka Local Dump Card -->
+    <div class="panel-card" style="margin-bottom: 0;">
+      <div class="panel-header" style="margin-bottom: 0.75rem;">
+        <div>
+          <div class="panel-title">MangaBaka Local Database</div>
+          <div style="font-size: 0.78rem; color: var(--color-text-muted); margin-top: 0.15rem;">
+            Local SQLite v2 dump used for fast offline series lookup &amp; BOOK☆WALKER links
+          </div>
+        </div>
+        <span id="mb-status-badge" class="chip-pill {{ 'chip-pill-success' if mangabaka_status.installed else 'chip-pill-danger' }}">
+          {{ 'Installed' if mangabaka_status.installed else 'Not Downloaded' }}
+        </span>
+      </div>
+
+      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem 1rem; font-size: 0.82rem; margin-bottom: 0.85rem;">
+        <div>
+          <span style="color: var(--color-text-muted);">Dump Date / Version:</span>
+          <strong id="mb-version" style="color: var(--color-text-strong); margin-left: 0.3rem;">{{ mangabaka_status.dump_date or '—' }}</strong>
+        </div>
+        <div>
+          <span style="color: var(--color-text-muted);">Series Count:</span>
+          <strong id="mb-series-count" style="color: var(--color-text-strong); margin-left: 0.3rem;">{{ '{:,}'.format(mangabaka_status.series_count) if mangabaka_status.series_count else '—' }}</strong>
+        </div>
+        <div style="grid-column: 1 / -1; word-break: break-all;">
+          <span style="color: var(--color-text-muted);">DB Path:</span>
+          <code id="mb-db-path" style="font-size: 0.76rem; margin-left: 0.3rem;">{{ mangabaka_status.db_path }}</code>
+        </div>
+      </div>
+
+      <div id="mb-progress-box" style="display: {{ 'block' if mangabaka_status.is_downloading else 'none' }}; margin-bottom: 0.75rem;">
+        <div style="font-size: 0.78rem; color: var(--color-text-secondary); margin-bottom: 0.25rem;" id="mb-progress-msg">
+          {{ mangabaka_status.stage or 'idle' }}
+        </div>
+        <div class="metric-bar-track">
+          <div id="mb-progress-fill" class="metric-bar-fill" style="width: {{ mangabaka_status.progress_pct or 0 }}%;"></div>
+        </div>
+      </div>
+
+      <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;">
+        <button type="button" id="btn-mb-download" class="btn btn-primary btn-sm">Download / Check Update</button>
+        <button type="button" id="btn-mb-force" class="btn btn-secondary btn-sm">Force Re-download</button>
+      </div>
+    </div>
+
+    <!-- Queue Builder & Fetch Worker Card -->
+    <div class="panel-card" style="margin-bottom: 0;">
+      <div class="panel-header" style="margin-bottom: 0.75rem;">
+        <div>
+          <div class="panel-title">Queue Builder &amp; Fetch Worker</div>
+          <div id="worker-status-text" style="font-size: 0.78rem; color: var(--color-text-muted); margin-top: 0.15rem;">
+            {{ worker_status.current_item or 'Idle' }}
+          </div>
+        </div>
+        <span id="worker-status-badge" class="chip-pill {{ 'chip-pill-primary' if worker_status.is_running else '' }}">
+          {{ 'Running' if worker_status.is_running else 'Idle' }}
+        </span>
+      </div>
+
+      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.65rem; margin-bottom: 0.75rem;">
+        <div>
+          <label for="map-target-type" style="display: block; font-size: 0.75rem; color: var(--color-text-muted); margin-bottom: 0.2rem;">Target Scope</label>
+          <select id="map-target-type" class="form-control">
+            <option value="series">Series (spreads metadata to volumes)</option>
+            <option value="book">Individual Books / Volumes</option>
+          </select>
+        </div>
+        <div>
+          <label for="map-library-select" style="display: block; font-size: 0.75rem; color: var(--color-text-muted); margin-bottom: 0.2rem;">Library</label>
+          <select id="map-library-select" class="form-control">
+            <option value="">All Libraries</option>
+            {% for lib in libraries %}
+              <option value="{{ lib.id }}">{{ lib.name }}</option>
+            {% endfor %}
+          </select>
+        </div>
+      </div>
+
+      <div style="display: flex; gap: 0.85rem; flex-wrap: wrap; align-items: center; font-size: 0.8rem; margin-bottom: 0.65rem;">
+        <span style="color: var(--color-text-muted);">Providers:</span>
+        {% for prov in all_providers %}
+          <label style="display: inline-flex; align-items: center; gap: 0.3rem; cursor: pointer;">
+            <input type="checkbox" class="enqueue-provider-cb" value="{{ prov }}" {% if prov in default_providers %}checked{% endif %}>
+            <span>{{ 'MangaBaka' if prov == 'mangabaka' else ('J-Novel Club' if prov == 'jnovel' else ('BOOK☆WALKER' if prov == 'bookwalker' else 'Koakuma')) }}</span>
+          </label>
+        {% endfor %}
+        <a href="/settings#mapping-providers-settings" id="koakuma-key-pill" class="chip-pill {{ 'chip-pill-success' if koakuma_status.has_api_key else '' }}" style="text-decoration: none;" title="Configure Koakuma URL & API key in Settings">
+          {{ 'Koakuma key set' if koakuma_status.has_api_key else 'Koakuma: set API key in Settings for tags' }}
+        </a>
+      </div>
+
+      <div style="display: flex; gap: 1rem; flex-wrap: wrap; font-size: 0.8rem; margin-bottom: 0.85rem;">
+        <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
+          <input type="checkbox" id="map-missing-only" checked>
+          <span>Only items missing metadata</span>
+        </label>
+        <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
+          <input type="checkbox" id="map-include-rejected">
+          <span>Include rejected</span>
+        </label>
+        <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
+          <input type="checkbox" id="map-auto-start" checked>
+          <span>Auto-start fetch</span>
+        </label>
+      </div>
+
+      <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;">
+        <button type="button" id="btn-enqueue-items" class="btn btn-primary btn-sm">Enqueue Matching Items</button>
+        <button type="button" id="btn-worker-start" class="btn btn-secondary btn-sm">Start Worker</button>
+        <button type="button" id="btn-worker-stop" class="btn btn-secondary btn-sm">Stop Worker</button>
+        <button type="button" id="btn-clear-finished" class="btn btn-ghost btn-sm" title="Clear applied and rejected queue items">Clear Finished</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Status Filter Tabs -->
+  <div class="tab-bar" id="mapping-status-tabs" style="margin-bottom: 1rem; flex-wrap: wrap;">
+    <button type="button" class="tab-btn active" data-status="pending_review">
+      Ready for Review (<span id="count-pending_review">{{ counts.get('pending_review', 0) }}</span>)
+    </button>
+    <button type="button" class="tab-btn" data-status="pending_fetch">
+      Queued (<span id="count-pending_fetch">{{ (counts.get('pending_fetch', 0) or 0) + (counts.get('fetching', 0) or 0) }}</span>)
+    </button>
+    <button type="button" class="tab-btn" data-status="no_match">
+      No Match (<span id="count-no_match">{{ counts.get('no_match', 0) }}</span>)
+    </button>
+    <button type="button" class="tab-btn" data-status="applied">
+      Applied (<span id="count-applied">{{ counts.get('applied', 0) }}</span>)
+    </button>
+    <button type="button" class="tab-btn" data-status="rejected">
+      Rejected (<span id="count-rejected">{{ counts.get('rejected', 0) }}</span>)
+    </button>
+    <button type="button" class="tab-btn" data-status="error">
+      Errors (<span id="count-error">{{ counts.get('error', 0) }}</span>)
+    </button>
+    <button type="button" class="tab-btn" data-status="">
+      All (<span id="count-total">{{ counts.get('total', 0) }}</span>)
+    </button>
+  </div>
+
+  <!-- Two-Column Workspace -->
+  <div class="mapping-workspace">
+    <!-- Left Column: Queue List -->
+    <div class="panel-card" style="margin-bottom: 0; display: flex; flex-direction: column;">
+      <div class="panel-header" style="margin-bottom: 0.75rem;">
+        <div class="panel-title">Queue Items</div>
+        <span id="queue-total-label" style="font-size: 0.78rem; color: var(--color-text-muted);">0 items</span>
+      </div>
+      <div id="mapping-queue-list" class="mapping-queue-list"></div>
+      <div id="queue-pagination" style="display: flex; justify-content: space-between; align-items: center; margin-top: 0.75rem; font-size: 0.8rem;">
+        <button type="button" id="btn-page-prev" class="btn btn-secondary btn-sm">Prev</button>
+        <span id="queue-page-info" style="color: var(--color-text-muted);">Page 1</span>
+        <button type="button" id="btn-page-next" class="btn btn-secondary btn-sm">Next</button>
+      </div>
+    </div>
+
+    <!-- Right Column: Approval Inspector -->
+    <div class="panel-card" style="margin-bottom: 0;">
+      <div id="inspector-empty" style="padding: 3rem 1.5rem; text-align: center; color: var(--color-text-muted);">
+        Select an item from the queue on the left to review matched metadata, paste an override URL, preview Metadata Rules, and approve writeback.
+      </div>
+
+      <div id="inspector-body" style="display: none;">
+        <!-- Target Header -->
+        <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 1rem; padding-bottom: 0.75rem; border-bottom: 1px solid var(--color-border);">
+          <div>
+            <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+              <span id="insp-type-badge" class="chip-pill chip-pill-primary">SERIES</span>
+              <h2 id="insp-title" style="font-size: 1.15rem; font-weight: 700; color: var(--color-text-strong); margin: 0;">—</h2>
+            </div>
+            <div id="insp-subtitle" style="font-size: 0.8rem; color: var(--color-text-muted); margin-top: 0.3rem;"></div>
+          </div>
+          <div id="insp-source-link-wrap" style="font-size: 0.8rem;"></div>
+        </div>
+
+        <!-- Error message notice if any -->
+        <div id="insp-error-box" class="alert alert-danger" style="display: none; margin-bottom: 0.85rem;"></div>
+
+        <!-- Manual Search / Direct URL Override -->
+        <div style="margin-bottom: 1rem;">
+          <label for="insp-search-input" style="display: block; font-size: 0.78rem; color: var(--color-text-muted); margin-bottom: 0.3rem;">
+            Manual Title Search or Direct Provider URL (MangaBaka, J-Novel Club, BOOK☆WALKER, or Koakuma /g/...)
+          </label>
+          <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+            <input type="text" id="insp-search-input" class="form-control" style="flex: 1; min-width: 240px;" placeholder="Search title or paste bookwalker.com, j-novel.club, mangabaka.org, or koakuma /g/... URL">
+            <button type="button" id="btn-insp-search" class="btn btn-secondary btn-sm">Search / Fetch URL</button>
+          </div>
+        </div>
+
+        <!-- Candidate Switcher -->
+        <div style="margin-bottom: 1rem;">
+          <div style="font-size: 0.78rem; color: var(--color-text-muted); margin-bottom: 0.35rem;">Candidates</div>
+          <div id="insp-candidates" style="display: flex; gap: 0.45rem; flex-wrap: wrap;"></div>
+        </div>
+
+        <!-- Merge Mode, Rules Toggle & Field Selection -->
+        <div style="padding: 0.85rem; border-radius: var(--radius-md); background: rgba(255, 255, 255, 0.02); border: 1px solid var(--color-border); margin-bottom: 1rem;">
+          <div style="display: flex; gap: 1rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.65rem;">
+            <div style="display: flex; align-items: center; gap: 0.45rem;">
+              <label for="insp-merge-mode" style="font-size: 0.8rem; color: var(--color-text-muted);">Merge Mode:</label>
+              <select id="insp-merge-mode" class="form-control" style="width: auto;">
+                <option value="fill_missing">Fill missing fields only</option>
+                <option value="overwrite">Overwrite selected fields</option>
+              </select>
+            </div>
+            <label style="display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.82rem; cursor: pointer;">
+              <input type="checkbox" id="insp-apply-rules" checked>
+              <span>Apply active Metadata Rules before writeback</span>
+            </label>
+          </div>
+
+          <div style="font-size: 0.78rem; color: var(--color-text-muted); margin-bottom: 0.35rem;">Fields to Apply</div>
+          <div id="insp-fields-list" style="display: flex; gap: 0.75rem; flex-wrap: wrap; font-size: 0.8rem;">
+            {% for field in mapping_fields %}
+              <label style="display: inline-flex; align-items: center; gap: 0.3rem; cursor: pointer;">
+                <input type="checkbox" class="insp-field-cb" value="{{ field }}" checked>
+                <span>{{ field | replace('_', ' ') | title }}</span>
+              </label>
+            {% endfor %}
+          </div>
+        </div>
+
+        <!-- Preview Diff Header & Matched Rules -->
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem;">
+          <div style="font-size: 0.85rem; font-weight: 700; color: var(--color-text-strong);">
+            Approval Preview (Current vs. Post-Rules)
+          </div>
+          <div id="insp-preview-summary" style="font-size: 0.78rem; color: var(--color-text-muted);"></div>
+        </div>
+
+        <div class="table-responsive" style="margin-bottom: 1rem;">
+          <table class="data-table" style="width: 100%; border-collapse: collapse; font-size: 0.82rem;">
+            <thead>
+              <tr>
+                <th style="text-align: left; padding: 0.5rem 0.65rem; width: 140px;">Field</th>
+                <th style="text-align: left; padding: 0.5rem 0.65rem;">Current (Catalog)</th>
+                <th style="text-align: left; padding: 0.5rem 0.65rem;">Proposed (After Rules)</th>
+              </tr>
+            </thead>
+            <tbody id="insp-diff-tbody"></tbody>
+          </table>
+        </div>
+
+        <!-- Action Buttons -->
+        <div style="display: flex; gap: 0.55rem; flex-wrap: wrap; align-items: center; justify-content: space-between; padding-top: 0.75rem; border-top: 1px solid var(--color-border);">
+          <div style="display: flex; gap: 0.55rem; flex-wrap: wrap;">
+            <button type="button" id="btn-approve-writeback" class="btn btn-primary btn-sm">Approve &amp; Write Back to Grimmory</button>
+            <button type="button" id="btn-approve-local" class="btn btn-secondary btn-sm">Approve Locally Only</button>
+            <button type="button" id="btn-reject-item" class="btn btn-danger btn-sm">Reject</button>
+          </div>
+          <div style="display: flex; gap: 0.5rem;">
+            <button type="button" id="btn-skip-next" class="btn btn-ghost btn-sm">Skip / Next</button>
+            <button type="button" id="btn-delete-item" class="btn btn-danger-ghost btn-sm">Remove</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+window.INITIAL_MAPPING_STATE = {
+  counts: {{ counts | tojson }},
+  mangabaka_status: {{ mangabaka_status | tojson }},
+  koakuma_status: {{ koakuma_status | tojson }},
+  worker_status: {{ worker_status | tojson }},
+  all_providers: {{ all_providers | tojson }},
+  default_providers: {{ default_providers | tojson }},
+  mapping_fields: {{ mapping_fields | tojson }},
+};
+</script>
+<script src="/static/mapping.js?v={{ app_version }}"></script>
+{% endblock %}

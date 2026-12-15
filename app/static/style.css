@@ -924,3 +924,45 @@ code {
   transition: opacity 0.15s ease;
 }
 
+/* External Metadata Mapping Workspace */
+.mapping-workspace {
+  display: grid;
+  grid-template-columns: minmax(280px, 340px) minmax(0, 1fr);
+  gap: 1rem;
+  align-items: start;
+}
+
+@media (max-width: 960px) {
+  .mapping-workspace {
+    grid-template-columns: 1fr;
+  }
+}
+
+.mapping-queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  max-height: 680px;
+  overflow-y: auto;
+  padding-right: 0.25rem;
+}
+
+.mapping-queue-item {
+  padding: 0.7rem 0.85rem;
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--color-border);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.mapping-queue-item:hover {
+  border-color: var(--color-primary);
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.mapping-queue-item.active {
+  border-color: var(--color-primary);
+  background: rgba(99, 102, 241, 0.12);
+}
+

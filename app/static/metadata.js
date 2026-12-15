@@ -177,6 +177,7 @@ const CONDITION_FIELD_OPTIONS = [
   ["genre", "Genre"],
   ["mood", "Mood"],
   ["publisher", "Publisher"],
+  ["language", "Language"],
   ["author", "Author"],
   ["description", "Description"],
 ];
@@ -790,6 +791,7 @@ async function runPreview() {
         ["Genres", diff.before.genres || [], diff.after.genres || []],
         ["Moods", diff.before.moods || [], diff.after.moods || []],
         ["Publisher", diff.before.publisher ? [diff.before.publisher] : [], diff.after.publisher ? [diff.after.publisher] : []],
+        ["Language", diff.before.language ? [diff.before.language] : [], diff.after.language ? [diff.after.language] : []],
         ["Age Rating", diff.before.age_rating !== null && diff.before.age_rating !== undefined ? [String(diff.before.age_rating)] : [], diff.after.age_rating !== null && diff.after.age_rating !== undefined ? [String(diff.after.age_rating)] : []],
         ["Content Rating", diff.before.content_rating ? [diff.before.content_rating] : [], diff.after.content_rating ? [diff.after.content_rating] : []],
       ];
@@ -935,6 +937,8 @@ async function refreshSummary() {
     document.getElementById("kpi-moods").textContent = (s.moods_count || 0).toLocaleString();
     const kpiPub = document.getElementById("kpi-publishers");
     if (kpiPub) kpiPub.textContent = (s.publishers_count || 0).toLocaleString();
+    const kpiLang = document.getElementById("kpi-languages");
+    if (kpiLang) kpiLang.textContent = (s.languages_count || 0).toLocaleString();
     document.getElementById("kpi-rules").textContent = `${s.rules_enabled || 0} / ${s.rules_total || 0}`;
     document.getElementById("kpi-rated").textContent = (s.rated_series_count || 0).toLocaleString();
     if (data.config) {

@@ -162,6 +162,13 @@ CREATE TABLE IF NOT EXISTS publishers (
     PRIMARY KEY (library_id, name)
 );
 
+CREATE TABLE IF NOT EXISTS languages (
+    library_id INTEGER NOT NULL DEFAULT 1,
+    name TEXT NOT NULL,
+    count INTEGER DEFAULT 1,
+    PRIMARY KEY (library_id, name)
+);
+
 CREATE TABLE IF NOT EXISTS book_authors (
     book_id INTEGER NOT NULL,
     library_id INTEGER NOT NULL,
@@ -196,6 +203,14 @@ CREATE TABLE IF NOT EXISTS book_moods (
 );
 
 CREATE TABLE IF NOT EXISTS book_publishers (
+    book_id INTEGER NOT NULL,
+    library_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (book_id, name),
+    FOREIGN KEY (book_id) REFERENCES books (id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS book_languages (
     book_id INTEGER NOT NULL,
     library_id INTEGER NOT NULL,
     name TEXT NOT NULL,
@@ -299,6 +314,7 @@ CREATE INDEX IF NOT EXISTS idx_tags_name ON tags(name);
 CREATE INDEX IF NOT EXISTS idx_genres_name ON genres(name);
 CREATE INDEX IF NOT EXISTS idx_moods_name ON moods(name);
 CREATE INDEX IF NOT EXISTS idx_publishers_name ON publishers(name);
+CREATE INDEX IF NOT EXISTS idx_languages_name ON languages(name);
 CREATE INDEX IF NOT EXISTS idx_book_authors_name ON book_authors(name);
 CREATE INDEX IF NOT EXISTS idx_book_authors_lib_name ON book_authors(library_id, name);
 CREATE INDEX IF NOT EXISTS idx_book_tags_name ON book_tags(name);
@@ -309,8 +325,36 @@ CREATE INDEX IF NOT EXISTS idx_book_moods_name ON book_moods(name);
 CREATE INDEX IF NOT EXISTS idx_book_moods_lib_name ON book_moods(library_id, name);
 CREATE INDEX IF NOT EXISTS idx_book_publishers_name ON book_publishers(name);
 CREATE INDEX IF NOT EXISTS idx_book_publishers_lib_name ON book_publishers(library_id, name);
+CREATE INDEX IF NOT EXISTS idx_book_languages_name ON book_languages(name);
+CREATE INDEX IF NOT EXISTS idx_book_languages_lib_name ON book_languages(library_id, name);
 CREATE INDEX IF NOT EXISTS idx_metadata_rules_position ON metadata_rules(position ASC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
+
+CREATE TABLE IF NOT EXISTS metadata_mapping_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    library_id INTEGER NOT NULL DEFAULT 1,
+    target_name TEXT NOT NULL,
+    series_name TEXT,
+    volume_number REAL,
+    status TEXT NOT NULL DEFAULT 'pending_fetch',
+    providers_json TEXT,
+    candidates_json TEXT,
+    selected_provider TEXT,
+    selected_external_id TEXT,
+    selected_url TEXT,
+    confidence REAL DEFAULT 0.0,
+    proposed_metadata_json TEXT,
+    merge_mode TEXT NOT NULL DEFAULT 'fill_missing',
+    selected_fields_json TEXT,
+    error_message TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(target_type, target_id)
+);
+CREATE INDEX IF NOT EXISTS idx_mapping_queue_status ON metadata_mapping_queue(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mapping_queue_target ON metadata_mapping_queue(target_type, target_id);
 """
 
 
@@ -657,9 +701,21 @@ class Database:
                         has_books_cur = await db.execute("SELECT 1 FROM books WHERE deleted = 0 LIMIT 1")
                         if await has_books_cur.fetchone():
                             await self._rebuild_taxonomy_tables_conn(db, from_books_raw=True)
+                            taxonomy_rebuilt = True
                     await db.execute("INSERT OR REPLACE INTO sync_state (key, value) VALUES ('publishers_table_backfilled_v1', 'true')")
             except Exception as e:
                 logger.debug(f"Publishers taxonomy table backfill: {e}")
+            try:
+                chk_lang = await db.execute("SELECT 1 FROM sync_state WHERE key = 'languages_table_backfilled_v1'")
+                if not await chk_lang.fetchone():
+                    if not taxonomy_rebuilt:
+                        has_books_cur = await db.execute("SELECT 1 FROM books WHERE deleted = 0 LIMIT 1")
+                        if await has_books_cur.fetchone():
+                            await self._rebuild_taxonomy_tables_conn(db, from_books_raw=True)
+                            taxonomy_rebuilt = True
+                    await db.execute("INSERT OR REPLACE INTO sync_state (key, value) VALUES ('languages_table_backfilled_v1', 'true')")
+            except Exception as e:
+                logger.debug(f"Languages taxonomy table backfill: {e}")
             try:
                 chk_rel = await db.execute("SELECT 1 FROM sync_state WHERE key = 'series_release_date_backfilled_v1'")
                 if not await chk_rel.fetchone():
@@ -1377,6 +1433,7 @@ class Database:
             extract_age_rating,
             extract_authors_data,
             extract_genres,
+            extract_language,
             extract_moods,
             extract_publisher,
             extract_tags,
@@ -1394,6 +1451,7 @@ class Database:
             book_genre_rows = []
             book_mood_rows = []
             book_publisher_rows = []
+            book_language_rows = []
 
             for b in chunk:
                 b_raw = b.get("raw_json")
@@ -1457,6 +1515,8 @@ class Database:
                         book_mood_rows.append((bid, lib_id, m))
                     if pub := extract_publisher(b_data):
                         book_publisher_rows.append((bid, lib_id, pub))
+                    if lang := extract_language(b_data):
+                        book_language_rows.append((bid, lib_id, lang))
 
             async def _op(
                 db,
@@ -1468,6 +1528,7 @@ class Database:
                 bg_rows=book_genre_rows,
                 bm_rows=book_mood_rows,
                 bp_rows=book_publisher_rows,
+                bl_rows=book_language_rows,
             ):
                 await db.executemany(
                     """
@@ -1494,7 +1555,7 @@ class Database:
                 )
                 if b_ids:
                     ph = ",".join("?" for _ in b_ids)
-                    for tbl in ("book_authors", "book_tags", "book_genres", "book_moods", "book_publishers"):
+                    for tbl in ("book_authors", "book_tags", "book_genres", "book_moods", "book_publishers", "book_languages"):
                         await db.execute(f"DELETE FROM {tbl} WHERE book_id IN ({ph})", b_ids)
                 if ba_rows:
                     await db.executemany(
@@ -1520,6 +1581,11 @@ class Database:
                     await db.executemany(
                         "INSERT OR IGNORE INTO book_publishers (book_id, library_id, name) VALUES (?, ?, ?)",
                         bp_rows,
+                    )
+                if bl_rows:
+                    await db.executemany(
+                        "INSERT OR IGNORE INTO book_languages (book_id, library_id, name) VALUES (?, ?, ?)",
+                        bl_rows,
                     )
                 if a_rows:
                     try:
@@ -2939,6 +3005,7 @@ class Database:
             with_genres = int(await _scalar("SELECT COUNT(DISTINCT bg.book_id) FROM book_genres bg JOIN books b ON b.id = bg.book_id AND b.deleted = 0") or 0)
             with_moods = int(await _scalar("SELECT COUNT(DISTINCT bm.book_id) FROM book_moods bm JOIN books b ON b.id = bm.book_id AND b.deleted = 0") or 0)
             with_publisher = int(await _scalar("SELECT COUNT(DISTINCT bp.book_id) FROM book_publishers bp JOIN books b ON b.id = bp.book_id AND b.deleted = 0") or 0)
+            with_language = int(await _scalar("SELECT COUNT(DISTINCT bl.book_id) FROM book_languages bl JOIN books b ON b.id = bl.book_id AND b.deleted = 0") or 0)
             with_age_rating = int(await _scalar("SELECT COUNT(*) FROM books WHERE deleted = 0 AND age_rating IS NOT NULL") or 0)
             with_pages = int(base.get("books_with_pages") or 0)
 
@@ -2949,6 +3016,7 @@ class Database:
                 {"key": "with_genres", "label": "Genres", "count": with_genres, "pct": _pct(with_genres)},
                 {"key": "with_moods", "label": "Moods", "count": with_moods, "pct": _pct(with_moods)},
                 {"key": "with_publisher", "label": "Publishers", "count": with_publisher, "pct": _pct(with_publisher)},
+                {"key": "with_language", "label": "Languages", "count": with_language, "pct": _pct(with_language)},
                 {"key": "with_age_rating", "label": "Age Ratings", "count": with_age_rating, "pct": _pct(with_age_rating)},
             ]
 
@@ -2975,7 +3043,7 @@ class Database:
 
             # Top 10 taxonomy items per category
             top_taxonomy: Dict[str, List[Dict[str, Any]]] = {}
-            for tbl in ("genres", "tags", "authors", "moods", "publishers"):
+            for tbl in ("genres", "tags", "authors", "moods", "publishers", "languages"):
                 t_rows = await (await db.execute(
                     f"""
                     SELECT name, SUM(count) AS total_count
@@ -3752,13 +3820,14 @@ class Database:
             from app.services.mapper import (
                 extract_authors_data,
                 extract_genres,
+                extract_language,
                 extract_moods,
                 extract_publisher,
                 extract_tags,
                 parse_raw_json,
             )
 
-            for tbl in ("book_authors", "book_tags", "book_genres", "book_moods", "book_publishers"):
+            for tbl in ("book_authors", "book_tags", "book_genres", "book_moods", "book_publishers", "book_languages"):
                 await db.execute(f"DELETE FROM {tbl}")
 
             cursor = await db.execute("SELECT id, library_id, raw_json FROM books WHERE deleted = 0")
@@ -3771,6 +3840,7 @@ class Database:
                 bg_rows = []
                 bm_rows = []
                 bp_rows = []
+                bl_rows = []
                 for bid, lib_id, raw_str in rows:
                     lib = lib_id or 1
                     b_data = parse_raw_json(raw_str)
@@ -3790,6 +3860,8 @@ class Database:
                         bm_rows.append((bid, lib, m))
                     if pub := extract_publisher(b_data):
                         bp_rows.append((bid, lib, pub))
+                    if lang := extract_language(b_data):
+                        bl_rows.append((bid, lib, lang))
                 if ba_rows:
                     await db.executemany(
                         "INSERT OR IGNORE INTO book_authors (book_id, library_id, name, role) VALUES (?, ?, ?, ?)",
@@ -3815,8 +3887,13 @@ class Database:
                         "INSERT OR IGNORE INTO book_publishers (book_id, library_id, name) VALUES (?, ?, ?)",
                         bp_rows,
                     )
+                if bl_rows:
+                    await db.executemany(
+                        "INSERT OR IGNORE INTO book_languages (book_id, library_id, name) VALUES (?, ?, ?)",
+                        bl_rows,
+                    )
         else:
-            for tbl in ("book_authors", "book_tags", "book_genres", "book_moods", "book_publishers"):
+            for tbl in ("book_authors", "book_tags", "book_genres", "book_moods", "book_publishers", "book_languages"):
                 await db.execute(
                     f"DELETE FROM {tbl} WHERE book_id NOT IN (SELECT id FROM books WHERE deleted = 0)"
                 )
@@ -3836,6 +3913,7 @@ class Database:
             ("book_genres", "genres"),
             ("book_moods", "moods"),
             ("book_publishers", "publishers"),
+            ("book_languages", "languages"),
         ):
             await db.execute(f"DELETE FROM {sum_tbl}")
             await db.execute(
@@ -3868,6 +3946,7 @@ class Database:
             "genre": ("genres", False),
             "mood": ("moods", False),
             "publisher": ("publishers", False),
+            "language": ("languages", False),
         }
         if kind not in table_map:
             raise ValueError(f"Unsupported taxonomy kind: {kind}")
@@ -3921,6 +4000,7 @@ class Database:
             "genre": "genres",
             "mood": "moods",
             "publisher": "publishers",
+            "language": "languages",
         }
         if kind not in table_map:
             raise ValueError(f"Unsupported taxonomy kind: {kind}")
@@ -3953,6 +4033,7 @@ class Database:
                 "genres_count": await _scalar("SELECT COUNT(DISTINCT LOWER(name)) FROM genres"),
                 "moods_count": await _scalar("SELECT COUNT(DISTINCT LOWER(name)) FROM moods"),
                 "publishers_count": await _scalar("SELECT COUNT(DISTINCT LOWER(name)) FROM publishers"),
+                "languages_count": await _scalar("SELECT COUNT(DISTINCT LOWER(name)) FROM languages"),
                 "rated_series_count": await _scalar(
                     "SELECT COUNT(*) FROM series WHERE COALESCE(age_rating, CAST(json_extract(raw_json, '$.ageRating') AS INTEGER)) IS NOT NULL"
                 ),
@@ -4277,3 +4358,329 @@ class Database:
             )
 
         await self._execute_write_with_retry(_op, "update_book_upstream_raw_json")
+
+    async def get_active_books_by_series_for_rules(self, series_id: str) -> List[Dict[str, Any]]:
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                """
+                SELECT b.id, b.series_id, b.library_id, b.name, b.number, b.raw_json, b.upstream_raw_json, b.age_rating,
+                       s.raw_json AS series_raw_json, s.age_rating AS series_age_rating
+                FROM books b
+                LEFT JOIN series s ON s.id = b.series_id
+                WHERE b.deleted = 0 AND b.series_id = ?
+                ORDER BY b.number ASC, b.id ASC
+                """,
+                (series_id,),
+            )
+            return [dict(r) for r in await cursor.fetchall()]
+
+    async def get_active_book_by_id_for_rules(self, book_id: int) -> Optional[Dict[str, Any]]:
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                """
+                SELECT b.id, b.series_id, b.library_id, b.name, b.number, b.raw_json, b.upstream_raw_json, b.age_rating,
+                       s.raw_json AS series_raw_json, s.age_rating AS series_age_rating
+                FROM books b
+                LEFT JOIN series s ON s.id = b.series_id
+                WHERE b.deleted = 0 AND b.id = ?
+                """,
+                (book_id,),
+            )
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+    async def get_series_for_mapping_enqueue(
+        self,
+        library_id: Optional[int] = None,
+        target_ids: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses = ["EXISTS (SELECT 1 FROM books b WHERE b.series_id = s.id AND b.deleted = 0)"]
+        params: List[Any] = []
+        if library_id is not None:
+            clauses.append("s.library_id = ?")
+            params.append(library_id)
+        if target_ids:
+            ph = ",".join("?" for _ in target_ids)
+            clauses.append(f"s.id IN ({ph})")
+            params.extend(str(t) for t in target_ids)
+        query = f"SELECT s.id, s.library_id, s.name, s.raw_json, s.books_count FROM series s WHERE {' AND '.join(clauses)} ORDER BY s.name ASC"
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(query, params)
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def get_books_for_mapping_enqueue(
+        self,
+        library_id: Optional[int] = None,
+        target_ids: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses = ["b.deleted = 0"]
+        params: List[Any] = []
+        if library_id is not None:
+            clauses.append("b.library_id = ?")
+            params.append(library_id)
+        if target_ids:
+            int_ids = [int(t) for t in target_ids if str(t).isdigit()]
+            if not int_ids:
+                return []
+            ph = ",".join("?" for _ in int_ids)
+            clauses.append(f"b.id IN ({ph})")
+            params.extend(int_ids)
+        query = f"""
+            SELECT b.id, b.series_id, b.library_id, b.name, b.number, b.raw_json, s.name AS series_name
+            FROM books b
+            LEFT JOIN series s ON s.id = b.series_id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY s.name ASC, b.number ASC, b.id ASC
+        """
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(query, params)
+            return [dict(r) for r in await cur.fetchall()]
+
+    @staticmethod
+    def _row_to_mapping_item(row: aiosqlite.Row) -> Dict[str, Any]:
+        d = dict(row)
+        for jcol, out_key, default in (
+            ("providers_json", "providers", []),
+            ("candidates_json", "candidates", []),
+            ("proposed_metadata_json", "proposed_metadata", None),
+            ("selected_fields_json", "selected_fields", None),
+        ):
+            raw_v = d.pop(jcol, None)
+            if raw_v:
+                try:
+                    d[out_key] = json.loads(raw_v)
+                except Exception:
+                    d[out_key] = default
+            else:
+                d[out_key] = default
+        return d
+
+    async def enqueue_mapping_items(
+        self,
+        items: List[Dict[str, Any]],
+        include_rejected: bool = False,
+    ) -> Dict[str, int]:
+        queued = 0
+        skipped = 0
+        if not items:
+            return {"queued": 0, "skipped": 0}
+
+        async def _op(db):
+            nonlocal queued, skipped
+            for item in items:
+                ttype = str(item["target_type"])
+                tid = str(item["target_id"])
+                cur = await db.execute(
+                    "SELECT id, status FROM metadata_mapping_queue WHERE target_type = ? AND target_id = ?",
+                    (ttype, tid),
+                )
+                existing = await cur.fetchone()
+                prov_json = json.dumps(item.get("providers") or [])
+                if existing:
+                    ex_id, ex_status = int(existing[0]), str(existing[1])
+                    if ex_status in ("pending_fetch", "fetching", "pending_review"):
+                        skipped += 1
+                        continue
+                    if ex_status == "rejected" and not include_rejected:
+                        skipped += 1
+                        continue
+                    await db.execute(
+                        """
+                        UPDATE metadata_mapping_queue
+                        SET library_id = ?, target_name = ?, series_name = ?, volume_number = ?,
+                            status = 'pending_fetch', providers_json = ?, error_message = NULL,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE id = ?
+                        """,
+                        (
+                            int(item.get("library_id") or 1),
+                            item["target_name"],
+                            item.get("series_name"),
+                            item.get("volume_number"),
+                            prov_json,
+                            ex_id,
+                        ),
+                    )
+                    queued += 1
+                else:
+                    await db.execute(
+                        """
+                        INSERT INTO metadata_mapping_queue (
+                            target_type, target_id, library_id, target_name, series_name, volume_number,
+                            status, providers_json
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, 'pending_fetch', ?)
+                        """,
+                        (
+                            ttype,
+                            tid,
+                            int(item.get("library_id") or 1),
+                            item["target_name"],
+                            item.get("series_name"),
+                            item.get("volume_number"),
+                            prov_json,
+                        ),
+                    )
+                    queued += 1
+
+        await self._execute_write_with_retry(_op, "enqueue_mapping_items")
+        return {"queued": queued, "skipped": skipped}
+
+    async def get_mapping_queue(
+        self,
+        status: Optional[str] = None,
+        target_type: Optional[str] = None,
+        library_id: Optional[int] = None,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if target_type:
+            clauses.append("target_type = ?")
+            params.append(target_type)
+        if library_id is not None:
+            clauses.append("library_id = ?")
+            params.append(library_id)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            c_cur = await db.execute(f"SELECT COUNT(*) FROM metadata_mapping_queue {where_sql}", params)
+            c_row = await c_cur.fetchone()
+            total = int(c_row[0]) if c_row else 0
+
+            d_cur = await db.execute(
+                f"""
+                SELECT * FROM metadata_mapping_queue
+                {where_sql}
+                ORDER BY updated_at DESC, id DESC
+                LIMIT ? OFFSET ?
+                """,
+                params + [limit, offset],
+            )
+            rows = await d_cur.fetchall()
+            return [self._row_to_mapping_item(r) for r in rows], total
+
+    async def get_mapping_queue_counts(self) -> Dict[str, int]:
+        counts = {
+            "pending_fetch": 0,
+            "fetching": 0,
+            "pending_review": 0,
+            "no_match": 0,
+            "applied": 0,
+            "rejected": 0,
+            "error": 0,
+            "total": 0,
+        }
+        async with self.get_db() as db:
+            cur = await db.execute("SELECT status, COUNT(*) FROM metadata_mapping_queue GROUP BY status")
+            for st, cnt in await cur.fetchall():
+                key = str(st or "")
+                val = int(cnt or 0)
+                if key in counts:
+                    counts[key] = val
+                counts["total"] += val
+        return counts
+
+    async def get_mapping_queue_item(self, queue_id: int) -> Optional[Dict[str, Any]]:
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute("SELECT * FROM metadata_mapping_queue WHERE id = ?", (queue_id,))
+            row = await cur.fetchone()
+            return self._row_to_mapping_item(row) if row else None
+
+    async def get_next_pending_mapping_item(self) -> Optional[Dict[str, Any]]:
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM metadata_mapping_queue WHERE status = 'pending_fetch' ORDER BY id ASC LIMIT 1"
+            )
+            row = await cur.fetchone()
+            return self._row_to_mapping_item(row) if row else None
+
+    async def update_mapping_queue_item(self, queue_id: int, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        updated: Optional[Dict[str, Any]] = None
+        scalar_keys = (
+            "target_name", "series_name", "volume_number", "status", "selected_provider",
+            "selected_external_id", "selected_url", "confidence", "merge_mode", "error_message",
+        )
+        json_map = {
+            "providers": "providers_json",
+            "candidates": "candidates_json",
+            "proposed_metadata": "proposed_metadata_json",
+            "selected_fields": "selected_fields_json",
+        }
+
+        async def _op(db):
+            nonlocal updated
+            set_clauses: List[str] = []
+            params: List[Any] = []
+            for k in scalar_keys:
+                if k in updates:
+                    set_clauses.append(f"{k} = ?")
+                    params.append(updates[k])
+            for k, col in json_map.items():
+                if k in updates:
+                    val = updates[k]
+                    set_clauses.append(f"{col} = ?")
+                    params.append(json.dumps(val) if val is not None else None)
+            if set_clauses:
+                set_clauses.append("updated_at = CURRENT_TIMESTAMP")
+                params.append(queue_id)
+                await db.execute(
+                    f"UPDATE metadata_mapping_queue SET {', '.join(set_clauses)} WHERE id = ?",
+                    params,
+                )
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute("SELECT * FROM metadata_mapping_queue WHERE id = ?", (queue_id,))
+            row = await cur.fetchone()
+            updated = self._row_to_mapping_item(row) if row else None
+
+        await self._execute_write_with_retry(_op, "update_mapping_queue_item")
+        return updated
+
+    async def delete_mapping_queue_item(self, queue_id: int) -> bool:
+        deleted = False
+
+        async def _op(db):
+            nonlocal deleted
+            cur = await db.execute("DELETE FROM metadata_mapping_queue WHERE id = ?", (queue_id,))
+            deleted = (cur.rowcount or 0) > 0
+
+        await self._execute_write_with_retry(_op, "delete_mapping_queue_item")
+        return deleted
+
+    async def clear_mapping_queue(self, status: Optional[str] = None) -> int:
+        cleared = 0
+
+        async def _op(db):
+            nonlocal cleared
+            if status:
+                cur = await db.execute("DELETE FROM metadata_mapping_queue WHERE status = ?", (status,))
+            else:
+                cur = await db.execute("DELETE FROM metadata_mapping_queue")
+            cleared = cur.rowcount or 0
+
+        await self._execute_write_with_retry(_op, "clear_mapping_queue")
+        return cleared
+
+    async def reset_stale_fetching_mapping_items(self) -> int:
+        reset_cnt = 0
+
+        async def _op(db):
+            nonlocal reset_cnt
+            cur = await db.execute(
+                "UPDATE metadata_mapping_queue SET status = 'pending_fetch', updated_at = CURRENT_TIMESTAMP WHERE status = 'fetching'"
+            )
+            reset_cnt = cur.rowcount or 0
+
+        await self._execute_write_with_retry(_op, "reset_stale_fetching_mapping_items")
+        return reset_cnt

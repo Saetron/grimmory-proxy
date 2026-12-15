@@ -41,6 +41,9 @@ CONFIG_FIELDS: List[str] = [
     "metadata_rules_enabled",
     "metadata_rules_writeback_enabled",
     "metadata_rules_interval_minutes",
+    "mangabaka_db_path",
+    "koakuma_url",
+    "koakuma_api_key",
 ]
 
 
@@ -66,7 +69,7 @@ def _cast_setting_value(field_name: str, value: Any, current_val: Any) -> Any:
             return current_val
     if isinstance(current_val, str):
         val_str = str(value)
-        if field_name in ("grimmory_url", "grimmory_public_url"):
+        if field_name in ("grimmory_url", "grimmory_public_url", "koakuma_url"):
             val_str = val_str.rstrip("/")
         return val_str
     return value
@@ -162,6 +165,18 @@ class Settings(BaseSettings):
     metadata_rules_interval_minutes: int = Field(
         default=0,
         description="Interval in minutes for automatic periodic execution of metadata rules (0 to disable)",
+    )
+    mangabaka_db_path: str = Field(
+        default="./data/mangabaka.sqlite",
+        description="Path to local MangaBaka v2 SQLite dump",
+    )
+    koakuma_url: str = Field(
+        default="https://koakuma.si",
+        description="Base URL of Koakuma instance (without trailing slash)",
+    )
+    koakuma_api_key: str = Field(
+        default="",
+        description="Optional Koakuma personal API key (Bearer token with read scope; required by Koakuma to return gallery tags)",
     )
 
     # Storage and paths
@@ -344,8 +359,8 @@ class Settings(BaseSettings):
         if updates:
             for k, v in updates.items():
                 if k in CONFIG_FIELDS:
-                    if k == "sync_password" and (v is None or v == ""):
-                        continue  # Keep existing password if blank
+                    if k in ("sync_password", "koakuma_api_key") and (v is None or v == ""):
+                        continue  # Keep existing secret if blank
                     curr_val = getattr(self, k, None)
                     casted = _cast_setting_value(k, v, curr_val)
                     setattr(self, k, casted)
@@ -373,7 +388,7 @@ class Settings(BaseSettings):
             return self.grimmory_public_url.rstrip("/")
         return self.grimmory_url.rstrip("/")
 
-    @field_validator("grimmory_url", "grimmory_public_url")
+    @field_validator("grimmory_url", "grimmory_public_url", "koakuma_url")
     @classmethod
     def strip_trailing_slash(cls, v: str) -> str:
         return v.rstrip("/") if v else ""

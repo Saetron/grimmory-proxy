@@ -26,7 +26,7 @@
 | `SYNC_CONCURRENCY` | `6` | Concurrency limit for background series/book page inspection. |
 | `SYNC_INCLUDE_AUDIOBOOKS` | `false` | Whether to include audiobook files during catalog sync (`false` skips audiobooks in Komga libraries). |
 | `METADATA_RULES_ENABLED` | `true` | Apply configured metadata rules automatically during catalog sync. |
-| `METADATA_RULES_WRITEBACK_ENABLED` | `false` | When enabled, write rule-modified authors, tags, genres (categories), moods, publishers, descriptions, and age/content ratings back to Grimmory. |
+| `METADATA_RULES_WRITEBACK_ENABLED` | `false` | When enabled, write rule-modified authors, tags, genres (categories), moods, publishers, languages, descriptions, and age/content ratings back to Grimmory. |
 | `METADATA_RULES_INTERVAL_MINUTES` | `0` | Interval in minutes for automatic periodic execution of enabled metadata rules (`0` to disable). |
 | `NOVEL_CHARS_PER_PAGE` | `1024` | Number of uncompressed characters per page for novels (Calibre ADE standard: 1024). |
 | `IMAGE_COMPRESSION_ENABLED` | `false` | Whether to transcode and compress reader page images on the fly. |
@@ -43,6 +43,9 @@
 | `CORS_ALLOW_ORIGINS` | `*` | Comma-separated browser origins allowed by CORS. With `*` credentialed (cookie) cross-origin requests are disabled; list explicit origins to enable them. |
 | `COOKIE_SECURE` | `false` | Set the `Secure` flag on the admin session cookie (enable when served over HTTPS). |
 | `DATABASE_PATH` | `/app/data/bridge.db` | Path to persistent SQLite cache database. |
+| `MANGABAKA_DB_PATH` | `./data/mangabaka.sqlite` | Path to the downloaded local MangaBaka v2 SQLite database used for offline series metadata lookups. |
+| `KOAKUMA_URL` | `https://koakuma.si` | Base URL of the Koakuma instance (without trailing slash) used by the Koakuma metadata provider. |
+| `KOAKUMA_API_KEY` | *(empty)* | Optional Koakuma personal API key (`read` scope) sent as `Authorization: Bearer ...`; required by Koakuma for API responses to include gallery tags. |
 | `CONFIG_PATH` | `/app/data/config.json` | Path to persistent configuration file. |
 | `THUMBNAILS_DIR` | `/app/data/thumbnails` | Path to disk cache for cover thumbnails. |
 | `PORT` | `8080` | Port the proxy listens on inside the container. |

@@ -72,6 +72,7 @@ def get_admin_metadata_router(
                 "genres_count": 0,
                 "moods_count": 0,
                 "publishers_count": 0,
+                "languages_count": 0,
                 "rated_series_count": 0,
                 "rated_books_count": 0,
                 "rules_total": 0,
@@ -167,8 +168,8 @@ def get_admin_metadata_router(
         size: int = Query(50, ge=1, le=200),
     ) -> Dict[str, Any]:
         await require_admin_session(request)
-        if kind not in ("author", "tag", "genre", "mood", "publisher"):
-            raise HTTPException(status_code=400, detail="kind must be one of: author, tag, genre, mood, publisher")
+        if kind not in ("author", "tag", "genre", "mood", "publisher", "language"):
+            raise HTTPException(status_code=400, detail="kind must be one of: author, tag, genre, mood, publisher, language")
         if sort not in ("count_desc", "name_asc"):
             sort = "count_desc"
         items, total = await db.get_taxonomy_items(
@@ -194,8 +195,8 @@ def get_admin_metadata_router(
         library_id: Optional[int] = Query(None),
     ) -> Dict[str, Any]:
         await require_admin_session(request)
-        if kind not in ("author", "tag", "genre", "mood", "publisher"):
-            raise HTTPException(status_code=400, detail="kind must be one of: author, tag, genre, mood, publisher")
+        if kind not in ("author", "tag", "genre", "mood", "publisher", "language"):
+            raise HTTPException(status_code=400, detail="kind must be one of: author, tag, genre, mood, publisher, language")
         items = await db.get_all_taxonomy_counts(kind=kind, library_id=library_id)
         groups = find_taxonomy_duplicates(items, kind=kind)
         return {

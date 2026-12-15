@@ -1,0 +1,910 @@
+import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import httpx
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from app.clients.grimmory import grimmory_client
+from app.config import settings
+from app.database import Database
+from app.main import app, db as app_db, metadata_mapping_service
+from app.models.internal import UserSession
+from app.services.auth import AuthService
+from app.services.mapper import extract_language
+from app.services.metadata_providers.bookwalker import BookWalkerProvider
+from app.services.metadata_providers.jnovel import JNovelClubProvider
+from app.services.metadata_providers.mangabaka import MangaBakaDumpManager, MangaBakaProvider
+from app.services.metadata_rules import (
+    _reaggregate_series_payload,
+    build_grimmory_writeback_payload,
+    evaluate_book_rules,
+    validate_rule_payload,
+)
+
+
+def _admin_session(user_id: int = 9901, token: str = "tok_mapping_admin") -> UserSession:
+    return UserSession(
+        user_id=user_id,
+        username="mapping_admin",
+        token=token,
+        is_admin=True,
+        assigned_library_ids=[],
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+
+
+def _create_mock_mangabaka_db(db_path: Path) -> None:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE series (
+                id INTEGER PRIMARY KEY,
+                type TEXT,
+                status TEXT,
+                content_rating TEXT,
+                original_language TEXT,
+                published_start_date TEXT,
+                authors TEXT,
+                artists TEXT,
+                description TEXT,
+                canonical_url TEXT
+            );
+            CREATE TABLE series_titles (
+                series_id INTEGER,
+                language TEXT,
+                traits TEXT,
+                title TEXT,
+                is_primary INTEGER,
+                position INTEGER
+            );
+            CREATE TABLE tags (
+                id INTEGER PRIMARY KEY,
+                name TEXT,
+                is_genre INTEGER
+            );
+            CREATE TABLE series_tags (
+                series_id INTEGER,
+                tag_id INTEGER,
+                is_spoiler INTEGER,
+                position INTEGER
+            );
+            CREATE TABLE publishers (
+                id INTEGER PRIMARY KEY,
+                name TEXT
+            );
+            CREATE TABLE series_publishers (
+                series_id INTEGER,
+                publisher_id INTEGER,
+                language TEXT,
+                position INTEGER
+            );
+            CREATE TABLE series_links (
+                series_id INTEGER,
+                url TEXT,
+                name TEXT,
+                position INTEGER
+            );
+            CREATE TABLE series_merged (
+                id INTEGER PRIMARY KEY,
+                merged_with INTEGER
+            );
+            """
+        )
+
+        conn.execute(
+            """
+            INSERT INTO series VALUES (
+                101, 'novel', 'releasing', 'suggestive', 'ja', '2022-05-01T00:00:00Z',
+                '["Umikaze Minamino"]', '["Kaduho"]',
+                '<p>A reincarnated martial artist takes on a cursed noblewoman role.</p>',
+                'https://mangabaka.org/series/101'
+            )
+            """
+        )
+        conn.executemany(
+            "INSERT INTO series_titles VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (101, "en", "[]", "Nia Liston: The Merciless Maiden", 1, 0),
+                (101, "ja-Latn", "[]", "Kyoran Reijo Nia Liston", 0, 1),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO tags VALUES (?, ?, ?)",
+            [
+                (1, "Fantasy", 1),
+                (2, "Action", 1),
+                (3, "Isekai", 0),
+                (4, "Reincarnation", 0),
+                (5, "Final Boss Secret", 0),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO series_tags VALUES (?, ?, ?, ?)",
+            [
+                (101, 1, 0, 0),
+                (101, 2, 0, 1),
+                (101, 3, 0, 2),
+                (101, 4, 0, 3),
+                (101, 5, 1, 4),  # Spoiler tag must be filtered out
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO publishers VALUES (?, ?)",
+            [
+                (10, "Hobby Japan"),
+                (11, "J-Novel Club"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO series_publishers VALUES (?, ?, ?, ?)",
+            [
+                (101, 10, "ja", 0),
+                (101, 11, "en", 1),
+            ],
+        )
+        conn.execute(
+            "INSERT INTO series_links VALUES (?, ?, ?, ?)",
+            (101, "https://bookwalker.com/series/30TVF0GJSM1G/nia-liston-the-merciless-maiden", "BookWalker", 0),
+        )
+        conn.execute("INSERT INTO series_merged VALUES (?, ?)", (999, 101))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_language_taxonomy_rules_sync_and_writeback(tmp_path):
+    assert extract_language({"metadata": {"language": "jpn"}}) == "jpn"
+    assert extract_language({"language": "EN"}) == "EN"
+    assert extract_language({"metadata": {"language": "  "}}) == ""
+
+    test_db = Database(db_path=str(tmp_path / "lang_test.db"))
+    await test_db.connect()
+    try:
+        await test_db.upsert_libraries([{"id": 1, "name": "Light Novels", "paths": [{"path": "/ln"}]}])
+        await test_db.upsert_series_batch([
+            {
+                "id": "500-epub",
+                "library_id": 1,
+                "name": "Lang Series",
+                "slug": "lang-series",
+                "raw_json": json.dumps({"id": "500-epub", "name": "Lang Series", "metadata": {"title": "Lang Series"}}),
+            }
+        ])
+        await test_db.upsert_books_batch([
+            {
+                "id": 5001,
+                "series_id": "500-epub",
+                "library_id": 1,
+                "name": "Lang Book 1",
+                "number": 1.0,
+                "raw_json": json.dumps({"id": 5001, "metadata": {"title": "Lang Book 1", "language": "jpn", "tags": ["light novel"]}}),
+            },
+            {
+                "id": 5002,
+                "series_id": "500-epub",
+                "library_id": 1,
+                "name": "Lang Book 2",
+                "number": 2.0,
+                "raw_json": json.dumps({"id": 5002, "metadata": {"title": "Lang Book 2", "language": "English"}}),
+            },
+            {
+                "id": 5003,
+                "series_id": "500-epub",
+                "library_id": 1,
+                "name": "Lang Book 3",
+                "number": 3.0,
+                "raw_json": json.dumps({"id": 5003, "metadata": {"title": "Lang Book 3", "language": "jpn"}}),
+            },
+        ])
+        await test_db.rebuild_taxonomy_tables(from_books_raw=False)
+
+        items, total = await test_db.get_taxonomy_items("language")
+        assert total == 2
+        by_name = {item["name"]: item["count"] for item in items}
+        assert by_name["jpn"] == 2
+        assert by_name["English"] == 1
+
+        summary = await test_db.get_taxonomy_summary()
+        assert summary["languages_count"] == 2
+
+        stats = await test_db.get_detailed_stats()
+        lang_comp = next(c for c in stats["metadata_completeness"] if c["key"] == "with_language")
+        assert lang_comp["count"] == 3
+        assert len(stats["top_taxonomy"]["languages"]) == 2
+    finally:
+        pass
+
+    # Rules + series aggregation + writeback payload for language
+    rules = [
+        validate_rule_payload({
+            "name": "Normalize jpn",
+            "source_field": "language",
+            "match_type": "case_insensitive",
+            "match_pattern": "jpn",
+            "action": "alias",
+            "target_value": "Japanese",
+        }),
+        validate_rule_payload({
+            "name": "Drop invalid lang",
+            "source_field": "language",
+            "match_type": "exact",
+            "match_pattern": "xx",
+            "action": "remove",
+        }),
+    ]
+    res_jp = evaluate_book_rules(
+        {"id": 1, "metadata": {"title": "A", "language": "jpn"}},
+        library_id=1,
+        rules=rules,
+    )
+    assert res_jp["changed"] is True
+    assert res_jp["after"]["language"] == "Japanese"
+    wb_meta, wb_clear = build_grimmory_writeback_payload(res_jp["transformed_raw"], res_jp["before"], res_jp["after"])
+    assert wb_meta["language"] == "Japanese"
+    assert "language" not in wb_clear
+
+    res_clear = evaluate_book_rules(
+        {"id": 2, "metadata": {"title": "B", "language": "xx"}},
+        library_id=1,
+        rules=rules,
+    )
+    assert res_clear["after"]["language"] == ""
+    wb_meta2, wb_clear2 = build_grimmory_writeback_payload(res_clear["transformed_raw"], res_clear["before"], res_clear["after"])
+    assert wb_clear2.get("language") is True
+    assert wb_meta2.get("language") == ""
+
+    s_json, _ = _reaggregate_series_payload("{}", [res_jp["transformed_raw"], {"metadata": {"language": "en"}}])
+    s_parsed = json.loads(s_json)
+    assert s_parsed["language"] == "Japanese"
+
+    # Admin API check for ?kind=language
+    await app_db.connect()
+    AuthService.cache_session(_admin_session())
+    admin_headers = {"Authorization": "Bearer tok_mapping_admin"}
+    await app_db.upsert_libraries([{"id": 91, "name": "LangApiLib", "paths": [{"path": "/langapi"}]}])
+    await app_db.upsert_series_batch([{"id": "910-epub", "library_id": 91, "name": "LangApiSeries", "slug": "lang-api-series", "raw_json": "{}"}])
+    await app_db.upsert_books_batch([
+        {"id": 9101, "series_id": "910-epub", "library_id": 91, "name": "B1", "number": 1.0, "raw_json": json.dumps({"id": 9101, "metadata": {"language": "English"}})},
+        {"id": 9102, "series_id": "910-epub", "library_id": 91, "name": "B2", "number": 2.0, "raw_json": json.dumps({"id": 9102, "metadata": {"language": "english"}})},
+    ])
+    await app_db.rebuild_taxonomy_tables(from_books_raw=False)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            t_resp = await client.get("/admin/api/metadata/taxonomy?kind=language&library_id=91", headers=admin_headers)
+            assert t_resp.status_code == 200
+            d_resp = await client.get("/admin/api/metadata/duplicates?kind=language&library_id=91", headers=admin_headers)
+            assert d_resp.status_code == 200
+            assert d_resp.json()["total_groups"] == 1
+    finally:
+        async with app_db.write_db() as wdb:
+            await wdb.execute("DELETE FROM books WHERE id IN (9101, 9102)")
+            await wdb.execute("DELETE FROM series WHERE id = '910-epub'")
+            await wdb.execute("DELETE FROM libraries WHERE id = 91")
+            await wdb.commit()
+
+
+@pytest.mark.asyncio
+async def test_mangabaka_local_sqlite_provider(tmp_path):
+    mb_db = tmp_path / "mangabaka.sqlite"
+    _create_mock_mangabaka_db(mb_db)
+    Path(f"{mb_db}.meta.json").write_text(
+        json.dumps({"dump_date": "2026-12-14", "series_count": 1, "sha256": "abc"}),
+        encoding="utf-8",
+    )
+
+    mgr = MangaBakaDumpManager(db_path=str(mb_db))
+    st = mgr.get_status()
+    assert st["installed"] is True
+    assert st["dump_date"] == "2026-12-14"
+    assert st["series_count"] == 1
+
+    provider = MangaBakaProvider(dump_manager=mgr)
+    results = await provider.search("Nia Liston: The Merciless Maiden Vol. 1")
+    assert len(results) == 1
+    cand = results[0]
+    assert cand.external_id == "101"
+    assert cand.title == "Nia Liston: The Merciless Maiden"
+    assert cand.publisher == "J-Novel Club"
+    assert cand.language == "ja"
+    assert cand.content_rating == "TEEN"
+    assert "Light Novel" in cand.genres and "Fantasy" in cand.genres and "Action" in cand.genres
+    assert "Isekai" in cand.tags and "Reincarnation" in cand.tags
+    assert "Final Boss Secret" not in cand.tags  # Spoiler excluded
+    assert "Umikaze Minamino" in cand.authors and "Kaduho" in cand.authors
+
+    # Merged URL lookup resolves cleanly to series 101
+    merged_cand = await provider.fetch_by_url("https://mangabaka.org/series/999")
+    assert merged_cand is not None
+    assert merged_cand.external_id == "101"
+
+    bw_links = await provider.find_bookwalker_links("Nia Liston")
+    assert bw_links and "bookwalker.com/series/30TVF0GJSM1G" in bw_links[0][0]
+
+
+@pytest.mark.asyncio
+async def test_jnovel_and_bookwalker_providers():
+    # 1. J-Novel Club MockTransport
+    def jn_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params.get("format") == "json"
+        if request.url.path == "/app/v2/series":
+            return httpx.Response(
+                200,
+                json={
+                    "series": [
+                        {
+                            "id": "jn-series-1",
+                            "slug": "putting-a-price-on-world-peace",
+                            "title": "Putting a Price on World Peace",
+                            "originalTitle": "Sekai Heiwa no Nedan",
+                            "type": "NOVEL",
+                            "description": "<p>Economics meets dragon diplomacy.</p>",
+                            "tags": ["Fantasy", "Economics", "Adventure"],
+                            "matureContent": False,
+                            "publishing": "2026-01-15T00:00:00Z",
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/app/v2/series/putting-a-price-on-world-peace":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "jn-series-1",
+                    "slug": "putting-a-price-on-world-peace",
+                    "title": "Putting a Price on World Peace",
+                    "type": "NOVEL",
+                    "description": "<p>Economics meets dragon diplomacy.</p>",
+                    "tags": ["Fantasy", "Economics", "Adventure"],
+                },
+            )
+        if request.url.path == "/app/v2/series/putting-a-price-on-world-peace/volumes":
+            return httpx.Response(
+                200,
+                json={
+                    "volumes": [
+                        {
+                            "id": "vol-1",
+                            "number": 1,
+                            "title": "Putting a Price on World Peace Volume 1",
+                            "shortTitle": "Volume 1",
+                            "label": "J-Novel Heart",
+                            "isbn": "9781718399999",
+                            "publishing": "2026-02-01T00:00:00Z",
+                            "creators": [
+                                {"name": "Aoi Sato", "role": "AUTHOR"},
+                                {"name": "Neko Artist", "role": "ILLUSTRATOR"},
+                            ],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(base_url="https://labs.j-novel.club", transport=httpx.MockTransport(jn_handler)) as jn_http:
+        jn_prov = JNovelClubProvider(http_client=jn_http, min_request_interval=0.0)
+        searched = await jn_prov.search("Putting a Price on World Peace", target_type="book", volume_number=1)
+        assert len(searched) == 1
+        assert searched[0].publisher == "J-Novel Heart"
+        assert searched[0].authors == ["Aoi Sato"]
+        assert "Light Novel" in searched[0].genres
+        assert "Economics" in searched[0].tags
+
+        fetched = await jn_prov.fetch_by_url("https://j-novel.club/series/putting-a-price-on-world-peace")
+        assert fetched is not None
+        assert fetched.url == "https://j-novel.club/series/putting-a-price-on-world-peace"
+        assert fetched.language == "en"
+
+    # 2. BookWalker MockTransport (Volume + Series enrichment + Cloudflare 403 block)
+    vol_html = """
+    <html>
+      <head>
+        <script type="application/ld+json">
+        {
+          "@type": ["Book", "Product"],
+          "name": "Nia Liston: The Merciless Maiden Volume 1",
+          "description": "Volume 1 synopsis.",
+          "inLanguage": "en",
+          "isbn": "9781718351111",
+          "datePublished": "2023-08-22T00:00:00Z",
+          "brand": {"name": "J-Novel Club"},
+          "author": [{"name": "Umikaze Minamino"}]
+        }
+        </script>
+        <script type="application/ld+json">
+        {"@type": "BreadcrumbList", "itemListElement": [{"name": "Novels"}]}
+        </script>
+      </head>
+      <body>
+        <a href="/series/30TVF0GJSM1G/nia-liston-the-merciless-maiden">Nia Liston Series</a>
+        <a href="/browse?filter.contributor=Umikaze+Minamino">Umikaze Minamino</a>
+        <a href="/browse?filter.publisher=J-Novel+Club">J-Novel Club</a>
+        <a href="/browse?filter.tags.include=Martial+Arts">Martial Arts</a>
+      </body>
+    </html>
+    """
+    series_html = """
+    <html>
+      <head>
+        <title>Nia Liston: The Merciless Maiden | BOOK☆WALKER</title>
+        <meta name="description" content="Series overview for Nia Liston." />
+      </head>
+      <body>
+        <a href="/volume/23D2B0KW0X50/nia-liston-the-merciless-maiden-volume-1">Volume 1</a>
+        <a href="/browse?filter.tags.include=Isekai">Isekai</a>
+        <a href="/browse?filter.tags.include=Strong+Female+Lead">Strong Female Lead</a>
+      </body>
+    </html>
+    """
+
+    def bw_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if "cf-blocked" in path:
+            return httpx.Response(403, headers={"cf-mitigated": "challenge"}, text="Just a moment... cf-turnstile")
+        if path.startswith("/volume/23D2B0KW0X50"):
+            return httpx.Response(200, text=vol_html)
+        if path.startswith("/series/30TVF0GJSM1G"):
+            return httpx.Response(200, text=series_html)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(base_url="https://bookwalker.com", transport=httpx.MockTransport(bw_handler)) as bw_http:
+        bw_prov = BookWalkerProvider(http_client=bw_http, min_request_interval=0.0)
+        bw_vol = await bw_prov.fetch_by_url("https://bookwalker.com/volume/23D2B0KW0X50/nia-liston-the-merciless-maiden-volume-1")
+        assert bw_vol is not None
+        assert "Light Novel" in bw_vol.genres
+        assert "Martial Arts" in bw_vol.tags
+        assert "Isekai" in bw_vol.tags
+        assert bw_vol.publisher == "J-Novel Club"
+
+        bw_series = await bw_prov.fetch_by_url("https://bookwalker.com/series/30TVF0GJSM1G/nia-liston-the-merciless-maiden?tab=volumes")
+        assert bw_series is not None
+        assert "Strong Female Lead" in bw_series.tags
+        assert bw_series.authors == ["Umikaze Minamino"]
+
+        with pytest.raises(RuntimeError, match="anti-bot challenge"):
+            await bw_prov.fetch_by_url("https://bookwalker.com/volume/ABC999/cf-blocked")
+
+
+@pytest.mark.asyncio
+async def test_mapping_queue_series_spread_rules_and_writeback(tmp_path, monkeypatch):
+    # Ensure UI assets contain no unsafe inline handlers
+    html_text = Path("app/templates/mapping.html").read_text(encoding="utf-8")
+    js_text = Path("app/static/mapping.js").read_text(encoding="utf-8")
+    assert "onclick=" not in html_text.lower()
+    assert "onclick=" not in js_text.lower()
+
+    mb_db = tmp_path / "mb_queue.sqlite"
+    _create_mock_mangabaka_db(mb_db)
+    monkeypatch.setattr(settings, "mangabaka_db_path", str(mb_db))
+    monkeypatch.setattr(metadata_mapping_service.mangabaka_manager, "db_path", str(mb_db))
+
+    await app_db.connect()
+    AuthService.cache_session(_admin_session())
+    admin_headers = {"Authorization": "Bearer tok_mapping_admin"}
+
+    # Seed library, 2-volume series with missing metadata, and a rule that transforms fetched tag
+    await app_db.upsert_libraries([{"id": 92, "name": "MappingTestLib", "paths": [{"path": "/maplib"}]}])
+    await app_db.upsert_series_batch([
+        {
+            "id": "920-epub",
+            "library_id": 92,
+            "name": "Nia Liston: The Merciless Maiden",
+            "slug": "nia-liston-the-merciless-maiden",
+            "raw_json": json.dumps({"id": "920-epub", "name": "Nia Liston: The Merciless Maiden", "metadata": {"title": "Nia Liston: The Merciless Maiden"}}),
+        }
+    ])
+    await app_db.upsert_books_batch([
+        {
+            "id": 9201,
+            "series_id": "920-epub",
+            "library_id": 92,
+            "name": "Nia Liston Vol 1",
+            "number": 1.0,
+            "raw_json": json.dumps({"id": 9201, "metadata": {"title": "Nia Liston Vol 1"}}),
+        },
+        {
+            "id": 9202,
+            "series_id": "920-epub",
+            "library_id": 92,
+            "name": "Nia Liston Vol 2",
+            "number": 2.0,
+            "raw_json": json.dumps({"id": 9202, "metadata": {"title": "Nia Liston Vol 2"}}),
+        },
+    ])
+
+    rule_row = await app_db.create_metadata_rule(
+        validate_rule_payload({
+            "name": "Isekai -> Adventurous Mood",
+            "enabled": True,
+            "source_field": "tag",
+            "match_type": "case_insensitive",
+            "match_pattern": "isekai",
+            "action": "add_to",
+            "target_field": "mood",
+            "target_value": "Adventurous",
+        })
+    )
+
+    wb_calls = []
+
+    async def fake_update_book_metadata(book_id, metadata, token=None, clear_flags=None):
+        wb_calls.append({"book_id": book_id, "metadata": metadata, "clear_flags": clear_flags})
+        return {"id": book_id, "metadata": metadata}
+
+    monkeypatch.setattr(grimmory_client, "update_book_metadata", fake_update_book_metadata)
+
+    queue_id = None
+    extra_qid = None
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # Auth check on HTML page
+            anon_html = await client.get("/mapping", follow_redirects=False)
+            assert anon_html.status_code == 302
+
+            auth_html = await client.get("/mapping", headers=admin_headers)
+            assert auth_html.status_code == 200
+            assert "btn-enqueue-items" in auth_html.text
+            assert "btn-approve-writeback" in auth_html.text
+
+            # Enqueue series
+            enq_res = await client.post(
+                "/admin/api/mapping/enqueue",
+                json={
+                    "target_type": "series",
+                    "library_id": 92,
+                    "missing_only": True,
+                    "providers": ["mangabaka"],
+                    "auto_start": False,
+                },
+                headers=admin_headers,
+            )
+            assert enq_res.status_code == 200
+            assert enq_res.json()["queued"] == 1
+
+            q_res = await client.get("/admin/api/mapping/queue?status=pending_fetch&library_id=92", headers=admin_headers)
+            assert q_res.status_code == 200
+            items = q_res.json()["items"]
+            assert len(items) == 1
+            queue_id = items[0]["id"]
+
+            # Search using local MangaBaka DB
+            s_res = await client.post(
+                f"/admin/api/mapping/queue/{queue_id}/search",
+                json={"query": "Nia Liston", "providers": ["mangabaka"]},
+                headers=admin_headers,
+            )
+            assert s_res.status_code == 200
+            searched_item = s_res.json()["item"]
+            assert searched_item["status"] == "pending_review"
+            assert searched_item["selected_provider"] == "mangabaka"
+
+            # Select candidate explicitly
+            sel_res = await client.post(
+                f"/admin/api/mapping/queue/{queue_id}/select",
+                json={"candidate_index": 0},
+                headers=admin_headers,
+            )
+            assert sel_res.status_code == 200
+
+            # Preview approval -> should show spread across 2 volumes AND active Metadata Rule applied!
+            prev_res = await client.get(
+                f"/admin/api/mapping/queue/{queue_id}/preview?merge_mode=fill_missing&apply_rules=true",
+                headers=admin_headers,
+            )
+            assert prev_res.status_code == 200
+            prev = prev_res.json()
+            assert prev["affected_books_count"] == 2
+            assert rule_row["id"] in prev["matched_rule_ids"]
+            assert "Adventurous" in prev["after"]["moods"]
+            assert prev["after"]["language"] == "ja"
+            assert prev["after"]["publisher"] == "J-Novel Club"
+
+            # Approve & Write Back -> spreads metadata to both volumes in SQLite & Grimmory
+            app_res = await client.post(
+                f"/admin/api/mapping/queue/{queue_id}/approve",
+                json={"merge_mode": "fill_missing", "apply_rules": True, "writeback": True},
+                headers=admin_headers,
+            )
+            assert app_res.status_code == 200
+            app_data = app_res.json()
+            assert app_data["status"] == "applied"
+            assert app_data["affected_books"] == 2
+            assert app_data["written_back_books"] == 2
+            assert {c["book_id"] for c in wb_calls} == {9201, 9202}
+
+            for bid in (9201, 9202):
+                book = await app_db.get_active_book_by_id_for_rules(bid)
+                assert book is not None
+                b_raw = json.loads(book["raw_json"])
+                assert "Adventurous" in b_raw["metadata"]["moods"]
+                assert b_raw["metadata"]["publisher"] == "J-Novel Club"
+                assert b_raw["metadata"]["language"] == "ja"
+
+            # Reject & Delete & Clear workflow on a book queue item
+            enq_book = await client.post(
+                "/admin/api/mapping/enqueue",
+                json={"target_type": "book", "target_ids": ["9201"], "missing_only": False, "auto_start": False},
+                headers=admin_headers,
+            )
+            assert enq_book.status_code == 200
+            qb = await client.get("/admin/api/mapping/queue?status=pending_fetch&target_type=book&library_id=92", headers=admin_headers)
+            extra_qid = qb.json()["items"][0]["id"]
+
+            rej_res = await client.post(f"/admin/api/mapping/queue/{extra_qid}/reject", headers=admin_headers)
+            assert rej_res.status_code == 200
+            assert rej_res.json()["item"]["status"] == "rejected"
+
+            clr_res = await client.post("/admin/api/mapping/queue/clear", json={"status": "rejected"}, headers=admin_headers)
+            assert clr_res.status_code == 200
+            assert clr_res.json()["removed"] >= 1
+            extra_qid = None
+
+            del_res = await client.delete(f"/admin/api/mapping/queue/{queue_id}", headers=admin_headers)
+            assert del_res.status_code == 200
+            queue_id = None
+    finally:
+        if queue_id is not None:
+            await app_db.delete_mapping_queue_item(queue_id)
+        if extra_qid is not None:
+            await app_db.delete_mapping_queue_item(extra_qid)
+        await app_db.delete_metadata_rule(rule_row["id"])
+        async with app_db.write_db() as wdb:
+            await wdb.execute("DELETE FROM books WHERE id IN (9201, 9202)")
+            await wdb.execute("DELETE FROM series WHERE id = '920-epub'")
+            await wdb.execute("DELETE FROM libraries WHERE id = 92")
+            await wdb.commit()
+
+
+@pytest.mark.asyncio
+async def test_koakuma_provider_search_fetch_tags_and_errors(tmp_path, monkeypatch):
+    from app.services.metadata_providers.koakuma import KoakumaProvider
+
+    captured_requests = []
+
+    def koa_handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        assert request.headers.get("accept") == "application/vnd.api+json"
+        path = request.url.path
+
+        if path == "/api/v1/galleries":
+            q_val = request.url.params.get("filter[q]") or ""
+            # Colon/bracket sanitization ensures search filter stays valid
+            assert ":" not in q_val
+            return httpx.Response(
+                200,
+                json={
+                    "jsonapi": {"version": "1.1"},
+                    "data": [
+                        {
+                            "type": "galleries",
+                            "id": "7",
+                            "attributes": {
+                                "title": "Sweet Home Garden",
+                                "url": "/g/7",
+                                "cover": None,
+                                "category": {"slug": "manga", "name": "Manga", "url": "/categories/manga"},
+                                "partition": {"slug": "main", "name": "Main"},
+                                "language": {"code": "jp", "name": "Japanese"},
+                                "pages": 32,
+                                "expunged": False,
+                                "published_at": "2026-11-20T09:14:00Z",
+                            },
+                            "relationships": {
+                                "tags": {
+                                    "data": [
+                                        {"type": "tags", "id": "1"},
+                                        {"type": "tags", "id": "2"},
+                                        {"type": "tags", "id": "3"},
+                                        {"type": "tags", "id": "4"},
+                                        {"type": "tags", "id": "5"},
+                                    ]
+                                }
+                            },
+                        },
+                        {
+                            "type": "galleries",
+                            "id": "99",
+                            "attributes": {
+                                "title": "Sweet Home Garden Expunged",
+                                "url": "/g/99",
+                                "cover": None,
+                                "category": {"slug": "manga", "name": "Manga", "url": "/categories/manga"},
+                                "partition": {"slug": "main", "name": "Main"},
+                                "language": {"code": "en", "name": "English"},
+                                "pages": 12,
+                                "expunged": True,
+                                "published_at": "2026-10-01T00:00:00Z",
+                            },
+                        },
+                    ],
+                    "included": [
+                        {"type": "tags", "id": "1", "attributes": {"name": "sato_aoi", "namespace": "artist", "url": "/tags/1"}},
+                        {"type": "tags", "id": "2", "attributes": {"name": "studio_beta", "namespace": "group", "url": "/tags/2"}},
+                        {"type": "tags", "id": "3", "attributes": {"name": "stockings", "namespace": "female", "url": "/tags/3"}},
+                        {"type": "tags", "id": "4", "attributes": {"name": "glasses", "namespace": "male", "url": "/tags/4"}},
+                        {"type": "tags", "id": "5", "attributes": {"name": "original", "namespace": "parody", "url": "/tags/5"}},
+                    ],
+                },
+            )
+
+        if path == "/api/v1/galleries/8":
+            return httpx.Response(301, headers={"Location": "https://koakuma.si/api/v1/galleries/7"})
+
+        if path == "/api/v1/galleries/7":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonapi": {"version": "1.1"},
+                    "data": {
+                        "type": "galleries",
+                        "id": "7",
+                        "attributes": {
+                            "title": "Sweet Home Garden",
+                            "url": "/g/7",
+                            "cover": None,
+                            "category": {"slug": "non-h", "name": "Non-H", "url": "/categories/non-h"},
+                            "partition": {"slug": "main", "name": "Main"},
+                            "language": {"code": "en", "name": "English"},
+                            "pages": 32,
+                            "expunged": False,
+                            "published_at": "2026-11-20T09:14:00Z",
+                        },
+                        "relationships": {"tags": {"data": [{"type": "tags", "id": "3"}]}},
+                    },
+                    "included": [
+                        {"type": "tags", "id": "3", "attributes": {"name": "stockings", "namespace": "female", "url": "/tags/3"}}
+                    ],
+                },
+            )
+
+        if path == "/api/v1/galleries/404":
+            return httpx.Response(404, json={"errors": [{"status": "404", "detail": "Not found"}]})
+        if path == "/api/v1/galleries/401":
+            return httpx.Response(401, json={"errors": [{"status": "401", "detail": "Invalid key"}]})
+        if path == "/api/v1/galleries/403-human":
+            return httpx.Response(
+                403,
+                json={"errors": [{"status": "403", "detail": "Human check required", "links": {"type": "/api/v1/problems/human-check"}}]},
+            )
+        if path == "/api/v1/galleries/403-age":
+            return httpx.Response(
+                403,
+                json={"errors": [{"status": "403", "detail": "Confirm 18+", "links": {"type": "https://koakuma.si/api/v1/problems/age-gate"}}]},
+            )
+        if path == "/api/v1/galleries/429":
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "12"},
+                json={"errors": [{"status": "429", "detail": "Too many requests", "meta": {"retry": 12}}]},
+            )
+        if path == "/api/v1/galleries/503":
+            return httpx.Response(503, headers={"Retry-After": "60"}, json={"errors": [{"status": "503", "detail": "Maintenance"}]})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(follow_redirects=True, transport=httpx.MockTransport(koa_handler)) as koa_http:
+        prov = KoakumaProvider(
+            base_url="https://koakuma.si",
+            api_key="koa_secret_key",
+            http_client=koa_http,
+            min_request_interval=0.0,
+            min_search_interval=0.0,
+        )
+
+        # URL matching (standard, shorthand, and custom KOAKUMA_URL)
+        assert prov.supports_url("https://koakuma.si/g/7")
+        assert prov.supports_url("https://koakuma.si/api/v1/galleries/7")
+        assert prov.supports_url("koakuma:7")
+        assert not prov.supports_url("https://bookwalker.com/volume/ABC/xyz")
+
+        # Search query with colon triggers sanitized search and filters out expunged gallery
+        found = await prov.search("Sweet Home: Garden Vol. 1")
+        assert len(found) == 1
+        assert captured_requests[-1].headers.get("authorization") == "Bearer koa_secret_key"
+        c = found[0]
+        assert c.provider == "koakuma"
+        assert c.external_id == "7"
+        assert c.authors == ["sato_aoi", "studio_beta"]
+        assert c.tags == ["stockings", "glasses", "original"]
+        assert c.genres == ["Manga"]
+        assert c.language == "ja"
+        assert c.content_rating == "EXPLICIT"
+        assert c.age_rating == 18
+        assert c.published_date == "2026-11-20"
+        assert c.url == "https://koakuma.si/g/7"
+
+        # 301 merged gallery redirect + non-h leaves rating unset
+        fetched_merged = await prov.fetch_by_url("koakuma:8")
+        assert fetched_merged is not None
+        assert fetched_merged.external_id == "7"
+        assert fetched_merged.genres == ["Non-H"]
+        assert fetched_merged.content_rating is None
+        assert fetched_merged.age_rating is None
+
+        # Error states
+        assert await prov.fetch_by_url("koakuma:404") is None
+        with pytest.raises(RuntimeError, match="HTTP 401"):
+            await prov.fetch_by_url("koakuma:401")
+        with pytest.raises(RuntimeError, match="human-check"):
+            await prov.fetch_by_url("koakuma:403-human")
+        with pytest.raises(RuntimeError, match="age-gate"):
+            await prov.fetch_by_url("koakuma:403-age")
+        with pytest.raises(RuntimeError, match="Retry after 12s"):
+            await prov.fetch_by_url("koakuma:429")
+        with pytest.raises(RuntimeError, match="maintenance"):
+            await prov.fetch_by_url("koakuma:503")
+
+        # End-to-end queue search by pasted Koakuma URL + custom KOAKUMA_URL
+        monkeypatch.setattr(settings, "koakuma_url", "https://mirror.example.org")
+        monkeypatch.setattr(settings, "koakuma_api_key", "koa_secret_key")
+        monkeypatch.setattr(settings, "config_path", str(tmp_path / "test_config.json"))
+        saved = settings.save_config_file({"koakuma_url": "https://mirror.example.org/", "koakuma_api_key": ""})
+        assert saved["koakuma_url"] == "https://mirror.example.org"
+        assert saved["koakuma_api_key"] == "koa_secret_key"
+
+        assert metadata_mapping_service.koakuma_provider.supports_url("https://mirror.example.org/g/7")
+
+        await app_db.connect()
+        AuthService.cache_session(_admin_session())
+        admin_headers = {"Authorization": "Bearer tok_mapping_admin"}
+        await app_db.upsert_libraries([{"id": 93, "name": "KoakumaLib", "paths": [{"path": "/koalib"}]}])
+        await app_db.upsert_series_batch([
+            {
+                "id": "930-cbz",
+                "library_id": 93,
+                "name": "Sweet Home Garden",
+                "slug": "sweet-home-garden",
+                "raw_json": json.dumps({"id": "930-cbz", "name": "Sweet Home Garden", "metadata": {"title": "Sweet Home Garden"}}),
+            }
+        ])
+        await app_db.upsert_books_batch([
+            {
+                "id": 9301,
+                "series_id": "930-cbz",
+                "library_id": 93,
+                "name": "Sweet Home Garden",
+                "number": 1.0,
+                "raw_json": json.dumps({"id": 9301, "metadata": {"title": "Sweet Home Garden"}}),
+            }
+        ])
+
+        monkeypatch.setattr(metadata_mapping_service.koakuma_provider, "_client", koa_http)
+        monkeypatch.setattr(metadata_mapping_service.koakuma_provider, "_min_interval", 0.0)
+        qid = None
+        try:
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                enq = await client.post(
+                    "/admin/api/mapping/enqueue",
+                    json={"target_type": "book", "library_id": 93, "target_ids": ["9301"], "missing_only": False, "auto_start": False},
+                    headers=admin_headers,
+                )
+                assert enq.status_code == 200
+                qlist = await client.get("/admin/api/mapping/queue?library_id=93", headers=admin_headers)
+                qid = qlist.json()["items"][0]["id"]
+
+                # Paste custom-domain Koakuma URL directly into search
+                sres = await client.post(
+                    f"/admin/api/mapping/queue/{qid}/search",
+                    json={"query": "https://mirror.example.org/g/7"},
+                    headers=admin_headers,
+                )
+                assert sres.status_code == 200
+                item = sres.json()["item"]
+                assert item["selected_provider"] == "koakuma"
+                assert item["status"] == "pending_review"
+                assert "stockings" in item["proposed_metadata"]["tags"]
+
+                prev = await client.get(f"/admin/api/mapping/queue/{qid}/preview?merge_mode=fill_missing", headers=admin_headers)
+                assert prev.status_code == 200
+                assert "stockings" in prev.json()["after"]["tags"]
+        finally:
+            if qid is not None:
+                await app_db.delete_mapping_queue_item(qid)
+            async with app_db.write_db() as wdb:
+                await wdb.execute("DELETE FROM books WHERE id = 9301")
+                await wdb.execute("DELETE FROM series WHERE id = '930-cbz'")
+                await wdb.execute("DELETE FROM libraries WHERE id = 93")
+                await wdb.commit()
