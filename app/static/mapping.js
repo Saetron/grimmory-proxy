@@ -381,9 +381,11 @@
         const spreadTxt = item.target_type === "series"
           ? `Spreads across ${affected} volume(s)`
           : `${affected} book target`;
-        summaryEl.textContent = rulesCount
+        const tagsHint = item.proposed_metadata?.extra?.tags_hint;
+        const baseSummary = rulesCount
           ? `${spreadTxt} • ${rulesCount} metadata rule(s) matched`
           : spreadTxt;
+        summaryEl.textContent = tagsHint ? `${baseSummary} • ${tagsHint}` : baseSummary;
       }
 
       DIFF_FIELDS.forEach(({ key, label }) => {
@@ -864,9 +866,9 @@
 
       renderManualRowStatus(row, statusWrap);
       if (qItem.status === "pending_review") {
-        showBanner(
-          `Fetched "${row.title}" from ${PROVIDER_LABELS[qItem.selected_provider] || qItem.selected_provider}.`
-        );
+        const tagsHint = qItem.proposed_metadata?.extra?.tags_hint;
+        const baseMsg = `Fetched "${row.title}" from ${PROVIDER_LABELS[qItem.selected_provider] || qItem.selected_provider}.`;
+        showBanner(tagsHint ? `${baseMsg} ${tagsHint}` : baseMsg);
       } else if (qItem.status === "error") {
         showBanner(qItem.error_message || `Fetch error for "${row.title}".`, true);
       } else {

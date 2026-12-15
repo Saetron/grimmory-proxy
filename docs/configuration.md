@@ -44,8 +44,8 @@
 | `COOKIE_SECURE` | `false` | Set the `Secure` flag on the admin session cookie (enable when served over HTTPS). |
 | `DATABASE_PATH` | `/app/data/bridge.db` | Path to persistent SQLite cache database. |
 | `MANGABAKA_DB_PATH` | `./data/mangabaka.sqlite` | Path to the downloaded local MangaBaka v2 SQLite database used for offline series metadata lookups. |
-| `KOAKUMA_URL` | `https://koakuma.si` | Base URL of the Koakuma instance (without trailing slash) used by the Koakuma metadata provider. |
-| `KOAKUMA_API_KEY` | *(empty)* | Optional Koakuma personal API key (`read` scope) sent as `Authorization: Bearer ...`; required by Koakuma for API responses to include gallery tags. |
+| `KOAKUMA_URL` | `https://koakuma.moe` | Base URL of the Koakuma instance (without trailing slash) used by the Koakuma metadata provider. |
+| `KOAKUMA_API_KEY` | *(empty)* | Optional Koakuma personal API key (`read` scope) sent as `Authorization: Bearer ...`; on Koakuma, also set **Settings &rsaquo; Display &rsaquo; Tags per gallery** away from **Followed only** / **None** so API responses include gallery tags. |
 | `CONFIG_PATH` | `/app/data/config.json` | Path to persistent configuration file. |
 | `THUMBNAILS_DIR` | `/app/data/thumbnails` | Path to disk cache for cover thumbnails. |
 | `PORT` | `8080` | Port the proxy listens on inside the container. |

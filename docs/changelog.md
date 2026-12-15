@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `MANGABAKA_DB_PATH`, `KOAKUMA_URL`, and `KOAKUMA_API_KEY` configuration settings (`app/config.py`, `/settings#mapping-providers-settings`) and updated `docs/configuration.md` and `docs/endpoints.md`.
 
 ### Fixed
+- **Koakuma Origin Routing, Language Code Normalization & Title Author Fallback**:
+  - Updated default `KOAKUMA_URL` (`app/config.py`, `app/templates/settings.html`, `docs/configuration.md`) from `https://koakuma.si` to `https://koakuma.moe`, and updated `KoakumaProvider.fetch_by_url()` (`app/services/metadata_providers/koakuma.py`) to query the pasted `koakuma.*` origin directly even if `KOAKUMA_URL` is configured to another mirror.
+  - Mapped Koakuma flag language codes (`gb`/`us` &rarr; `en`, `jp` &rarr; `ja`, `cn`/`tw`/`hk` &rarr; `zh`, `kr` &rarr; `ko`, etc.), added leading-bracket creator extraction fallback (`[Author]` / `[Circle (Artist)]`) when Koakuma omits tag relationships, and surfaced `extra.tags_hint` in `/mapping` (`app/static/mapping.js`) and `/settings` reminding users to adjust **Settings &rsaquo; Display &rsaquo; Tags per gallery** on Koakuma when 0 tags are returned.
 - **GitHub Pages Docs Deployment Artifact Race**:
   - Split `.github/workflows/docs.yml` into separate `build` and `deploy` (`needs: build`) jobs so `actions/deploy-pages@v5` reliably finds the `github-pages` artifact uploaded by `actions/upload-pages-artifact@v5`.
 

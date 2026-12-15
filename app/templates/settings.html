@@ -247,14 +247,14 @@
       <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem;">
         <div class="form-group" style="margin-bottom: 0;">
           <label for="koakuma_url">Koakuma Base URL</label>
-          <input type="text" id="koakuma_url" name="koakuma_url" class="form-control" value="{{ settings.koakuma_url }}" placeholder="https://koakuma.si">
+          <input type="text" id="koakuma_url" name="koakuma_url" class="form-control" value="{{ settings.koakuma_url }}" placeholder="https://koakuma.moe">
           <span style="font-size: 0.75rem; color: var(--color-text-muted);">Base URL of your Koakuma instance without trailing slash.</span>
         </div>
 
         <div class="form-group" style="margin-bottom: 0;">
           <label for="koakuma_api_key">Koakuma API Key (Read Scope)</label>
           <input type="password" id="koakuma_api_key" name="koakuma_api_key" class="form-control" value="" autocomplete="new-password" placeholder="{{ '•••••••• (leave blank to keep existing)' if settings.koakuma_api_key else 'Optional Bearer token from Settings › API keys' }}">
-          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Personal API key with <code>read</code> scope; Koakuma omits gallery tags on anonymous API requests.</span>
+          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Personal API key with <code>read</code> scope. On Koakuma, also set <strong>Settings &rsaquo; Display &rsaquo; Tags per gallery</strong> above &ldquo;Followed only&rdquo; / &ldquo;None&rdquo; so the API returns gallery tags.</span>
         </div>
 
         <div class="form-group" style="margin-bottom: 0;">

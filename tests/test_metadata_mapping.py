@@ -761,6 +761,31 @@ async def test_koakuma_provider_search_fetch_tags_and_errors(tmp_path, monkeypat
                 },
             )
 
+        if path == "/api/v1/galleries/8333":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonapi": {"version": "1.1"},
+                    "data": {
+                        "type": "galleries",
+                        "id": "8333",
+                        "attributes": {
+                            "title": "[Crew] !? Legendary Succubus App (Comic Bavel 2022-03)",
+                            "url": "/g/8333",
+                            "cover": None,
+                            "category": {"slug": "manga", "name": "Manga", "url": "/categories/manga"},
+                            "partition": {"slug": "koharu", "name": "Koharu"},
+                            "language": {"code": "gb", "name": "English"},
+                            "pages": 4,
+                            "expunged": False,
+                            "published_at": "2023-05-05T22:55:23Z",
+                        },
+                        "relationships": {"tags": {"data": []}},
+                    },
+                    "included": [],
+                },
+            )
+
         if path == "/api/v1/galleries/404":
             return httpx.Response(404, json={"errors": [{"status": "404", "detail": "Not found"}]})
         if path == "/api/v1/galleries/401":
@@ -823,6 +848,20 @@ async def test_koakuma_provider_search_fetch_tags_and_errors(tmp_path, monkeypat
         assert fetched_merged.genres == ["Non-H"]
         assert fetched_merged.content_rating is None
         assert fetched_merged.age_rating is None
+
+        # Explicit koakuma.moe URL routes to pasted host even when provider base_url differs,
+        # normalizes flag code gb -> en, falls back to [Crew] author, and includes tags_hint
+        moe_cand = await prov.fetch_by_url("https://koakuma.moe/g/8333")
+        assert moe_cand is not None
+        assert captured_requests[-1].url.host == "koakuma.moe"
+        assert moe_cand.url == "https://koakuma.moe/g/8333"
+        assert moe_cand.language == "en"
+        assert moe_cand.authors == ["Crew"]
+        assert moe_cand.tags == []
+        assert "Tags per gallery" in moe_cand.extra.get("tags_hint", "")
+
+        assert KoakumaProvider._extract_authors_from_title("(C101) [Circle A (Artist B)] Sample Title") == ["Artist B", "Circle A"]
+        assert KoakumaProvider._extract_authors_from_title("[English] Plain Title") == []
 
         # Error states
         assert await prov.fetch_by_url("koakuma:404") is None

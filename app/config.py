@@ -171,7 +171,7 @@ class Settings(BaseSettings):
         description="Path to local MangaBaka v2 SQLite dump",
     )
     koakuma_url: str = Field(
-        default="https://koakuma.si",
+        default="https://koakuma.moe",
         description="Base URL of Koakuma instance (without trailing slash)",
     )
     koakuma_api_key: str = Field(

@@ -25,8 +25,47 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _AUTHOR_NAMESPACES = ("artist", "group", "cosplayer")
 _EXPLICIT_CATEGORY_SLUGS = frozenset({"manga", "doujinshi", "artistcg", "cosplay"})
 _LANG_CODE_NORMALIZE = {
+    "gb": "en",
+    "us": "en",
     "jp": "ja",
+    "cn": "zh",
+    "tw": "zh",
+    "hk": "zh",
+    "kr": "ko",
+    "ua": "uk",
+    "br": "pt",
+    "vn": "vi",
+    "cz": "cs",
+    "gr": "el",
+    "se": "sv",
+    "dk": "da",
+    "il": "he",
+    "sa": "ar",
+    "rs": "sr",
+    "si": "sl",
+    "ee": "et",
+    "al": "sq",
+    "ge": "ka",
+    "my": "ms",
 }
+_LEADING_BRACKET_AUTHOR_RE = re.compile(r"^(?:\([^)]+\)\s*)*\[([^\]]+)\]")
+_CIRCLE_ARTIST_RE = re.compile(r"^(.*?)\s*\(([^)]+)\)\s*$")
+_NON_AUTHOR_BRACKET_TAGS = frozenset({
+    "english",
+    "japanese",
+    "chinese",
+    "korean",
+    "digital",
+    "decensored",
+    "uncensored",
+    "colorized",
+    "full color",
+    "ai generated",
+    "ongoing",
+    "complete",
+    "wip",
+    "translated",
+})
 
 
 def _dedupe_ci(items: List[str]) -> List[str]:
@@ -67,7 +106,7 @@ class KoakumaProvider(BaseMetadataProvider):
 
     def _resolve_base_url(self) -> str:
         raw = self._base_url if self._base_url is not None else settings.koakuma_url
-        return (raw or "https://koakuma.si").strip().rstrip("/")
+        return (raw or "https://koakuma.moe").strip().rstrip("/")
 
     def _resolve_api_key(self) -> str:
         raw = self._api_key if self._api_key is not None else settings.koakuma_api_key
@@ -177,8 +216,9 @@ class KoakumaProvider(BaseMetadataProvider):
         path: str,
         params: Optional[Dict[str, Any]] = None,
         is_search: bool = False,
+        base_url_override: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        base_url = self._resolve_base_url()
+        base_url = (base_url_override or self._resolve_base_url()).rstrip("/")
         url = f"{base_url}{path}"
         headers: Dict[str, str] = {"Accept": "application/vnd.api+json"}
         api_key = self._resolve_api_key()
@@ -239,6 +279,24 @@ class KoakumaProvider(BaseMetadataProvider):
             if isinstance(item, dict) and item.get("type") == "tags" and item.get("id") is not None:
                 out[str(item["id"])] = item
         return out
+
+    @staticmethod
+    def _extract_authors_from_title(title: str) -> List[str]:
+        m = _LEADING_BRACKET_AUTHOR_RE.match(str(title or "").strip())
+        if not m:
+            return []
+        raw_bracket = m.group(1).strip()
+        if not raw_bracket or raw_bracket.lower() in _NON_AUTHOR_BRACKET_TAGS:
+            return []
+        m_inner = _CIRCLE_ARTIST_RE.match(raw_bracket)
+        if m_inner:
+            group_part = m_inner.group(1).strip()
+            artist_part = m_inner.group(2).strip()
+            artists = [a.strip() for a in artist_part.split(",") if a.strip() and a.strip().lower() not in _NON_AUTHOR_BRACKET_TAGS]
+            extracted = artists + ([group_part] if group_part and group_part.lower() not in _NON_AUTHOR_BRACKET_TAGS else [])
+            if extracted:
+                return _dedupe_ci(extracted)
+        return _dedupe_ci([raw_bracket])
 
     def _parse_gallery_candidate(
         self,
@@ -313,7 +371,19 @@ class KoakumaProvider(BaseMetadataProvider):
         authors = _dedupe_ci(
             authors_by_ns["artist"] + authors_by_ns["group"] + authors_by_ns["cosplayer"]
         )
+        if not authors:
+            authors = self._extract_authors_from_title(title)
         tags = _dedupe_ci(tags)
+
+        tags_hint = ""
+        if not tags and not namespaced_tags:
+            if not has_api_key:
+                tags_hint = "Koakuma omitted gallery tags because no API key is configured in Settings."
+            else:
+                tags_hint = (
+                    "Koakuma returned 0 tags — check 'Settings › Display › Tags per gallery' "
+                    "on your Koakuma account (do not leave it on 'Followed only' or 'None')."
+                )
 
         part_obj = attrs.get("partition") if isinstance(attrs.get("partition"), dict) else {}
         return MetadataCandidate(
@@ -338,6 +408,7 @@ class KoakumaProvider(BaseMetadataProvider):
                 "expunged": bool(attrs.get("expunged")),
                 "namespaced_tags": namespaced_tags,
                 "has_api_key": has_api_key,
+                "tags_hint": tags_hint,
             },
         )
 
@@ -406,10 +477,16 @@ class KoakumaProvider(BaseMetadataProvider):
         if not gid:
             return None
 
+        base_url_override: Optional[str] = None
+        parsed = urlparse(str(url or "").strip())
+        if parsed.scheme.lower() in ("http", "https") and parsed.netloc and self._is_koakuma_host(parsed.netloc):
+            base_url_override = f"{parsed.scheme.lower()}://{parsed.netloc}".rstrip("/")
+
         doc = await self._request_json(
             f"/api/v1/galleries/{gid}",
             params={"include": "tags"},
             is_search=False,
+            base_url_override=base_url_override,
         )
         if not doc:
             return None
@@ -422,7 +499,7 @@ class KoakumaProvider(BaseMetadataProvider):
         return self._parse_gallery_candidate(
             res,
             included_tags=included_tags,
-            base_url=self._resolve_base_url(),
+            base_url=base_url_override or self._resolve_base_url(),
             confidence=1.0,
             has_api_key=bool(self._resolve_api_key()),
         )
