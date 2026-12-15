@@ -4684,3 +4684,242 @@ class Database:
 
         await self._execute_write_with_retry(_op, "reset_stale_fetching_mapping_items")
         return reset_cnt
+
+    async def get_catalog_for_manual_match(
+        self,
+        target_type: str = "book",
+        library_id: Optional[int] = None,
+        search: Optional[str] = None,
+        missing_only: bool = False,
+        unmapped_only: bool = False,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        from app.services.mapper import (
+            extract_authors_data,
+            extract_genres,
+            extract_language,
+            extract_publisher,
+            extract_summary,
+            extract_tags,
+            parse_raw_json,
+        )
+
+        is_series = target_type == "series"
+        clauses: List[str] = []
+        params: List[Any] = []
+
+        if is_series:
+            clauses.append("EXISTS (SELECT 1 FROM books b WHERE b.series_id = s.id AND b.deleted = 0)")
+            if library_id is not None:
+                clauses.append("s.library_id = ?")
+                params.append(library_id)
+            if search and search.strip():
+                clauses.append("s.name LIKE ?")
+                params.append(f"%{search.strip()}%")
+            if unmapped_only:
+                clauses.append("(mq.status IS NULL OR mq.status NOT IN ('pending_review', 'applied'))")
+            if missing_only:
+                clauses.append(
+                    "("
+                    "NOT json_valid(COALESCE(s.raw_json, '{}')) OR "
+                    "COALESCE("
+                    "NULLIF(TRIM(json_extract(s.raw_json, '$.summary')), ''), "
+                    "NULLIF(TRIM(json_extract(s.raw_json, '$.metadata.summary')), ''), "
+                    "NULLIF(TRIM(json_extract(s.raw_json, '$.description')), ''), "
+                    "''"
+                    ") = '' OR "
+                    "(COALESCE(json_array_length(s.raw_json, '$.tags'), 0) = 0 "
+                    "AND COALESCE(json_array_length(s.raw_json, '$.genres'), 0) = 0)"
+                    ")"
+                )
+            where_sql = f"WHERE {' AND '.join(clauses)}"
+            from_sql = """
+                FROM series s
+                LEFT JOIN libraries l ON l.id = s.library_id
+                LEFT JOIN metadata_mapping_queue mq
+                    ON mq.target_type = 'series' AND mq.target_id = s.id
+            """
+            count_q = f"SELECT COUNT(*) {from_sql} {where_sql}"
+            data_q = f"""
+                SELECT
+                    s.id AS target_id,
+                    s.library_id AS library_id,
+                    COALESCE(l.name, '') AS library_name,
+                    s.name AS title,
+                    s.id AS series_id,
+                    s.name AS series_name,
+                    NULL AS volume_number,
+                    COALESCE(s.books_count, 0) AS books_count,
+                    s.raw_json AS raw_json,
+                    mq.id AS queue_id,
+                    mq.status AS queue_status,
+                    mq.selected_provider AS selected_provider,
+                    mq.selected_url AS selected_url,
+                    mq.confidence AS confidence,
+                    mq.error_message AS error_message
+                {from_sql}
+                {where_sql}
+                ORDER BY s.name COLLATE NOCASE ASC, s.id ASC
+                LIMIT ? OFFSET ?
+            """
+        else:
+            clauses.append("b.deleted = 0")
+            if library_id is not None:
+                clauses.append("b.library_id = ?")
+                params.append(library_id)
+            if search and search.strip():
+                like = f"%{search.strip()}%"
+                clauses.append("(b.name LIKE ? OR COALESCE(s.name, '') LIKE ?)")
+                params.extend([like, like])
+            if unmapped_only:
+                clauses.append("(mq.status IS NULL OR mq.status NOT IN ('pending_review', 'applied'))")
+            if missing_only:
+                clauses.append(
+                    "("
+                    "NOT json_valid(COALESCE(b.raw_json, '{}')) OR "
+                    "COALESCE("
+                    "NULLIF(TRIM(json_extract(b.raw_json, '$.metadata.description')), ''), "
+                    "NULLIF(TRIM(json_extract(b.raw_json, '$.description')), ''), "
+                    "''"
+                    ") = '' OR "
+                    "(NOT EXISTS (SELECT 1 FROM book_tags bt WHERE bt.book_id = b.id) "
+                    "AND NOT EXISTS (SELECT 1 FROM book_genres bg WHERE bg.book_id = b.id))"
+                    ")"
+                )
+            where_sql = f"WHERE {' AND '.join(clauses)}"
+            from_sql = """
+                FROM books b
+                LEFT JOIN series s ON s.id = b.series_id
+                LEFT JOIN libraries l ON l.id = b.library_id
+                LEFT JOIN metadata_mapping_queue mq
+                    ON mq.target_type = 'book' AND mq.target_id = CAST(b.id AS TEXT)
+            """
+            count_q = f"SELECT COUNT(*) {from_sql} {where_sql}"
+            data_q = f"""
+                SELECT
+                    CAST(b.id AS TEXT) AS target_id,
+                    b.library_id AS library_id,
+                    COALESCE(l.name, '') AS library_name,
+                    b.name AS title,
+                    b.series_id AS series_id,
+                    COALESCE(s.name, '') AS series_name,
+                    b.number AS volume_number,
+                    COALESCE(s.books_count, 0) AS books_count,
+                    b.raw_json AS raw_json,
+                    mq.id AS queue_id,
+                    mq.status AS queue_status,
+                    mq.selected_provider AS selected_provider,
+                    mq.selected_url AS selected_url,
+                    mq.confidence AS confidence,
+                    mq.error_message AS error_message
+                {from_sql}
+                {where_sql}
+                ORDER BY COALESCE(s.name, b.name) COLLATE NOCASE ASC, b.number ASC, b.id ASC
+                LIMIT ? OFFSET ?
+            """
+
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            c_cur = await db.execute(count_q, params)
+            c_row = await c_cur.fetchone()
+            total = int(c_row[0]) if c_row else 0
+
+            d_cur = await db.execute(data_q, params + [limit, offset])
+            rows = await d_cur.fetchall()
+
+        results: List[Dict[str, Any]] = []
+        for r in rows:
+            raw = parse_raw_json(r["raw_json"])
+            author_names = [a["name"] for a in extract_authors_data(raw) if a.get("name")][:4]
+            tags = extract_tags(raw)
+            genres = extract_genres(raw)
+            summary = extract_summary(raw)
+            results.append({
+                "target_type": "series" if is_series else "book",
+                "target_id": str(r["target_id"]),
+                "library_id": int(r["library_id"] or 1),
+                "library_name": r["library_name"] or "",
+                "title": r["title"] or "",
+                "series_id": str(r["series_id"] or ""),
+                "series_name": r["series_name"] or "",
+                "volume_number": r["volume_number"],
+                "books_count": int(r["books_count"] or 0),
+                "authors": author_names,
+                "publisher": extract_publisher(raw),
+                "language": extract_language(raw),
+                "tags_count": len(tags),
+                "genres_count": len(genres),
+                "has_description": bool(summary),
+                "queue_id": r["queue_id"],
+                "queue_status": r["queue_status"],
+                "selected_provider": r["selected_provider"],
+                "selected_url": r["selected_url"],
+                "confidence": r["confidence"],
+                "error_message": r["error_message"],
+            })
+        return results, total
+
+    async def upsert_manual_mapping_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        ttype = str(item["target_type"])
+        tid = str(item["target_id"])
+        prov_json = json.dumps(item.get("providers") or [])
+        queue_id: Optional[int] = None
+
+        async def _op(db):
+            nonlocal queue_id
+            cur = await db.execute(
+                "SELECT id FROM metadata_mapping_queue WHERE target_type = ? AND target_id = ?",
+                (ttype, tid),
+            )
+            existing = await cur.fetchone()
+            if existing:
+                queue_id = int(existing[0])
+                await db.execute(
+                    """
+                    UPDATE metadata_mapping_queue
+                    SET library_id = ?,
+                        target_name = ?,
+                        series_name = ?,
+                        volume_number = ?,
+                        status = 'pending_fetch',
+                        providers_json = ?,
+                        error_message = NULL,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                    """,
+                    (
+                        int(item.get("library_id") or 1),
+                        item["target_name"],
+                        item.get("series_name"),
+                        item.get("volume_number"),
+                        prov_json,
+                        queue_id,
+                    ),
+                )
+            else:
+                ins = await db.execute(
+                    """
+                    INSERT INTO metadata_mapping_queue (
+                        target_type, target_id, library_id, target_name, series_name, volume_number,
+                        status, providers_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, 'pending_fetch', ?)
+                    """,
+                    (
+                        ttype,
+                        tid,
+                        int(item.get("library_id") or 1),
+                        item["target_name"],
+                        item.get("series_name"),
+                        item.get("volume_number"),
+                        prov_json,
+                    ),
+                )
+                queue_id = int(ins.lastrowid)
+
+        await self._execute_write_with_retry(_op, "upsert_manual_mapping_item")
+        result = await self.get_mapping_queue_item(int(queue_id))
+        if not result:
+            raise RuntimeError("Failed to read manual mapping queue item after upsert")
+        return result

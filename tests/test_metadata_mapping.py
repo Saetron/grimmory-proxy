@@ -908,3 +908,202 @@ async def test_koakuma_provider_search_fetch_tags_and_errors(tmp_path, monkeypat
                 await wdb.execute("DELETE FROM series WHERE id = '930-cbz'")
                 await wdb.execute("DELETE FROM libraries WHERE id = 93")
                 await wdb.commit()
+
+
+@pytest.mark.asyncio
+async def test_manual_match_catalog_and_link_drop(tmp_path, monkeypatch):
+    html_text = Path("app/templates/mapping.html").read_text(encoding="utf-8")
+    js_text = Path("app/static/mapping.js").read_text(encoding="utf-8")
+    assert "onclick=" not in html_text.lower()
+    assert "onclick=" not in js_text.lower()
+
+    mb_db = tmp_path / "mb_manual.sqlite"
+    _create_mock_mangabaka_db(mb_db)
+    monkeypatch.setattr(settings, "mangabaka_db_path", str(mb_db))
+    monkeypatch.setattr(metadata_mapping_service.mangabaka_manager, "db_path", str(mb_db))
+    monkeypatch.setattr(settings, "koakuma_url", "https://koakuma.si")
+
+    def koa_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/galleries/7":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonapi": {"version": "1.1"},
+                    "data": {
+                        "type": "galleries",
+                        "id": "7",
+                        "attributes": {
+                            "title": "Garden Short",
+                            "url": "/g/7",
+                            "cover": None,
+                            "category": {"slug": "manga", "name": "Manga", "url": "/categories/manga"},
+                            "partition": {"slug": "main", "name": "Main"},
+                            "language": {"code": "jp", "name": "Japanese"},
+                            "pages": 24,
+                            "expunged": False,
+                            "published_at": "2026-12-01T00:00:00Z",
+                        },
+                        "relationships": {"tags": {"data": [{"type": "tags", "id": "3"}]}},
+                    },
+                    "included": [
+                        {"type": "tags", "id": "3", "attributes": {"name": "stockings", "namespace": "female", "url": "/tags/3"}}
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    await app_db.connect()
+    AuthService.cache_session(_admin_session())
+    admin_headers = {"Authorization": "Bearer tok_mapping_admin"}
+
+    await app_db.upsert_libraries([{"id": 94, "name": "ManualMatchLib", "paths": [{"path": "/manual"}]}])
+    await app_db.upsert_series_batch([
+        {
+            "id": "940-epub",
+            "library_id": 94,
+            "name": "Nia Liston Series",
+            "slug": "nia-liston-series",
+            "books_count": 2,
+            "raw_json": json.dumps({"id": "940-epub", "name": "Nia Liston Series"}),
+        },
+        {
+            "id": "941-cbz",
+            "library_id": 94,
+            "name": "Garden Short",
+            "slug": "garden-short",
+            "books_count": 1,
+            "raw_json": json.dumps({"id": "941-cbz", "name": "Garden Short", "summary": "Complete summary", "tags": ["Manga"]}),
+        },
+    ])
+    await app_db.upsert_books_batch([
+        {
+            "id": 9401,
+            "series_id": "940-epub",
+            "library_id": 94,
+            "name": "Nia Liston Vol 1",
+            "number": 1.0,
+            "raw_json": json.dumps({"id": 9401, "metadata": {"title": "Nia Liston Vol 1"}}),
+        },
+        {
+            "id": 9402,
+            "series_id": "940-epub",
+            "library_id": 94,
+            "name": "Nia Liston Vol 2",
+            "number": 2.0,
+            "raw_json": json.dumps({"id": 9402, "metadata": {"title": "Nia Liston Vol 2", "description": "Has desc", "tags": ["Fantasy"]}}),
+        },
+        {
+            "id": 9403,
+            "series_id": "941-cbz",
+            "library_id": 94,
+            "name": "Garden Short",
+            "number": 1.0,
+            "raw_json": json.dumps({"id": 9403, "metadata": {"title": "Garden Short"}}),
+        },
+    ])
+    await app_db.rebuild_taxonomy_tables(from_books_raw=False)
+
+    created_qids = []
+    async with httpx.AsyncClient(follow_redirects=True, transport=httpx.MockTransport(koa_handler)) as koa_http:
+        monkeypatch.setattr(metadata_mapping_service.koakuma_provider, "_client", koa_http)
+        monkeypatch.setattr(metadata_mapping_service.koakuma_provider, "_min_interval", 0.0)
+        try:
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                # 1. Manual Match UI elements present
+                page_res = await client.get("/mapping", headers=admin_headers)
+                assert page_res.status_code == 200
+                assert "mapping-panel-manual" in page_res.text
+                assert "manual-match-tbody" in page_res.text
+
+                # 2. Catalog browse (books): pagination, search, missing_only
+                cat_all = await client.get("/admin/api/mapping/catalog?target_type=book&library_id=94&page=0&size=2", headers=admin_headers)
+                assert cat_all.status_code == 200
+                data_all = cat_all.json()
+                assert data_all["total"] == 3
+                assert len(data_all["items"]) == 2
+                assert data_all["has_more"] is True
+
+                cat_search = await client.get("/admin/api/mapping/catalog?target_type=book&library_id=94&search=Garden", headers=admin_headers)
+                assert cat_search.status_code == 200
+                assert cat_search.json()["total"] == 1
+                assert cat_search.json()["items"][0]["target_id"] == "9403"
+
+                cat_missing = await client.get("/admin/api/mapping/catalog?target_type=book&library_id=94&missing_only=true", headers=admin_headers)
+                assert cat_missing.status_code == 200
+                missing_ids = {row["target_id"] for row in cat_missing.json()["items"]}
+                assert missing_ids == {"9401", "9403"}
+
+                # 3. Series catalog browse
+                cat_ser = await client.get("/admin/api/mapping/catalog?target_type=series&library_id=94&missing_only=true", headers=admin_headers)
+                assert cat_ser.status_code == 200
+                assert [r["target_id"] for r in cat_ser.json()["items"]] == ["940-epub"]
+
+                # 4. Drop MangaBaka URL onto book 9401
+                mm1 = await client.post(
+                    "/admin/api/mapping/manual-match",
+                    json={"target_type": "book", "target_id": "9401", "url": "https://mangabaka.org/series/101"},
+                    headers=admin_headers,
+                )
+                assert mm1.status_code == 200
+                item1 = mm1.json()["item"]
+                created_qids.append(item1["id"])
+                assert item1["status"] == "pending_review"
+                assert item1["selected_provider"] == "mangabaka"
+
+                # 5. Drop Koakuma URL onto book 9403
+                mm2 = await client.post(
+                    "/admin/api/mapping/manual-match",
+                    json={"target_type": "book", "target_id": "9403", "url": "https://koakuma.si/g/7"},
+                    headers=admin_headers,
+                )
+                assert mm2.status_code == 200
+                item2 = mm2.json()["item"]
+                created_qids.append(item2["id"])
+                assert item2["status"] == "pending_review"
+                assert item2["selected_provider"] == "koakuma"
+                assert "stockings" in item2["proposed_metadata"]["tags"]
+
+                # 6. Catalog now reflects queue_id, queue_status, and unmapped_only filter excludes matched rows
+                cat_unmapped = await client.get("/admin/api/mapping/catalog?target_type=book&library_id=94&unmapped_only=true", headers=admin_headers)
+                assert cat_unmapped.status_code == 200
+                assert [r["target_id"] for r in cat_unmapped.json()["items"]] == ["9402"]
+
+                cat_mapped = await client.get("/admin/api/mapping/catalog?target_type=book&library_id=94&search=Nia%20Liston%20Vol%201", headers=admin_headers)
+                assert cat_mapped.status_code == 200
+                mapped_row = cat_mapped.json()["items"][0]
+                assert mapped_row["queue_id"] == item1["id"]
+                assert mapped_row["queue_status"] == "pending_review"
+                assert mapped_row["selected_provider"] == "mangabaka"
+
+                # 7. Re-dropping a different URL onto already-queued book reuses/updates queue item cleanly
+                mm_upd = await client.post(
+                    "/admin/api/mapping/manual-match",
+                    json={"target_type": "book", "target_id": "9401", "url": "https://koakuma.si/g/7"},
+                    headers=admin_headers,
+                )
+                assert mm_upd.status_code == 200
+                assert mm_upd.json()["item"]["id"] == item1["id"]
+                assert mm_upd.json()["item"]["selected_provider"] == "koakuma"
+
+                # 8. Validation errors return HTTP 400
+                bad_empty = await client.post(
+                    "/admin/api/mapping/manual-match",
+                    json={"target_type": "book", "target_id": "9401", "url": "   "},
+                    headers=admin_headers,
+                )
+                assert bad_empty.status_code == 400
+
+                bad_id = await client.post(
+                    "/admin/api/mapping/manual-match",
+                    json={"target_type": "book", "target_id": "99999999", "url": "https://koakuma.si/g/7"},
+                    headers=admin_headers,
+                )
+                assert bad_id.status_code == 400
+        finally:
+            for qid in created_qids:
+                await app_db.delete_mapping_queue_item(qid)
+            async with app_db.write_db() as wdb:
+                await wdb.execute("DELETE FROM books WHERE id IN (9401, 9402, 9403)")
+                await wdb.execute("DELETE FROM series WHERE id IN ('940-epub', '941-cbz')")
+                await wdb.execute("DELETE FROM libraries WHERE id = 94")
+                await wdb.commit()

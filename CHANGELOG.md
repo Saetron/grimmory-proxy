@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.14.4] - 2026-12-15
 
 ### Added
+- **Manual Match Scroll Table (`/mapping`)**:
+  - Added a **Manual Match Table** view tab on `/mapping` (`GET /admin/api/mapping/catalog`, `POST /admin/api/mapping/manual-match`, `Database.get_catalog_for_manual_match()`, `Database.upsert_manual_mapping_item()`, `MetadataMappingService.manual_match_by_url()`) letting administrators scroll/infinite-scroll through all books or series, filter by library/search/missing-metadata/unmapped status, drag-and-drop or paste any MangaBaka, J-Novel Club, BOOK☆WALKER, or Koakuma link directly onto a row to auto-fetch metadata, and jump directly to the Approval Inspector.
 - **External Metadata Mapping Queue & Provider Integrations**:
   - Added a dedicated `/mapping` (`/admin/mapping`) Admin WebUI and `/admin/api/mapping/*` management API (`app/routers/admin_mapping.py`, `app/services/metadata_mapping.py`, `app/templates/mapping.html`, `app/static/mapping.js`) to queue series or individual books (`metadata_mapping_queue`), inspect candidate matches or paste direct provider URLs, preview live before/after diffs with active Metadata Rules applied, and approve metadata locally or write back to Grimmory.
   - Added **Series-to-Volume Metadata Spreading**: approving a series-level match automatically merges and spreads approved metadata across every active volume in the series (both locally in SQLite and via Grimmory book metadata writebacks), leaving cover images untouched.

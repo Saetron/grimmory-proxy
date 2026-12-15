@@ -49,6 +49,12 @@ class ClearQueueRequest(BaseModel):
     status: Optional[str] = None
 
 
+class ManualMatchRequest(BaseModel):
+    target_type: Literal["book", "series"] = "book"
+    target_id: str
+    url: str
+
+
 def get_admin_mapping_router(
     db: Database,
     mapping_service: MetadataMappingService,
@@ -296,5 +302,51 @@ def get_admin_mapping_router(
         removed = await db.clear_mapping_queue(status=status_filter or None)
         counts = await db.get_mapping_queue_counts()
         return {"removed": removed, "counts": counts}
+
+    @router.get("/admin/api/mapping/catalog")
+    async def list_catalog_for_manual_match(
+        request: Request,
+        target_type: Literal["book", "series"] = Query(default="book"),
+        library_id: Optional[int] = Query(default=None),
+        search: Optional[str] = Query(default=None),
+        missing_only: bool = Query(default=False),
+        unmapped_only: bool = Query(default=False),
+        page: int = Query(default=0, ge=0),
+        size: int = Query(default=50, ge=1, le=200),
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        items, total = await db.get_catalog_for_manual_match(
+            target_type=target_type,
+            library_id=library_id,
+            search=search,
+            missing_only=missing_only,
+            unmapped_only=unmapped_only,
+            offset=page * size,
+            limit=size,
+        )
+        return {
+            "items": items,
+            "total": total,
+            "page": page,
+            "size": size,
+            "has_more": (page + 1) * size < total,
+        }
+
+    @router.post("/admin/api/mapping/manual-match")
+    async def manual_match_mapping_item(
+        request: Request,
+        body: ManualMatchRequest,
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        try:
+            item = await mapping_service.manual_match_by_url(
+                target_type=body.target_type,
+                target_id=body.target_id,
+                url=body.url,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        counts = await db.get_mapping_queue_counts()
+        return {"item": item, "counts": counts}
 
     return router

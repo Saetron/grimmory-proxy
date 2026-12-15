@@ -154,3 +154,5 @@ Accessible to authenticated **Grimmory Administrators**:
 - `POST /admin/api/mapping/queue/{queue_id}/search`, `POST /admin/api/mapping/queue/{queue_id}/select` - Manually search or fetch a pasted provider URL and switch between matched candidates.
 - `POST /admin/api/mapping/queue/{queue_id}/approve`, `POST /admin/api/mapping/queue/{queue_id}/reject` - Approve (spreading series metadata across all volumes, optionally writing back to Grimmory) or reject a queued item.
 - `DELETE /admin/api/mapping/queue/{queue_id}`, `POST /admin/api/mapping/queue/clear` - Remove a single queue item or clear items by status.
+- `GET /admin/api/mapping/catalog` - Browse paginated books or series (`target_type`, `library_id`, `search`, `missing_only`, `unmapped_only`) with current metadata summary and queue status for the Manual Match Table.
+- `POST /admin/api/mapping/manual-match` - Upsert a queue item for a book or series and immediately fetch metadata from a dropped/pasted provider URL (`bookwalker`, `jnovel`, `mangabaka`, or `koakuma`).

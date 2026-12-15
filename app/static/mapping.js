@@ -31,6 +31,7 @@
   ];
 
   const state = {
+    mode: "queue",
     statusFilter: "pending_review",
     page: 0,
     size: 50,
@@ -39,6 +40,14 @@
     selectedQueueId: null,
     selectedItem: null,
     pollTimer: null,
+    manualLoaded: false,
+    manualPage: 0,
+    manualSize: 50,
+    manualTotal: 0,
+    manualHasMore: false,
+    manualLoading: false,
+    manualItems: [],
+    manualSearchTimer: null,
   };
 
   function el(tag, className, text) {
@@ -107,6 +116,8 @@
       const span = document.getElementById(`count-${k}`);
       if (span) span.textContent = String(v);
     });
+    const modeQueue = document.getElementById("count-mode-queue");
+    if (modeQueue) modeQueue.textContent = String(map.pending_review);
   }
 
   function updateMangaBakaCard(mb) {
@@ -732,6 +743,401 @@
       const next = state.items[(idx + 1) % state.items.length];
       if (next) await selectQueueItem(next.id);
     });
+
+    // Mode tabs (Approval Queue vs Manual Match Table)
+    document.querySelectorAll("#mapping-mode-tabs .tab-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await switchMode(btn.dataset.mode || "queue");
+      });
+    });
+
+    // Manual Match Table controls & infinite scroll
+    ["manual-target-type", "manual-library-select", "manual-missing-only", "manual-unmapped-only"].forEach((id) => {
+      document.getElementById(id)?.addEventListener("change", () => loadManualCatalog(true));
+    });
+    document.getElementById("manual-search-input")?.addEventListener("input", () => {
+      window.clearTimeout(state.manualSearchTimer);
+      state.manualSearchTimer = window.setTimeout(() => loadManualCatalog(true), 300);
+    });
+    document.getElementById("btn-manual-refresh")?.addEventListener("click", () => loadManualCatalog(true));
+    document.getElementById("btn-manual-load-more")?.addEventListener("click", () => loadManualCatalog(false));
+
+    const scrollBox = document.getElementById("manual-match-scroll");
+    if (scrollBox) {
+      scrollBox.addEventListener("scroll", () => {
+        if (!state.manualHasMore || state.manualLoading) return;
+        if (scrollBox.scrollTop + scrollBox.clientHeight >= scrollBox.scrollHeight - 160) {
+          loadManualCatalog(false);
+        }
+      });
+    }
+  }
+
+  async function switchMode(newMode) {
+    state.mode = newMode === "manual" ? "manual" : "queue";
+    document.querySelectorAll("#mapping-mode-tabs .tab-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.mode === state.mode);
+    });
+    const queuePanel = document.getElementById("mapping-panel-queue");
+    const manualPanel = document.getElementById("mapping-panel-manual");
+    if (queuePanel) queuePanel.style.display = state.mode === "queue" ? "block" : "none";
+    if (manualPanel) manualPanel.style.display = state.mode === "manual" ? "block" : "none";
+
+    if (state.mode === "manual" && !state.manualLoaded) {
+      await loadManualCatalog(true);
+    }
+  }
+
+  function extractDroppedUrl(dataTransfer) {
+    if (!dataTransfer) return "";
+    const uriList = dataTransfer.getData("text/uri-list") || "";
+    if (uriList) {
+      const firstLine = uriList
+        .split(/\r?\n/)
+        .map((ln) => ln.trim())
+        .find((ln) => ln && !ln.startsWith("#"));
+      if (firstLine) return firstLine;
+    }
+    return (dataTransfer.getData("text/plain") || "").trim();
+  }
+
+  function looksLikeDirectLink(text) {
+    return /^(https?:\/\/|mangabaka:|koakuma:)/i.test(String(text || "").trim());
+  }
+
+  async function openItemInReviewQueue(item) {
+    const targetStatus = item.queue_status || item.status || "pending_review";
+    state.statusFilter = targetStatus;
+    state.page = 0;
+    state.selectedQueueId = item.queue_id || item.id || null;
+
+    document.querySelectorAll("#mapping-status-tabs .tab-btn").forEach((b) => {
+      b.classList.toggle("active", (b.dataset.status ?? "") === targetStatus);
+    });
+    await switchMode("queue");
+    await loadQueue(true);
+  }
+
+  async function submitManualMatch(row, urlValue, uiRefs) {
+    const cleaned = String(urlValue || "").trim();
+    if (!cleaned) {
+      showBanner("Paste or drop a provider URL first.", true);
+      return;
+    }
+
+    const { input, fetchBtn, statusWrap } = uiRefs;
+    if (fetchBtn) fetchBtn.disabled = true;
+    if (input) input.disabled = true;
+    clearNode(statusWrap);
+    statusWrap.appendChild(el("span", "chip-pill chip-pill-primary", "Fetching..."));
+
+    try {
+      const res = await apiJson("/admin/api/mapping/manual-match", {
+        method: "POST",
+        body: {
+          target_type: row.target_type,
+          target_id: row.target_id,
+          url: cleaned,
+        },
+      });
+      updateCounts(res.counts);
+      const qItem = res.item || {};
+      row.queue_id = qItem.id;
+      row.queue_status = qItem.status;
+      row.selected_provider = qItem.selected_provider;
+      row.selected_url = qItem.selected_url || cleaned;
+      row.confidence = qItem.confidence;
+      row.error_message = qItem.error_message;
+      if (input && qItem.selected_url) input.value = qItem.selected_url;
+
+      renderManualRowStatus(row, statusWrap);
+      if (qItem.status === "pending_review") {
+        showBanner(
+          `Fetched "${row.title}" from ${PROVIDER_LABELS[qItem.selected_provider] || qItem.selected_provider}.`
+        );
+      } else if (qItem.status === "error") {
+        showBanner(qItem.error_message || `Fetch error for "${row.title}".`, true);
+      } else {
+        showBanner(`No match found for "${row.title}".`, true);
+      }
+    } catch (err) {
+      row.error_message = err.message;
+      renderManualRowStatus(row, statusWrap);
+      showBanner(err.message, true);
+    } finally {
+      if (fetchBtn) fetchBtn.disabled = false;
+      if (input) input.disabled = false;
+    }
+  }
+
+  function renderManualRowStatus(row, statusWrap) {
+    clearNode(statusWrap);
+    const st = row.queue_status;
+    let badgeClass = "chip-pill";
+    let label = st ? (STATUS_LABELS[st] || st) : "Unmapped";
+    if (st === "pending_review" || st === "applied") {
+      badgeClass = st === "applied" ? "chip-pill chip-pill-success" : "chip-pill chip-pill-primary";
+      if (row.selected_provider) {
+        label = `${label} • ${PROVIDER_LABELS[row.selected_provider] || row.selected_provider}`;
+      }
+    } else if (st === "error" || row.error_message) {
+      badgeClass = "chip-pill chip-pill-danger";
+      if (!st) label = "Error";
+    }
+
+    const rowStack = el("div");
+    rowStack.style.display = "flex";
+    rowStack.style.flexDirection = "column";
+    rowStack.style.gap = "0.35rem";
+    rowStack.appendChild(el("span", badgeClass, label));
+
+    if (row.error_message) {
+      const errNote = el("div", null, row.error_message);
+      errNote.style.fontSize = "0.72rem";
+      errNote.style.color = "#f87171";
+      rowStack.appendChild(errNote);
+    }
+
+    const actions = el("div");
+    actions.style.display = "flex";
+    actions.style.gap = "0.35rem";
+    actions.style.flexWrap = "wrap";
+
+    if (row.queue_id) {
+      const reviewBtn = el("button", "btn btn-secondary btn-sm", "Review");
+      reviewBtn.type = "button";
+      reviewBtn.addEventListener("click", () => openItemInReviewQueue(row));
+      actions.appendChild(reviewBtn);
+    }
+    if (isSafeHttpUrl(row.selected_url)) {
+      const srcLink = el("a", "btn btn-ghost btn-sm", "Source");
+      srcLink.href = row.selected_url;
+      srcLink.target = "_blank";
+      srcLink.rel = "noopener noreferrer";
+      actions.appendChild(srcLink);
+    }
+    if (actions.childNodes.length) {
+      rowStack.appendChild(actions);
+    }
+    statusWrap.appendChild(rowStack);
+  }
+
+  function renderManualRows(rows, append) {
+    const tbody = document.getElementById("manual-match-tbody");
+    const totalEl = document.getElementById("manual-total-label");
+    const scrollStatus = document.getElementById("manual-scroll-status");
+    const loadMoreBtn = document.getElementById("btn-manual-load-more");
+    if (!tbody) return;
+
+    if (!append) clearNode(tbody);
+
+    if (!state.manualItems.length) {
+      const tr = el("tr");
+      const td = el("td", null, "No books or series match your current filters.");
+      td.colSpan = 4;
+      td.style.padding = "1.5rem";
+      td.style.textAlign = "center";
+      td.style.color = "var(--color-text-muted)";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    } else {
+      rows.forEach((row) => {
+        const tr = el("tr", "manual-match-row");
+        tr.dataset.targetType = row.target_type;
+        tr.dataset.targetId = row.target_id;
+
+        // Col 1: Title / Series / Library
+        const tdTitle = el("td");
+        tdTitle.style.padding = "0.6rem 0.65rem";
+        tdTitle.style.borderTop = "1px solid var(--color-border)";
+        tdTitle.style.verticalAlign = "top";
+
+        const titleWrap = el("div");
+        titleWrap.style.display = "flex";
+        titleWrap.style.alignItems = "center";
+        titleWrap.style.gap = "0.4rem";
+        titleWrap.style.flexWrap = "wrap";
+
+        titleWrap.appendChild(el("span", "chip-pill", row.target_type === "series" ? "SERIES" : "BOOK"));
+        const titleSpan = el("strong", null, row.title || `#${row.target_id}`);
+        titleSpan.style.color = "var(--color-text-strong)";
+        titleWrap.appendChild(titleSpan);
+        tdTitle.appendChild(titleWrap);
+
+        const subParts = [];
+        if (row.series_name && row.target_type === "book" && row.series_name !== row.title) {
+          subParts.push(row.series_name);
+        }
+        if (row.volume_number !== null && row.volume_number !== undefined) {
+          subParts.push(`Vol. ${row.volume_number}`);
+        } else if (row.target_type === "series" && row.books_count) {
+          subParts.push(`${row.books_count} vol(s)`);
+        }
+        if (row.library_name) subParts.push(row.library_name);
+        if (subParts.length) {
+          const subDiv = el("div", null, subParts.join(" • "));
+          subDiv.style.fontSize = "0.75rem";
+          subDiv.style.color = "var(--color-text-muted)";
+          subDiv.style.marginTop = "0.25rem";
+          tdTitle.appendChild(subDiv);
+        }
+
+        // Col 2: Current Metadata summary
+        const tdMeta = el("td");
+        tdMeta.style.padding = "0.6rem 0.65rem";
+        tdMeta.style.borderTop = "1px solid var(--color-border)";
+        tdMeta.style.verticalAlign = "top";
+
+        const metaLines = el("div");
+        metaLines.style.display = "flex";
+        metaLines.style.flexDirection = "column";
+        metaLines.style.gap = "0.25rem";
+        metaLines.style.fontSize = "0.76rem";
+
+        if (row.authors && row.authors.length) {
+          metaLines.appendChild(el("div", null, `Authors: ${row.authors.join(", ")}`));
+        } else {
+          const noAuth = el("div", null, "No authors");
+          noAuth.style.color = "var(--color-text-muted)";
+          metaLines.appendChild(noAuth);
+        }
+
+        const pillRow = el("div");
+        pillRow.style.display = "flex";
+        pillRow.style.gap = "0.3rem";
+        pillRow.style.flexWrap = "wrap";
+        pillRow.appendChild(el("span", "chip-pill", `${row.genres_count || 0} genres`));
+        pillRow.appendChild(el("span", "chip-pill", `${row.tags_count || 0} tags`));
+        if (row.language) pillRow.appendChild(el("span", "chip-pill", row.language));
+        if (row.publisher) pillRow.appendChild(el("span", "chip-pill", row.publisher));
+        if (!row.has_description) pillRow.appendChild(el("span", "chip-pill chip-pill-danger", "No desc"));
+        metaLines.appendChild(pillRow);
+        tdMeta.appendChild(metaLines);
+
+        // Col 3: Drop or Paste Link Input + Fetch button
+        const tdDrop = el("td");
+        tdDrop.style.padding = "0.6rem 0.65rem";
+        tdDrop.style.borderTop = "1px solid var(--color-border)";
+        tdDrop.style.verticalAlign = "top";
+
+        const inputRow = el("div");
+        inputRow.style.display = "flex";
+        inputRow.style.gap = "0.4rem";
+        inputRow.style.alignItems = "center";
+
+        const input = document.createElement("input");
+        input.type = "text";
+        input.className = "form-control manual-link-input";
+        input.value = row.selected_url || "";
+        input.placeholder = "Drop or paste MangaBaka / J-Novel / BookWalker / Koakuma link...";
+
+        const fetchBtn = el("button", "btn btn-primary btn-sm", "Fetch");
+        fetchBtn.type = "button";
+
+        inputRow.append(input, fetchBtn);
+        tdDrop.appendChild(inputRow);
+
+        // Col 4: Status & Actions
+        const tdStatus = el("td");
+        tdStatus.style.padding = "0.6rem 0.65rem";
+        tdStatus.style.borderTop = "1px solid var(--color-border)";
+        tdStatus.style.verticalAlign = "top";
+        renderManualRowStatus(row, tdStatus);
+
+        const uiRefs = { input, fetchBtn, statusWrap: tdStatus };
+
+        fetchBtn.addEventListener("click", () => submitManualMatch(row, input.value, uiRefs));
+        input.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            submitManualMatch(row, input.value, uiRefs);
+          }
+        });
+        input.addEventListener("paste", () => {
+          const autoFetch = Boolean(document.getElementById("manual-auto-fetch")?.checked);
+          window.setTimeout(() => {
+            if (autoFetch && looksLikeDirectLink(input.value)) {
+              submitManualMatch(row, input.value, uiRefs);
+            }
+          }, 0);
+        });
+
+        tr.addEventListener("dragover", (ev) => {
+          ev.preventDefault();
+          if (ev.dataTransfer) ev.dataTransfer.dropEffect = "copy";
+          tr.classList.add("drop-target-active");
+        });
+        tr.addEventListener("dragleave", (ev) => {
+          if (!tr.contains(ev.relatedTarget)) {
+            tr.classList.remove("drop-target-active");
+          }
+        });
+        tr.addEventListener("drop", (ev) => {
+          ev.preventDefault();
+          tr.classList.remove("drop-target-active");
+          const dropped = extractDroppedUrl(ev.dataTransfer);
+          if (!dropped) return;
+          input.value = dropped;
+          const autoFetch = Boolean(document.getElementById("manual-auto-fetch")?.checked);
+          if (autoFetch) {
+            submitManualMatch(row, dropped, uiRefs);
+          }
+        });
+
+        tr.append(tdTitle, tdMeta, tdDrop, tdStatus);
+        tbody.appendChild(tr);
+      });
+    }
+
+    if (totalEl) totalEl.textContent = `${state.manualTotal} item${state.manualTotal === 1 ? "" : "s"}`;
+    if (scrollStatus) scrollStatus.textContent = `Loaded ${state.manualItems.length} of ${state.manualTotal} item(s)`;
+    if (loadMoreBtn) loadMoreBtn.style.display = state.manualHasMore ? "inline-flex" : "none";
+  }
+
+  async function loadManualCatalog(reset = true) {
+    if (state.manualLoading) return;
+    if (reset) {
+      state.manualPage = 0;
+      state.manualItems = [];
+      state.manualHasMore = false;
+    }
+
+    state.manualLoading = true;
+    try {
+      const targetType = document.getElementById("manual-target-type")?.value || "book";
+      const libVal = document.getElementById("manual-library-select")?.value || "";
+      const searchVal = document.getElementById("manual-search-input")?.value?.trim() || "";
+      const missingOnly = Boolean(document.getElementById("manual-missing-only")?.checked);
+      const unmappedOnly = Boolean(document.getElementById("manual-unmapped-only")?.checked);
+
+      const params = new URLSearchParams({
+        target_type: targetType,
+        page: String(state.manualPage),
+        size: String(state.manualSize),
+        missing_only: String(missingOnly),
+        unmapped_only: String(unmappedOnly),
+      });
+      if (libVal) params.set("library_id", libVal);
+      if (searchVal) params.set("search", searchVal);
+
+      const data = await apiJson(`/admin/api/mapping/catalog?${params.toString()}`);
+      const newRows = data.items || [];
+      state.manualTotal = Number(data.total || 0);
+      state.manualHasMore = Boolean(data.has_more);
+      state.manualLoaded = true;
+
+      if (reset) {
+        state.manualItems = newRows;
+      } else {
+        state.manualItems = state.manualItems.concat(newRows);
+      }
+      renderManualRows(newRows, !reset);
+      if (state.manualHasMore) state.manualPage += 1;
+    } catch (err) {
+      showBanner(`Failed to load catalog: ${err.message}`, true);
+    } finally {
+      state.manualLoading = false;
+    }
   }
 
   document.addEventListener("DOMContentLoaded", async () => {

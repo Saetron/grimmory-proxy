@@ -143,8 +143,20 @@
     </div>
   </div>
 
-  <!-- Status Filter Tabs -->
-  <div class="tab-bar" id="mapping-status-tabs" style="margin-bottom: 1rem; flex-wrap: wrap;">
+  <!-- Mode Switcher Tabs -->
+  <div class="tab-bar" id="mapping-mode-tabs" style="margin-bottom: 1rem;">
+    <button type="button" class="tab-btn active" data-mode="queue">
+      Approval Queue (<span id="count-mode-queue">{{ counts.get('pending_review', 0) }}</span>)
+    </button>
+    <button type="button" class="tab-btn" data-mode="manual">
+      Manual Match Table
+    </button>
+  </div>
+
+  <!-- Queue Mode Panel -->
+  <div id="mapping-panel-queue">
+    <!-- Status Filter Tabs -->
+    <div class="tab-bar" id="mapping-status-tabs" style="margin-bottom: 1rem; flex-wrap: wrap;">
     <button type="button" class="tab-btn active" data-status="pending_review">
       Ready for Review (<span id="count-pending_review">{{ counts.get('pending_review', 0) }}</span>)
     </button>
@@ -283,6 +295,83 @@
             <button type="button" id="btn-delete-item" class="btn btn-danger-ghost btn-sm">Remove</button>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+  </div>
+
+  <!-- Manual Match Table Mode Panel -->
+  <div id="mapping-panel-manual" style="display: none;">
+    <div class="panel-card" style="margin-bottom: 0;">
+      <div class="panel-header" style="margin-bottom: 0.75rem; flex-wrap: wrap; gap: 0.75rem;">
+        <div>
+          <div class="panel-title">Manual Match Table</div>
+          <div style="font-size: 0.78rem; color: var(--color-text-muted); margin-top: 0.15rem;">
+            Scroll through all books or series and drag-and-drop or paste a MangaBaka, J-Novel Club, BOOK☆WALKER, or Koakuma link onto any row to fetch metadata directly.
+          </div>
+        </div>
+        <span id="manual-total-label" class="chip-pill">0 items</span>
+      </div>
+
+      <!-- Filter Toolbar -->
+      <div style="display: flex; gap: 0.65rem; flex-wrap: wrap; align-items: flex-end; margin-bottom: 0.85rem;">
+        <div>
+          <label for="manual-target-type" style="display: block; font-size: 0.75rem; color: var(--color-text-muted); margin-bottom: 0.2rem;">View</label>
+          <select id="manual-target-type" class="form-control" style="width: auto; min-width: 175px;">
+            <option value="book">Books (All Volumes)</option>
+            <option value="series">Series</option>
+          </select>
+        </div>
+        <div>
+          <label for="manual-library-select" style="display: block; font-size: 0.75rem; color: var(--color-text-muted); margin-bottom: 0.2rem;">Library</label>
+          <select id="manual-library-select" class="form-control" style="width: auto; min-width: 155px;">
+            <option value="">All Libraries</option>
+            {% for lib in libraries %}
+              <option value="{{ lib.id }}">{{ lib.name }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div style="flex: 1; min-width: 220px;">
+          <label for="manual-search-input" style="display: block; font-size: 0.75rem; color: var(--color-text-muted); margin-bottom: 0.2rem;">Search Title or Series</label>
+          <input type="text" id="manual-search-input" class="form-control" placeholder="Filter books or series...">
+        </div>
+        <div style="display: flex; gap: 0.85rem; flex-wrap: wrap; align-items: center; padding-bottom: 0.4rem; font-size: 0.8rem;">
+          <label style="display: inline-flex; align-items: center; gap: 0.3rem; cursor: pointer;">
+            <input type="checkbox" id="manual-missing-only">
+            <span>Missing metadata only</span>
+          </label>
+          <label style="display: inline-flex; align-items: center; gap: 0.3rem; cursor: pointer;">
+            <input type="checkbox" id="manual-unmapped-only">
+            <span>Unmapped only</span>
+          </label>
+          <label style="display: inline-flex; align-items: center; gap: 0.3rem; cursor: pointer;">
+            <input type="checkbox" id="manual-auto-fetch" checked>
+            <span>Auto-fetch on drop/paste</span>
+          </label>
+        </div>
+        <div>
+          <button type="button" id="btn-manual-refresh" class="btn btn-secondary btn-sm">Refresh</button>
+        </div>
+      </div>
+
+      <!-- Scrollable Table Container -->
+      <div id="manual-match-scroll" class="manual-match-scroll">
+        <table class="data-table manual-match-table" style="width: 100%; border-collapse: collapse; font-size: 0.82rem;">
+          <thead>
+            <tr>
+              <th style="text-align: left; width: 27%;">Book / Series</th>
+              <th style="text-align: left; width: 23%;">Current Metadata</th>
+              <th style="text-align: left; width: 32%;">Drop or Paste Provider Link</th>
+              <th style="text-align: left; width: 18%;">Status &amp; Action</th>
+            </tr>
+          </thead>
+          <tbody id="manual-match-tbody"></tbody>
+        </table>
+      </div>
+
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 0.75rem; font-size: 0.8rem;">
+        <span id="manual-scroll-status" style="color: var(--color-text-muted);">Loaded 0 items</span>
+        <button type="button" id="btn-manual-load-more" class="btn btn-secondary btn-sm" style="display: none;">Load More</button>
       </div>
     </div>
   </div>

@@ -326,6 +326,56 @@ class MetadataMappingService:
             "total_evaluated": len(rows),
         }
 
+    async def manual_match_by_url(
+        self,
+        target_type: Literal["series", "book"],
+        target_id: str,
+        url: str,
+    ) -> Dict[str, Any]:
+        cleaned_url = str(url or "").strip()
+        if not cleaned_url:
+            raise ValueError("Please enter or drop a provider link or search query")
+
+        tid = str(target_id).strip()
+        if not tid:
+            raise ValueError("Missing target_id")
+
+        if target_type == "series":
+            rows = await self.db.get_series_for_mapping_enqueue(target_ids=[tid])
+            if not rows:
+                raise ValueError(f"Series '{tid}' not found")
+            row = rows[0]
+            item_payload = {
+                "target_type": "series",
+                "target_id": tid,
+                "library_id": int(row.get("library_id") or 1),
+                "target_name": str(row.get("name") or f"Series {tid}"),
+                "series_name": str(row.get("name") or ""),
+                "volume_number": None,
+                "providers": list(ALL_PROVIDERS),
+            }
+        else:
+            rows = await self.db.get_books_for_mapping_enqueue(target_ids=[tid])
+            if not rows:
+                raise ValueError(f"Book '{tid}' not found")
+            row = rows[0]
+            b_name = str(row.get("name") or f"Book {row['id']}")
+            item_payload = {
+                "target_type": "book",
+                "target_id": str(row["id"]),
+                "library_id": int(row.get("library_id") or 1),
+                "target_name": b_name,
+                "series_name": str(row.get("series_name") or ""),
+                "volume_number": extract_volume_number(b_name, row.get("number")),
+                "providers": list(ALL_PROVIDERS),
+            }
+
+        q_item = await self.db.upsert_manual_mapping_item(item_payload)
+        fetched = await self.fetch_item(int(q_item["id"]), custom_query=cleaned_url)
+        if fetched is None:
+            raise ValueError("Failed to load mapping queue item")
+        return fetched
+
     async def fetch_item(
         self,
         queue_id: int,

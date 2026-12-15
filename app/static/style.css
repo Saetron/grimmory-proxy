@@ -966,3 +966,42 @@ code {
   background: rgba(99, 102, 241, 0.12);
 }
 
+/* Manual Match Scrollable Drop-Link Table */
+.manual-match-scroll {
+  max-height: 68vh;
+  overflow-y: auto;
+  overflow-x: auto;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.manual-match-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--color-surface);
+  border-bottom: 1px solid var(--color-border);
+  padding: 0.55rem 0.65rem;
+}
+
+.manual-match-row {
+  transition: background 0.15s ease, outline-color 0.15s ease;
+}
+
+.manual-match-row:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.manual-match-row.drop-target-active {
+  background: rgba(99, 102, 241, 0.14);
+  outline: 2px dashed var(--color-primary);
+  outline-offset: -2px;
+}
+
+.manual-link-input {
+  flex: 1;
+  min-width: 190px;
+  font-size: 0.8rem;
+}
+
