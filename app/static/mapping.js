@@ -61,8 +61,19 @@
     while (node.firstChild) node.removeChild(node.firstChild);
   }
 
-  function isSafeHttpUrl(url) {
-    return typeof url === "string" && /^https?:\/\//i.test(url.trim());
+  function toSafeHttpUrl(url) {
+    if (typeof url !== "string") return null;
+    const trimmed = url.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return parsed.href;
+      }
+    } catch (_) {
+      return null;
+    }
+    return null;
   }
 
   function showBanner(msg, isError = false) {
@@ -434,9 +445,10 @@
     const linkWrap = document.getElementById("insp-source-link-wrap");
     if (linkWrap) {
       clearNode(linkWrap);
-      if (isSafeHttpUrl(item.selected_url)) {
+      const safeHref = toSafeHttpUrl(item.selected_url);
+      if (safeHref) {
         const a = el("a", "btn btn-secondary btn-sm", "Open Source Page");
-        a.href = item.selected_url;
+        a.href = safeHref;
         a.target = "_blank";
         a.rel = "noopener noreferrer";
         linkWrap.appendChild(a);
@@ -845,7 +857,7 @@
       row.queue_id = qItem.id;
       row.queue_status = qItem.status;
       row.selected_provider = qItem.selected_provider;
-      row.selected_url = qItem.selected_url || cleaned;
+      row.selected_url = qItem.selected_url || null;
       row.confidence = qItem.confidence;
       row.error_message = qItem.error_message;
       if (input && qItem.selected_url) input.value = qItem.selected_url;
@@ -909,9 +921,10 @@
       reviewBtn.addEventListener("click", () => openItemInReviewQueue(row));
       actions.appendChild(reviewBtn);
     }
-    if (isSafeHttpUrl(row.selected_url)) {
+    const safeHref = toSafeHttpUrl(row.selected_url);
+    if (safeHref) {
       const srcLink = el("a", "btn btn-ghost btn-sm", "Source");
-      srcLink.href = row.selected_url;
+      srcLink.href = safeHref;
       srcLink.target = "_blank";
       srcLink.rel = "noopener noreferrer";
       actions.appendChild(srcLink);

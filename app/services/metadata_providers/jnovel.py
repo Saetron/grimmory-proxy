@@ -3,6 +3,7 @@ import logging
 import re
 import time
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 import httpx
 
@@ -17,7 +18,8 @@ from app.services.metadata_providers.base import (
 logger = logging.getLogger("grimmory_proxy.providers.jnovel")
 
 JNOVEL_API_BASE = "https://labs.j-novel.club"
-_JNOVEL_URL_RE = re.compile(r"j-novel\.club/(?:series|s)/([^/?#]+)", re.IGNORECASE)
+_ALLOWED_JNOVEL_HOSTS = frozenset({"j-novel.club", "www.j-novel.club"})
+_JNOVEL_PATH_RE = re.compile(r"^/(?:series|s)/([^/?#]+)", re.IGNORECASE)
 
 _JNOVEL_GENRE_MAP = {
     "NOVEL": "Light Novel",
@@ -78,11 +80,19 @@ class JNovelClubProvider(BaseMetadataProvider):
         return resp.json() if resp.content else {}
 
     def supports_url(self, url: str) -> bool:
-        return bool(_JNOVEL_URL_RE.search(str(url or "").strip()))
+        return self.extract_slug_from_url(url) is not None
 
     @staticmethod
     def extract_slug_from_url(url: str) -> Optional[str]:
-        m = _JNOVEL_URL_RE.search(str(url or "").strip())
+        raw = str(url or "").strip()
+        if not raw:
+            return None
+        parsed = urlparse(raw)
+        if parsed.scheme.lower() not in ("http", "https"):
+            return None
+        if (parsed.hostname or "").lower() not in _ALLOWED_JNOVEL_HOSTS:
+            return None
+        m = _JNOVEL_PATH_RE.match(parsed.path or "")
         return m.group(1).strip() if m else None
 
     @staticmethod

@@ -1107,3 +1107,52 @@ async def test_manual_match_catalog_and_link_drop(tmp_path, monkeypatch):
                 await wdb.execute("DELETE FROM series WHERE id IN ('940-epub', '941-cbz')")
                 await wdb.execute("DELETE FROM libraries WHERE id = 94")
                 await wdb.commit()
+
+
+@pytest.mark.asyncio
+async def test_provider_url_validation_rejects_spoofed_hosts(tmp_path):
+    # 1. Provider URL matching rejects substring-in-path / suffix bypasses (CodeQL #17)
+    bw = BookWalkerProvider()
+    assert bw.supports_url("https://bookwalker.com/series/30TVF0GJSM1G/nia-liston")
+    assert bw.supports_url("https://www.bookwalker.com/volume/23D2B0KW0X50/nia-liston")
+    assert not bw.supports_url("https://evil.example/bookwalker.com/series/30TVF0GJSM1G")
+    assert not bw.supports_url("https://evil-bookwalker.com/series/30TVF0GJSM1G")
+    assert not bw.supports_url("javascript://bookwalker.com/series/30TVF0GJSM1G")
+    with pytest.raises(ValueError, match="allowed BookWalker host"):
+        await bw._fetch_html("https://evil.example/bookwalker.com/series/30TVF0GJSM1G")
+
+    jn = JNovelClubProvider()
+    assert jn.supports_url("https://j-novel.club/series/putting-a-price-on-world-peace")
+    assert jn.supports_url("https://www.j-novel.club/s/putting-a-price-on-world-peace")
+    assert not jn.supports_url("https://evil.example/j-novel.club/series/test")
+    assert not jn.supports_url("https://evil-j-novel.club/series/test")
+
+    # 2. MangaBaka find_bookwalker_links skips spoofed host links in series_links
+    mb_db = tmp_path / "mb_sec.sqlite"
+    _create_mock_mangabaka_db(mb_db)
+    conn = sqlite3.connect(str(mb_db))
+    try:
+        conn.execute(
+            "INSERT INTO series_links VALUES (?, ?, ?, ?)",
+            (101, "https://evil.example/bookwalker.com/series/FAKE123", "Spoofed", 0),
+        )
+        conn.execute(
+            "INSERT INTO series_links VALUES (?, ?, ?, ?)",
+            (101, "https://evil-bookwalker.com/series/FAKE456", "Spoofed2", 0),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    mgr = MangaBakaDumpManager(db_path=str(mb_db))
+    mb_prov = MangaBakaProvider(dump_manager=mgr)
+    bw_links = await mb_prov.find_bookwalker_links("Nia Liston", limit=5)
+    assert [u for u, _ in bw_links] == [
+        "https://bookwalker.com/series/30TVF0GJSM1G/nia-liston-the-merciless-maiden"
+    ]
+
+    # 3. mapping.js removes raw DOM/DataTransfer fallback & uses toSafeHttpUrl (CodeQL #18, #19, #20)
+    js_text = Path("app/static/mapping.js").read_text(encoding="utf-8")
+    assert "qItem.selected_url || cleaned" not in js_text
+    assert "function toSafeHttpUrl" in js_text
+    assert "new URL(trimmed)" in js_text

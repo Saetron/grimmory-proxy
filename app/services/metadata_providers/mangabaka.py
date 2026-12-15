@@ -9,6 +9,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 import httpx
 
@@ -544,7 +545,13 @@ class MangaBakaProvider(BaseMetadataProvider):
             seen = set()
             for cand in candidates:
                 for link in (cand.extra or {}).get("links") or []:
-                    if "bookwalker.com/" in link.lower() and link not in seen:
+                    parsed = urlparse(str(link or "").strip())
+                    host = (parsed.hostname or "").lower()
+                    if (
+                        parsed.scheme in ("http", "https")
+                        and (host == "bookwalker.com" or host.endswith(".bookwalker.com"))
+                        and link not in seen
+                    ):
                         seen.add(link)
                         urls.append((link, cand.confidence))
                         if len(urls) >= limit:

@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **CodeQL URL & DOM Taint Remediation (`#17`, `#18`, `#19`, `#20`)**:
+  - Replaced substring matching in `MangaBakaProvider.find_bookwalker_links()` (`app/services/metadata_providers/mangabaka.py`) and hardened `BookWalkerProvider` (`app/services/metadata_providers/bookwalker.py`) and `JNovelClubProvider` (`app/services/metadata_providers/jnovel.py`) with strict `urllib.parse.urlparse()` scheme (`http`/`https`) and allowlisted hostname checks to block spoofed-host URL bypasses and SSRF vectors.
+  - Updated `app/static/mapping.js` to never fall back to raw untrusted dropped/pasted strings in `row.selected_url` (`qItem.selected_url || null`) and to canonicalize all `Source` anchor `href` attributes through `toSafeHttpUrl()` using `new URL(...)`.
+
+### Fixed
+- **GitHub Pages Docs Deployment Artifact Race**:
+  - Split `.github/workflows/docs.yml` into separate `build` and `deploy` (`needs: build`) jobs so `actions/deploy-pages@v5` reliably finds the `github-pages` artifact uploaded by `actions/upload-pages-artifact@v5`.
+
 ## [1.14.4] - 2026-12-15
 
 ### Added

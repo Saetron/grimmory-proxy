@@ -5,6 +5,7 @@ import logging
 import re
 import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 import httpx
 
@@ -21,8 +22,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger("grimmory_proxy.providers.bookwalker")
 
 BOOKWALKER_BASE_URL = "https://bookwalker.com"
+_ALLOWED_BOOKWALKER_HOSTS = frozenset({"bookwalker.com", "www.bookwalker.com"})
 
-_BW_URL_RE = re.compile(r"bookwalker\.com/(volume|series)/([A-Z0-9]+)(?:/([^?#\s]+))?", re.IGNORECASE)
+_BW_PATH_RE = re.compile(r"^/(volume|series)/([A-Z0-9]+)(?:/([^?#\s]+))?", re.IGNORECASE)
 _LD_JSON_RE = re.compile(r"<script[^>]*type=[\"']application/ld\+json[\"'][^>]*>(.*?)</script>", re.DOTALL | re.IGNORECASE)
 _TITLE_TAG_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.DOTALL | re.IGNORECASE)
 _META_DESC_RE = re.compile(
@@ -93,18 +95,40 @@ class BookWalkerProvider(BaseMetadataProvider):
             self._client = None
 
     def supports_url(self, url: str) -> bool:
-        return bool(_BW_URL_RE.search(str(url or "").strip()))
+        return self.parse_url_info(url) is not None
 
     @staticmethod
     def parse_url_info(url: str) -> Optional[Tuple[str, str]]:
-        m = _BW_URL_RE.search(str(url or "").strip())
+        raw = str(url or "").strip()
+        if not raw:
+            return None
+        parsed = urlparse(raw)
+        if parsed.scheme.lower() not in ("http", "https"):
+            return None
+        if (parsed.hostname or "").lower() not in _ALLOWED_BOOKWALKER_HOSTS:
+            return None
+        m = _BW_PATH_RE.match(parsed.path or "")
         if not m:
             return None
         return m.group(1).lower(), m.group(2)
 
     async def _fetch_html(self, url_or_path: str) -> str:
         client = self._ensure_client()
-        target = url_or_path if url_or_path.startswith("http") else f"{BOOKWALKER_BASE_URL}{url_or_path}"
+        raw = str(url_or_path or "").strip()
+        if raw.lower().startswith(("http://", "https://")):
+            parsed = urlparse(raw)
+            if (
+                parsed.scheme.lower() not in ("http", "https")
+                or (parsed.hostname or "").lower() not in _ALLOWED_BOOKWALKER_HOSTS
+            ):
+                raise ValueError("URL host is not an allowed BookWalker host")
+            path_part = parsed.path or "/"
+            target = f"{BOOKWALKER_BASE_URL}{path_part}"
+            if parsed.query:
+                target = f"{target}?{parsed.query}"
+        else:
+            path_part = raw if raw.startswith("/") else f"/{raw}"
+            target = f"{BOOKWALKER_BASE_URL}{path_part}"
         async with self._get_lock():
             elapsed = time.monotonic() - self._last_req_ts
             if elapsed < self._min_interval:
