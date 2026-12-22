@@ -4044,6 +4044,61 @@ async def test_user_sync_single_fetch_and_memory_cache_eviction():
     assert await cache.get("d") == 4
 
 
+@pytest.mark.asyncio
+async def test_grimmory_get_sync_token_retries_on_read_timeout(monkeypatch):
+    import httpx
+    from app.clients.grimmory import GrimmoryClient
+    from app.config import settings
+    from app.models.grimmory import GrimmoryLoginResponse
+
+    monkeypatch.setattr(settings, "sync_username", "sync_u")
+    monkeypatch.setattr(settings, "sync_password", "sync_p")
+
+    client = GrimmoryClient("http://example.invalid")
+    calls = []
+
+    async def _flaky_login(username, password, timeout=15.0):
+        calls.append(timeout)
+        if len(calls) < 3:
+            raise httpx.ReadTimeout("")
+        return GrimmoryLoginResponse(accessToken="tok_ok", expires=7200)
+
+    monkeypatch.setattr(client, "login", _flaky_login)
+    try:
+        tok = await client.get_sync_token(force=True, max_retries=2, base_delay=0.0)
+        assert tok == "tok_ok"
+        assert calls == [30.0, 30.0, 30.0]
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_grimmory_get_sync_token_does_not_retry_on_401(monkeypatch):
+    import httpx
+    from app.clients.grimmory import GrimmoryClient
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "sync_username", "sync_u")
+    monkeypatch.setattr(settings, "sync_password", "sync_p")
+
+    client = GrimmoryClient("http://example.invalid")
+    calls = []
+
+    async def _unauth_login(username, password, timeout=15.0):
+        calls.append(timeout)
+        req = httpx.Request("POST", "http://example.invalid/api/v1/auth/login")
+        resp = httpx.Response(401, request=req)
+        raise httpx.HTTPStatusError("Unauthorized", request=req, response=resp)
+
+    monkeypatch.setattr(client, "login", _unauth_login)
+    try:
+        with pytest.raises(httpx.HTTPStatusError):
+            await client.get_sync_token(force=True, max_retries=2, base_delay=0.0)
+        assert calls == [30.0]
+    finally:
+        await client.close()
+
+
 
 
 

@@ -14,6 +14,7 @@
   const STATUS_LABELS = {
     pending_fetch: "Queued",
     fetching: "Fetching",
+    applying: "Applying",
     pending_review: "Ready for Review",
     no_match: "No Match",
     applied: "Applied",
@@ -84,6 +85,7 @@
     bgRunning: null,
     bgCompleted: 0,
     bgErrors: 0,
+    lastApplySeq: Number(initialState.apply_status?.seq || 0),
   };
 
   const SERIES_TYPE_LABELS = {
@@ -112,18 +114,18 @@
     return "";
   }
 
-  function updateBgJobsBar() {
+  function updateApplyStatusBar(applyStatus) {
     const bar = document.getElementById("mapping-bg-jobs-bar");
     const textEl = document.getElementById("mapping-bg-jobs-text");
     if (!bar || !textEl) return;
-    if (!state.bgRunning && !state.bgQueue.length) {
+    if (!applyStatus || (!applyStatus.is_running && !(applyStatus.queued_count > 0))) {
       bar.style.display = "none";
       return;
     }
-    const queuedCount = state.bgQueue.length;
-    const suffix = queuedCount > 0 ? ` (${queuedCount} more queued)` : "";
-    const currentLabel = state.bgRunning ? state.bgRunning.label : state.bgQueue[0].label;
-    textEl.textContent = `Background mapping: applying "${currentLabel}"${suffix}...`;
+    const qCnt = Number(applyStatus.queued_count || 0);
+    const suffix = qCnt > 0 ? ` (${qCnt} more queued)` : "";
+    const curLabel = applyStatus.current_label || "metadata";
+    textEl.textContent = `Background mapping: applying "${curLabel}"${suffix}...`;
     bar.style.display = "flex";
   }
 
@@ -131,52 +133,6 @@
     if (!manualCtx || !manualCtx.statusWrap) return;
     clearNode(manualCtx.statusWrap);
     manualCtx.statusWrap.appendChild(el("span", pillClass, text));
-  }
-
-  async function processBackgroundMappingQueue() {
-    if (state.bgRunning) return;
-    const nextJob = state.bgQueue.shift();
-    if (!nextJob) {
-      updateBgJobsBar();
-      return;
-    }
-    state.bgRunning = nextJob;
-    updateBgJobsBar();
-    setManualRowBadge(nextJob.manualCtx, "Applying...", "chip-pill chip-pill-primary");
-
-    try {
-      await nextJob.runFn();
-      state.bgCompleted += 1;
-    } catch (err) {
-      state.bgErrors += 1;
-      if (nextJob.manualCtx && nextJob.manualCtx.row) {
-        nextJob.manualCtx.row.error_message = err.message;
-        renderManualRowStatus(nextJob.manualCtx.row, nextJob.manualCtx.statusWrap);
-      }
-      showBanner(`Background mapping failed for "${nextJob.label}": ${err.message}`, true);
-    } finally {
-      state.bgRunning = null;
-      if (state.bgQueue.length > 0) {
-        updateBgJobsBar();
-        processBackgroundMappingQueue();
-      } else {
-        updateBgJobsBar();
-        state.bgCompleted = 0;
-        state.bgErrors = 0;
-      }
-    }
-  }
-
-  function enqueueBackgroundMappingJob(label, manualCtx, runFn) {
-    const isBusy = Boolean(state.bgRunning || state.bgQueue.length);
-    state.bgQueue.push({ label, manualCtx: manualCtx || null, runFn });
-    setManualRowBadge(manualCtx, isBusy ? "Queued..." : "Applying...", "chip-pill chip-pill-primary");
-    updateBgJobsBar();
-    if (!state.bgRunning) {
-      processBackgroundMappingQueue();
-    } else {
-      showBanner(`Queued "${label}" in background (${state.bgQueue.length} waiting).`);
-    }
   }
 
   function el(tag, className, text) {
@@ -242,7 +198,7 @@
 
   function updateCounts(counts) {
     if (!counts) return;
-    const queued = (counts.pending_fetch || 0) + (counts.fetching || 0);
+    const queued = (counts.pending_fetch || 0) + (counts.fetching || 0) + (counts.applying || 0);
     const map = {
       pending_review: counts.pending_review || 0,
       pending_fetch: queued,
@@ -366,9 +322,28 @@
           updateMangaBakaCard(st.mangabaka_status);
           updateBookWalkerCard(st.bookwalker_status);
           updateWorkerCard(st.worker_status);
-          await loadQueue(false);
+          updateApplyStatusBar(st.apply_status);
+
+          const applySeq = Number(st.apply_status?.seq || 0);
+          if (applySeq > state.lastApplySeq) {
+            state.lastApplySeq = applySeq;
+            if (st.apply_status?.last_message) {
+              showBanner(st.apply_status.last_message, Boolean(st.apply_status.last_error));
+            }
+            if (state.mode === "manual") {
+              await loadManualCatalog(true);
+            } else if (state.mode === "missing") {
+              await loadMissingBooks();
+            } else {
+              await loadQueue(true);
+            }
+          } else if (state.mode === "queue") {
+            await loadQueue(false);
+          }
+
           const stillBusy = Boolean(
             (st.worker_status && st.worker_status.is_running) ||
+            (st.apply_status && (st.apply_status.is_running || st.apply_status.queued_count > 0)) ||
             (st.mangabaka_status && st.mangabaka_status.is_downloading) ||
             (st.bookwalker_status && st.bookwalker_status.is_downloading)
           );
@@ -811,14 +786,13 @@
         field_modes: fieldModes,
         apply_rules: applyRules,
         writeback,
+        background: true,
       },
     });
     updateCounts(res.counts);
     updateMissingCount(res.missing_count);
-    const wbMsg = writeback
-      ? `, Grimmory writeback succeeded for ${res.written_back_books || 0}, failed ${res.error_count || 0}`
-      : " (local proxy only)";
-    showBanner(`Applied "${item.target_name || item.series_name || ""}" to ${res.affected_books || 0} book(s)${wbMsg}.`, Boolean(res.error_count));
+    updateApplyStatusBar(res.apply_status);
+    showBanner(`Queued "${item.target_name || item.series_name || ""}" to apply in background.`);
     if (manualCtx && manualCtx.row && res.item) {
       manualCtx.row.queue_id = res.item.id;
       manualCtx.row.queue_status = res.item.status;
@@ -832,6 +806,7 @@
         await loadQueue(true);
       }
     }
+    ensurePolling(true);
   }
 
   async function handleApprove(writeback) {
@@ -985,13 +960,10 @@
     const manualCtx = state.bwModalFromManualRow;
     const jobLabel = item.target_name || item.series_name || `Series #${item.target_id}`;
 
-    // Close modal immediately so the user can continue queuing up more matches
+    // Close modal immediately and hand off to the server-side background apply queue
     closeBookWalkerSeriesModal();
-    if (state.mode === "queue" && (state.statusFilter === "pending_review" || state.statusFilter === "no_match")) {
-      advanceToNextAfterMutation(item.id);
-    }
-
-    enqueueBackgroundMappingJob(jobLabel, manualCtx, async () => {
+    setManualRowBadge(manualCtx, "Applying...", "chip-pill chip-pill-primary");
+    try {
       const res = await apiJson(`/admin/api/mapping/queue/${item.id}/bookwalker-series-apply`, {
         method: "POST",
         body: {
@@ -999,24 +971,34 @@
           field_modes: fieldModes,
           apply_rules: applyRules,
           writeback,
+          background: true,
         },
       });
       updateCounts(res.counts);
       updateMissingCount(res.missing_count);
-      const msg = `Mapped "${jobLabel}": ${res.affected_books || 0} book(s) (${res.skipped_books || 0} skipped, ${res.written_back_books || 0} written back${res.error_count ? `, ${res.error_count} error(s)` : ""}).`;
-      showBanner(msg, Boolean(res.error_count));
-
+      updateApplyStatusBar(res.apply_status);
+      showBanner(`Queued "${jobLabel}" to apply in background.`);
       if (manualCtx && manualCtx.row && res.item) {
         manualCtx.row.queue_id = res.item.id;
         manualCtx.row.queue_status = res.item.status;
         manualCtx.row.error_message = res.item.error_message;
         renderManualRowStatus(manualCtx.row, manualCtx.statusWrap);
       }
-
-      if (state.mode === "queue" && state.statusFilter !== "pending_review" && state.statusFilter !== "no_match") {
-        await loadQueue(true);
+      if (state.mode === "queue") {
+        if (state.statusFilter === "pending_review" || state.statusFilter === "no_match") {
+          advanceToNextAfterMutation(item.id);
+        } else {
+          await loadQueue(true);
+        }
       }
-    });
+      ensurePolling(true);
+    } catch (err) {
+      if (manualCtx && manualCtx.row) {
+        manualCtx.row.error_message = err.message;
+        renderManualRowStatus(manualCtx.row, manualCtx.statusWrap);
+      }
+      showBanner(`Failed to queue "${jobLabel}": ${err.message}`, true);
+    }
   }
 
   function bindEvents() {
@@ -1345,14 +1327,17 @@
     document.getElementById("btn-bw-modal-close")?.addEventListener("click", closeBookWalkerSeriesModal);
     document.getElementById("btn-bw-modal-cancel")?.addEventListener("click", closeBookWalkerSeriesModal);
     document.getElementById("btn-bw-modal-confirm")?.addEventListener("click", confirmBookWalkerSeriesMapping);
-    document.getElementById("btn-bw-modal-series-only")?.addEventListener("click", () => {
+    document.getElementById("btn-bw-modal-series-only")?.addEventListener("click", async () => {
       const item = state.bwModalItem;
       const wb = Boolean(state.bwModalWriteback);
       const manualCtx = state.bwModalFromManualRow;
       closeBookWalkerSeriesModal();
       if (!item) return;
-      const jobLabel = item.target_name || item.series_name || `Series #${item.target_id}`;
-      enqueueBackgroundMappingJob(jobLabel, manualCtx, () => applySeriesFallbackDirectly(item, wb, manualCtx));
+      try {
+        await applySeriesFallbackDirectly(item, wb, manualCtx);
+      } catch (err) {
+        showBanner(err.message, true);
+      }
     });
     document.getElementById("bw-series-modal")?.addEventListener("click", (ev) => {
       if (ev.target && ev.target.id === "bw-series-modal") closeBookWalkerSeriesModal();
@@ -2523,10 +2508,13 @@
     updateMangaBakaCard(initialState.mangabaka_status);
     updateBookWalkerCard(initialState.bookwalker_status);
     updateWorkerCard(initialState.worker_status);
+    updateApplyStatusBar(initialState.apply_status);
     bindEvents();
 
     const busy = Boolean(
       initialState.worker_status?.is_running ||
+      initialState.apply_status?.is_running ||
+      (initialState.apply_status?.queued_count || 0) > 0 ||
       initialState.mangabaka_status?.is_downloading ||
       initialState.bookwalker_status?.is_downloading
     );

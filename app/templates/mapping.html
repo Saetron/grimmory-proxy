@@ -327,7 +327,7 @@
       Ready for Review (<span id="count-pending_review">{{ counts.get('pending_review', 0) }}</span>)
     </button>
     <button type="button" class="tab-btn" data-status="pending_fetch">
-      Queued (<span id="count-pending_fetch">{{ (counts.get('pending_fetch', 0) or 0) + (counts.get('fetching', 0) or 0) }}</span>)
+      Queued (<span id="count-pending_fetch">{{ (counts.get('pending_fetch', 0) or 0) + (counts.get('fetching', 0) or 0) + (counts.get('applying', 0) or 0) }}</span>)
     </button>
     <button type="button" class="tab-btn" data-status="no_match">
       No Match (<span id="count-no_match">{{ counts.get('no_match', 0) }}</span>)
@@ -707,6 +707,7 @@ window.INITIAL_MAPPING_STATE = {
   bookwalker_status: {{ bookwalker_status | tojson }},
   koakuma_status: {{ koakuma_status | tojson }},
   worker_status: {{ worker_status | tojson }},
+  apply_status: {{ (apply_status or {}) | tojson }},
   all_providers: {{ all_providers | tojson }},
   default_providers: {{ default_providers | tojson }},
   mapping_fields: {{ mapping_fields | tojson }},

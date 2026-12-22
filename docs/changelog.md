@@ -37,6 +37,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Unified provider branding (`BOOK☆WALKER`), pagination labels (`Previous` / `Next`), action phrasing (`Proxy Only` vs `Write Back to Grimmory`), and page container width (`1280px` on `/metadata` to match `/mapping`).
 
 ### Fixed
+- **Grimmory Sync Login Timeout Retries & Readable Error Logging**:
+  - Increased the sync login timeout in `GrimmoryClient.get_sync_token()` (`app/clients/grimmory.py`) from `15s` to `30s` and added retries with exponential backoff for transient timeouts, network errors, and HTTP `502`/`503`/`504` responses (without retrying `401`/`403` auth errors).
+  - Added a single retry on transient timeout/network errors for idempotent `GET` requests in `GrimmoryClient._request_with_auth()`.
+  - Updated `SyncService.sync_all_metadata()` (`app/services/sync.py`) to log the exception class name (e.g., `ReadTimeout`) when `str(exc)` is empty instead of `Sync cycle failed: `.
+- **Server-Side Background Apply Queue for Metadata Mapping**:
+  - Added a persistent server-side background apply worker in `MetadataMappingService` (`enqueue_apply_job`, `get_apply_status`, `background=true` on `/approve` and `/bookwalker-series-apply`) and a new `applying` queue status (counted under **Queued** and reset to `pending_review` on restart via `reset_stale_fetching_mapping_items()`).
+  - Eliminates items remaining stuck in **Ready for Review** when multi-volume Grimmory writebacks run past a page refresh or reverse-proxy timeout, keeping the live progress banner visible across reloads.
 - **Existing Tag / Taxonomy Lowercase & Casing Normalization on Grimmory**:
   - Added `GrimmoryClient.get_book_facet()` (`GET /api/v1/books/facets/{facetName}`) and `MetadataRuleService._reconcile_grimmory_facet_casing()` so `Apply & Write Back` and scheduled syncs directly detect and consolidate wrongly-cased live Grimmory `tags`, `genres`/`categories`, `moods`, `authors`, `publishers`, and `languages` — even when local `books.upstream_raw_json` already holds normalized values.
   - Added single-hop consolidation when the desired casing already exists as a distinct exact facet entry alongside the old casing, retaining two-hop rename (`old -> temp -> new`) for case-insensitive DB collations.

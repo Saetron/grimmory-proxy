@@ -58,6 +58,7 @@ class ApproveMappingRequest(BaseModel):
     field_modes: Optional[Dict[str, str]] = None
     apply_rules: bool = True
     writeback: bool = True
+    background: bool = False
 
 
 class ClearQueueRequest(BaseModel):
@@ -111,6 +112,7 @@ class BookWalkerSeriesApplyRequest(BaseModel):
     field_modes: Optional[Dict[str, str]] = None
     apply_rules: bool = True
     writeback: bool = True
+    background: bool = False
 
 
 def get_admin_mapping_router(
@@ -168,6 +170,7 @@ def get_admin_mapping_router(
                 "koakuma_status": mapping_service.get_koakuma_status(),
                 "googlebooks_status": mapping_service.get_googlebooks_status(),
                 "worker_status": mapping_service.get_worker_status(),
+                "apply_status": mapping_service.get_apply_status(),
                 "all_providers": list(ALL_PROVIDERS),
                 "default_providers": list(DEFAULT_PROVIDERS),
                 "mapping_fields": list(MAPPING_FIELDS),
@@ -188,6 +191,7 @@ def get_admin_mapping_router(
             "koakuma_status": mapping_service.get_koakuma_status(),
             "googlebooks_status": mapping_service.get_googlebooks_status(),
             "worker_status": mapping_service.get_worker_status(),
+            "apply_status": mapping_service.get_apply_status(),
             "all_providers": list(ALL_PROVIDERS),
             "default_providers": list(DEFAULT_PROVIDERS),
             "mapping_fields": list(MAPPING_FIELDS),
@@ -401,15 +405,28 @@ def get_admin_mapping_router(
         user = await require_admin_session(request)
         req = body or ApproveMappingRequest()
         try:
-            result = await mapping_service.approve_item(
-                queue_id,
-                merge_mode=req.merge_mode,
-                selected_fields=req.selected_fields,
-                field_modes=req.field_modes,
-                apply_rules=req.apply_rules,
-                writeback=req.writeback,
-                token=getattr(user, "token", None),
-            )
+            if req.background:
+                result = await mapping_service.enqueue_apply_job(
+                    queue_id=queue_id,
+                    kind="approve",
+                    params={
+                        "merge_mode": req.merge_mode,
+                        "selected_fields": req.selected_fields,
+                        "field_modes": req.field_modes,
+                        "apply_rules": req.apply_rules,
+                        "writeback": req.writeback,
+                    },
+                )
+            else:
+                result = await mapping_service.approve_item(
+                    queue_id,
+                    merge_mode=req.merge_mode,
+                    selected_fields=req.selected_fields,
+                    field_modes=req.field_modes,
+                    apply_rules=req.apply_rules,
+                    writeback=req.writeback,
+                    token=getattr(user, "token", None),
+                )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if result is None:
@@ -625,16 +642,30 @@ def get_admin_mapping_router(
     ) -> Dict[str, Any]:
         user = await require_admin_session(request)
         try:
-            result = await mapping_service.apply_bookwalker_series_mapping(
-                queue_id=queue_id,
-                mappings=[m.model_dump() for m in body.mappings],
-                merge_mode=body.merge_mode,
-                selected_fields=body.selected_fields,
-                field_modes=body.field_modes,
-                apply_rules=body.apply_rules,
-                writeback=body.writeback,
-                token=getattr(user, "token", None),
-            )
+            if body.background:
+                result = await mapping_service.enqueue_apply_job(
+                    queue_id=queue_id,
+                    kind="bookwalker_series",
+                    params={
+                        "mappings": [m.model_dump() for m in body.mappings],
+                        "merge_mode": body.merge_mode,
+                        "selected_fields": body.selected_fields,
+                        "field_modes": body.field_modes,
+                        "apply_rules": body.apply_rules,
+                        "writeback": body.writeback,
+                    },
+                )
+            else:
+                result = await mapping_service.apply_bookwalker_series_mapping(
+                    queue_id=queue_id,
+                    mappings=[m.model_dump() for m in body.mappings],
+                    merge_mode=body.merge_mode,
+                    selected_fields=body.selected_fields,
+                    field_modes=body.field_modes,
+                    apply_rules=body.apply_rules,
+                    writeback=body.writeback,
+                    token=getattr(user, "token", None),
+                )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if result is None:

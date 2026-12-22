@@ -77,8 +77,13 @@ class GrimmoryClient:
             self._lock_loop = loop
         return self._lock
 
-    async def get_sync_token(self, force: bool = False) -> str:
-        """Get or refresh dedicated sync account token."""
+    async def get_sync_token(
+        self,
+        force: bool = False,
+        max_retries: int = 2,
+        base_delay: float = 2.0,
+    ) -> str:
+        """Get or refresh dedicated sync account token with retry on transient errors."""
         async with self.lock:
             now = datetime.now(timezone.utc)
             if not force and self._sync_token and self._sync_token_expires_at and (self._sync_token_expires_at - now).total_seconds() > 120:
@@ -87,11 +92,47 @@ class GrimmoryClient:
             if not settings.sync_username or not settings.sync_password:
                 raise ValueError("SYNC_USERNAME and SYNC_PASSWORD must be configured for background sync operations")
 
-            login_res = await self.login(settings.sync_username, settings.sync_password)
-            self._sync_token = login_res.accessToken
-            self._sync_token_expires_at = now + timedelta(seconds=login_res.expires)
-            logger.info("Renewed dedicated sync token for Grimmory")
-            return self._sync_token
+            total_attempts = 1 + max(0, int(max_retries))
+            last_exc: Optional[Exception] = None
+            for attempt in range(total_attempts):
+                try:
+                    login_res = await self.login(
+                        settings.sync_username,
+                        settings.sync_password,
+                        timeout=30.0,
+                    )
+                    self._sync_token = login_res.accessToken
+                    self._sync_token_expires_at = datetime.now(timezone.utc) + timedelta(seconds=login_res.expires)
+                    logger.info("Renewed dedicated sync token for Grimmory")
+                    return self._sync_token
+                except (httpx.TimeoutException, httpx.NetworkError) as exc:
+                    last_exc = exc
+                    if (attempt + 1) < total_attempts:
+                        delay = base_delay * (2 ** attempt)
+                        reason = str(exc).strip() or type(exc).__name__
+                        logger.warning(
+                            f"Grimmory sync login attempt {attempt + 1}/{total_attempts} failed ({reason}); "
+                            f"retrying in {delay:.1f}s..."
+                        )
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                        continue
+                    raise
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code in (502, 503, 504) and (attempt + 1) < total_attempts:
+                        last_exc = exc
+                        delay = base_delay * (2 ** attempt)
+                        logger.warning(
+                            f"Grimmory sync login attempt {attempt + 1}/{total_attempts} failed "
+                            f"(HTTP {exc.response.status_code}); retrying in {delay:.1f}s..."
+                        )
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                        continue
+                    raise
+            if last_exc is not None:
+                raise last_exc
+            raise RuntimeError("Failed to renew Grimmory sync token")
 
     def _is_sync_token(self, token: Optional[str]) -> bool:
         if token is None:
@@ -117,7 +158,16 @@ class GrimmoryClient:
         is_sync = self._is_sync_token(token)
         auth_token = token or await self.get_sync_token()
         http_fn = getattr(self._http_client, method.lower())
-        resp = await http_fn(url, headers=self._headers(auth_token), **kwargs)
+        is_get = method.upper() == "GET"
+        try:
+            resp = await http_fn(url, headers=self._headers(auth_token), **kwargs)
+        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            if not is_get:
+                raise
+            reason = str(exc).strip() or type(exc).__name__
+            logger.debug(f"Grimmory GET {url} failed ({reason}); retrying once...")
+            await asyncio.sleep(1.5)
+            resp = await http_fn(url, headers=self._headers(auth_token), **kwargs)
         if resp.status_code in (401, 403) and (retry_always or is_sync):
             auth_token = await self.get_sync_token(force=True)
             resp = await http_fn(url, headers=self._headers(auth_token), **kwargs)

@@ -649,10 +649,11 @@ class SyncService:
                 self.page_calculator.start_calculation_job(missing_only=True)
 
         except Exception as e:
-            self._log(f"ERROR: Sync cycle failed: {e}")
-            logger.error(f"Sync cycle failed: {e}", exc_info=True)
+            err_msg = str(e).strip() or type(e).__name__
+            self._log(f"ERROR: Sync cycle failed: {err_msg}")
+            logger.error(f"Sync cycle failed: {err_msg}", exc_info=True)
             self.status.is_running = False
-            self.status.error_message = str(e)
+            self.status.error_message = err_msg
             self.status.current_phase = "failed"
             await self.db.set_state("sync_status", "idle")
         finally:

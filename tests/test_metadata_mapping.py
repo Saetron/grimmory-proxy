@@ -2955,3 +2955,123 @@ async def test_manual_catalog_language_filter_and_mangapassion_search(tmp_path, 
             await wdb.execute("DELETE FROM series WHERE id IN ('940-de', '941-en', '942-none')")
             await wdb.execute("DELETE FROM libraries WHERE id = 94")
             await wdb.commit()
+
+
+@pytest.mark.asyncio
+async def test_background_bookwalker_series_apply_transitions_applying_to_applied(tmp_path, monkeypatch):
+    admin = _admin_session()
+
+    async def _get_admin(request):
+        return admin
+
+    monkeypatch.setattr("app.routers.admin_mapping.require_admin_session", _get_admin)
+
+    orig_bw_mgr = metadata_mapping_service.bookwalker_manager
+    orig_bw_prov_mgr = metadata_mapping_service.bookwalker_provider.dump_manager
+    bw_db = tmp_path / "bkwk-bg.sqlite"
+    _create_mock_bookwalker_db(bw_db)
+    local_bw_mgr = BookWalkerDumpManager(db_path=str(bw_db))
+    metadata_mapping_service.bookwalker_manager = local_bw_mgr
+    metadata_mapping_service.bookwalker_provider.dump_manager = local_bw_mgr
+
+    created_qid = None
+    try:
+        await app_db.upsert_libraries([{"id": 93, "name": "BG Apply Lib", "paths": [{"path": "/bg93"}]}])
+        await app_db.upsert_series_batch([
+            {"id": "930-epub", "library_id": 93, "name": "Nia Liston: The Merciless Maiden", "slug": "nia-bg-93", "books_count": 1, "raw_json": "{}"},
+        ])
+        await app_db.upsert_books_batch([
+            {
+                "id": 9301,
+                "series_id": "930-epub",
+                "library_id": 93,
+                "name": "Nia Liston: The Merciless Maiden Volume 1",
+                "number": 1.0,
+                "raw_json": json.dumps({"id": 9301, "metadata": {"title": "Nia Liston: The Merciless Maiden Volume 1"}}),
+            }
+        ])
+        q_item = await app_db.upsert_manual_mapping_item({
+            "target_type": "series",
+            "target_id": "930-epub",
+            "library_id": 93,
+            "target_name": "Nia Liston: The Merciless Maiden",
+            "series_name": "Nia Liston: The Merciless Maiden",
+            "providers": ["bookwalker"],
+        })
+        created_qid = q_item["id"]
+        await app_db.update_mapping_queue_item(created_qid, {
+            "status": "pending_review",
+            "selected_provider": "bookwalker",
+            "selected_url": "https://bookwalker.com/series/30TVF0GJSM1G/nia-liston-the-merciless-maiden",
+            "proposed_metadata": {
+                "provider": "bookwalker",
+                "external_id": "30TVF0GJSM1G",
+                "url": "https://bookwalker.com/series/30TVF0GJSM1G/nia-liston-the-merciless-maiden",
+                "title": "Nia Liston: The Merciless Maiden",
+                "genres": ["Light Novel"],
+            },
+        })
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                f"/admin/api/mapping/queue/{created_qid}/bookwalker-series-apply",
+                json={
+                    "mappings": [
+                        {
+                            "book_id": 9301,
+                            "url": "https://bookwalker.com/volume/23D2B0KW0X50/nia-liston-the-merciless-maiden-volume-1",
+                        }
+                    ],
+                    "apply_rules": False,
+                    "writeback": False,
+                    "background": True,
+                },
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["queued"] is True
+            assert body["item"]["status"] == "applying"
+            assert body["counts"]["applying"] >= 1
+
+            # Wait for server-side background worker to finish
+            task = metadata_mapping_service._apply_task
+            assert task is not None
+            await task
+
+            final_item = await app_db.get_mapping_queue_item(created_qid)
+            assert final_item is not None
+            assert final_item["status"] == "applied"
+            assert metadata_mapping_service.get_apply_status()["completed_count"] >= 1
+    finally:
+        metadata_mapping_service.bookwalker_manager = orig_bw_mgr
+        metadata_mapping_service.bookwalker_provider.dump_manager = orig_bw_prov_mgr
+        if created_qid is not None:
+            await app_db.delete_mapping_queue_item(created_qid)
+        async with app_db.write_db() as wdb:
+            await wdb.execute("DELETE FROM missing_series_books WHERE series_id = '930-epub'")
+            await wdb.execute("DELETE FROM books WHERE id = 9301")
+            await wdb.execute("DELETE FROM series WHERE id = '930-epub'")
+            await wdb.execute("DELETE FROM libraries WHERE id = 93")
+            await wdb.commit()
+
+
+@pytest.mark.asyncio
+async def test_reset_stale_fetching_also_resets_applying_to_pending_review():
+    q_item = await app_db.upsert_manual_mapping_item({
+        "target_type": "series",
+        "target_id": "931-stale",
+        "library_id": 1,
+        "target_name": "Stale Applying Series",
+        "series_name": "Stale Applying Series",
+        "providers": ["bookwalker"],
+    })
+    qid = q_item["id"]
+    try:
+        await app_db.update_mapping_queue_item(qid, {"status": "applying"})
+        reset_cnt = await app_db.reset_stale_fetching_mapping_items()
+        assert reset_cnt >= 1
+        refreshed = await app_db.get_mapping_queue_item(qid)
+        assert refreshed is not None
+        assert refreshed["status"] == "pending_review"
+    finally:
+        await app_db.delete_mapping_queue_item(qid)

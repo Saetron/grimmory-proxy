@@ -335,6 +335,8 @@ class MetadataMappingService:
         }
         self._worker_task: Optional[asyncio.Task] = None
         self._stop_requested = False
+        self._apply_queue: List[Dict[str, Any]] = []
+        self._apply_task: Optional[asyncio.Task] = None
         self._db_update_schedule_event = asyncio.Event()
         self.worker_status: Dict[str, Any] = {
             "is_running": False,
@@ -343,6 +345,17 @@ class MetadataMappingService:
             "matched_count": 0,
             "error_count": 0,
             "logs": [],
+        }
+        self.apply_status: Dict[str, Any] = {
+            "is_running": False,
+            "current_label": None,
+            "current_queue_id": None,
+            "queued_count": 0,
+            "completed_count": 0,
+            "error_count": 0,
+            "last_message": None,
+            "last_error": None,
+            "seq": 0,
         }
 
     def _log(self, msg: str) -> None:
@@ -355,6 +368,142 @@ class MetadataMappingService:
         snap["is_running"] = bool(self._worker_task is not None and not self._worker_task.done())
         snap["logs"] = list(self.worker_status["logs"])
         return snap
+
+    def get_apply_status(self) -> Dict[str, Any]:
+        snap = dict(self.apply_status)
+        snap["is_running"] = bool(self._apply_task is not None and not self._apply_task.done())
+        snap["queued_count"] = len(self._apply_queue)
+        return snap
+
+    def _ensure_apply_worker(self) -> None:
+        if self._apply_task is not None and not self._apply_task.done():
+            return
+
+        async def _apply_worker_loop() -> None:
+            try:
+                while self._apply_queue:
+                    job = self._apply_queue.pop(0)
+                    qid = int(job["queue_id"])
+                    label = str(job["label"])
+                    kind = str(job["kind"])
+                    params = dict(job["params"])
+
+                    self.apply_status["is_running"] = True
+                    self.apply_status["current_label"] = label
+                    self.apply_status["current_queue_id"] = qid
+                    self.apply_status["queued_count"] = len(self._apply_queue)
+
+                    try:
+                        if kind == "bookwalker_series":
+                            res = await self.apply_bookwalker_series_mapping(
+                                queue_id=qid,
+                                mappings=params["mappings"],
+                                merge_mode=params.get("merge_mode", "fill_missing"),
+                                selected_fields=params.get("selected_fields"),
+                                field_modes=params.get("field_modes"),
+                                apply_rules=bool(params.get("apply_rules", True)),
+                                writeback=bool(params.get("writeback", True)),
+                                token=None,
+                            )
+                        else:
+                            res = await self.approve_item(
+                                qid,
+                                merge_mode=params.get("merge_mode", "fill_missing"),
+                                selected_fields=params.get("selected_fields"),
+                                field_modes=params.get("field_modes"),
+                                apply_rules=bool(params.get("apply_rules", True)),
+                                writeback=bool(params.get("writeback", True)),
+                                token=None,
+                            )
+
+                        if res is None:
+                            raise ValueError("Mapping queue item not found")
+
+                        errs = int(res.get("error_count") or 0)
+                        affected = int(res.get("affected_books") or 0)
+                        wb_cnt = int(res.get("written_back_books") or 0)
+                        self.apply_status["completed_count"] += 1
+                        if errs:
+                            self.apply_status["error_count"] += errs
+                            self.apply_status["last_error"] = (
+                                f'Applied "{label}" with {errs} error(s) '
+                                f'({affected} book(s), {wb_cnt} written back).'
+                            )
+                            self.apply_status["last_message"] = self.apply_status["last_error"]
+                        else:
+                            self.apply_status["last_error"] = None
+                            self.apply_status["last_message"] = (
+                                f'Applied "{label}": {affected} book(s) '
+                                f'({wb_cnt} written back).'
+                            )
+                        self.apply_status["seq"] += 1
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        reason = str(exc).strip() or type(exc).__name__
+                        logger.warning(f"Background mapping apply failed for queue item {qid} ({label}): {reason}")
+                        try:
+                            await self.db.update_mapping_queue_item(
+                                qid,
+                                {"status": "error", "error_message": reason},
+                            )
+                        except Exception:
+                            pass
+                        self.apply_status["error_count"] += 1
+                        self.apply_status["last_error"] = f'Failed "{label}": {reason}'
+                        self.apply_status["last_message"] = self.apply_status["last_error"]
+                        self.apply_status["seq"] += 1
+            finally:
+                self.apply_status["is_running"] = False
+                self.apply_status["current_label"] = None
+                self.apply_status["current_queue_id"] = None
+                self.apply_status["queued_count"] = len(self._apply_queue)
+
+        self._apply_task = asyncio.create_task(_apply_worker_loop())
+
+    async def enqueue_apply_job(
+        self,
+        queue_id: int,
+        kind: Literal["approve", "bookwalker_series"],
+        params: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        item = await self.db.get_mapping_queue_item(queue_id)
+        if not item:
+            return None
+        if kind == "approve":
+            proposed = item.get("proposed_metadata")
+            if not isinstance(proposed, dict) or not proposed:
+                raise ValueError("Cannot approve queue item without a selected metadata candidate")
+
+        updated_item = await self.db.update_mapping_queue_item(
+            queue_id,
+            {"status": "applying", "error_message": None},
+        )
+        label = str(item.get("target_name") or item.get("series_name") or f"Item #{queue_id}")
+
+        replaced = False
+        for existing in self._apply_queue:
+            if int(existing["queue_id"]) == int(queue_id):
+                existing["kind"] = kind
+                existing["params"] = dict(params)
+                existing["label"] = label
+                replaced = True
+                break
+        if not replaced:
+            self._apply_queue.append({
+                "queue_id": int(queue_id),
+                "label": label,
+                "kind": kind,
+                "params": dict(params),
+            })
+
+        self.apply_status["queued_count"] = len(self._apply_queue)
+        self._ensure_apply_worker()
+        return {
+            "queued": True,
+            "item": updated_item,
+            "apply_status": self.get_apply_status(),
+        }
 
     def get_koakuma_status(self) -> Dict[str, Any]:
         return {
@@ -484,6 +633,8 @@ class MetadataMappingService:
 
     async def close(self) -> None:
         self.stop_worker()
+        if self._apply_task is not None and not self._apply_task.done():
+            self._apply_task.cancel()
         self.mangabaka_manager.cancel_download()
         self.bookwalker_manager.cancel_download()
         await self.jnovel_provider.close()

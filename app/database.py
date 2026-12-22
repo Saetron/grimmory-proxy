@@ -4617,7 +4617,7 @@ class Database:
         params: List[Any] = []
         if status:
             if status == "pending_fetch":
-                clauses.append("status IN ('pending_fetch', 'fetching')")
+                clauses.append("status IN ('pending_fetch', 'fetching', 'applying')")
             else:
                 clauses.append("status = ?")
                 params.append(status)
@@ -4651,6 +4651,7 @@ class Database:
         counts = {
             "pending_fetch": 0,
             "fetching": 0,
+            "applying": 0,
             "pending_review": 0,
             "no_match": 0,
             "applied": 0,
@@ -4796,10 +4797,13 @@ class Database:
 
         async def _op(db):
             nonlocal reset_cnt
-            cur = await db.execute(
+            cur1 = await db.execute(
                 "UPDATE metadata_mapping_queue SET status = 'pending_fetch', updated_at = CURRENT_TIMESTAMP WHERE status = 'fetching'"
             )
-            reset_cnt = cur.rowcount or 0
+            cur2 = await db.execute(
+                "UPDATE metadata_mapping_queue SET status = 'pending_review', updated_at = CURRENT_TIMESTAMP WHERE status = 'applying'"
+            )
+            reset_cnt = (cur1.rowcount or 0) + (cur2.rowcount or 0)
 
         await self._execute_write_with_retry(_op, "reset_stale_fetching_mapping_items")
         return reset_cnt
