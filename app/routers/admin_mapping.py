@@ -83,6 +83,12 @@ class MappingPreferencesRequest(BaseModel):
     mapping_writeback_enabled: Optional[bool] = None
     mapping_apply_rules: Optional[bool] = None
     mapping_field_modes: Optional[Dict[str, str]] = None
+    mangabaka_update_interval_hours: Optional[int] = None
+    bookwalker_update_interval_hours: Optional[int] = None
+
+
+class DismissMissingBookRequest(BaseModel):
+    dismissed: bool = True
 
 
 class BookWalkerSeriesEntryMapping(BaseModel):
@@ -123,6 +129,11 @@ def get_admin_mapping_router(
         except Exception:
             counts = {}
 
+        try:
+            missing_count = await db.get_missing_series_books_count()
+        except Exception:
+            missing_count = 0
+
         return templates.TemplateResponse(
             request=request,
             name="mapping.html",
@@ -132,8 +143,9 @@ def get_admin_mapping_router(
                 "app_version": settings.app_version,
                 "libraries": libraries,
                 "counts": counts,
-                "mangabaka_status": mapping_service.mangabaka_manager.get_status(),
-                "bookwalker_status": mapping_service.bookwalker_manager.get_status(),
+                "missing_count": missing_count,
+                "mangabaka_status": mapping_service.get_mangabaka_status(),
+                "bookwalker_status": mapping_service.get_bookwalker_status(),
                 "koakuma_status": mapping_service.get_koakuma_status(),
                 "worker_status": mapping_service.get_worker_status(),
                 "all_providers": list(ALL_PROVIDERS),
@@ -147,10 +159,12 @@ def get_admin_mapping_router(
     async def get_mapping_status(request: Request) -> Dict[str, Any]:
         await require_admin_session(request)
         counts = await db.get_mapping_queue_counts()
+        missing_count = await db.get_missing_series_books_count()
         return {
             "counts": counts,
-            "mangabaka_status": mapping_service.mangabaka_manager.get_status(),
-            "bookwalker_status": mapping_service.bookwalker_manager.get_status(),
+            "missing_count": missing_count,
+            "mangabaka_status": mapping_service.get_mangabaka_status(),
+            "bookwalker_status": mapping_service.get_bookwalker_status(),
             "koakuma_status": mapping_service.get_koakuma_status(),
             "worker_status": mapping_service.get_worker_status(),
             "all_providers": list(ALL_PROVIDERS),
@@ -174,9 +188,24 @@ def get_admin_mapping_router(
             updates["mapping_apply_rules"] = body.mapping_apply_rules
         if body.mapping_field_modes is not None:
             updates["mapping_field_modes"] = body.mapping_field_modes
+        if body.mangabaka_update_interval_hours is not None:
+            if body.mangabaka_update_interval_hours < 0:
+                raise HTTPException(status_code=400, detail="mangabaka_update_interval_hours must be >= 0")
+            updates["mangabaka_update_interval_hours"] = int(body.mangabaka_update_interval_hours)
+        if body.bookwalker_update_interval_hours is not None:
+            if body.bookwalker_update_interval_hours < 0:
+                raise HTTPException(status_code=400, detail="bookwalker_update_interval_hours must be >= 0")
+            updates["bookwalker_update_interval_hours"] = int(body.bookwalker_update_interval_hours)
         if updates:
             settings.save_config_file(updates)
-        return {"success": True, "mapping_preferences": mapping_service.get_mapping_preferences()}
+            if "mangabaka_update_interval_hours" in updates or "bookwalker_update_interval_hours" in updates:
+                mapping_service.notify_db_schedule_changed()
+        return {
+            "success": True,
+            "mapping_preferences": mapping_service.get_mapping_preferences(),
+            "mangabaka_status": mapping_service.get_mangabaka_status(),
+            "bookwalker_status": mapping_service.get_bookwalker_status(),
+        }
 
     @router.post("/admin/api/mapping/mangabaka/download")
     async def download_mangabaka_dump(
@@ -188,7 +217,7 @@ def get_admin_mapping_router(
         result = mapping_service.mangabaka_manager.start_download(force=force)
         return {
             **result,
-            "mangabaka_status": mapping_service.mangabaka_manager.get_status(),
+            "mangabaka_status": mapping_service.get_mangabaka_status(),
         }
 
     @router.post("/admin/api/mapping/bookwalker/download")
@@ -201,7 +230,7 @@ def get_admin_mapping_router(
         result = mapping_service.bookwalker_manager.start_download(force=force)
         return {
             **result,
-            "bookwalker_status": mapping_service.bookwalker_manager.get_status(),
+            "bookwalker_status": mapping_service.get_bookwalker_status(),
         }
 
     @router.post("/admin/api/mapping/enqueue")
@@ -363,7 +392,8 @@ def get_admin_mapping_router(
         if result is None:
             raise HTTPException(status_code=404, detail="Mapping queue item not found")
         counts = await db.get_mapping_queue_counts()
-        return {**result, "counts": counts}
+        missing_count = await db.get_missing_series_books_count()
+        return {**result, "counts": counts, "missing_count": missing_count}
 
     @router.post("/admin/api/mapping/queue/{queue_id}/reject")
     async def reject_mapping_item(queue_id: int, request: Request) -> Dict[str, Any]:
@@ -481,7 +511,55 @@ def get_admin_mapping_router(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         counts = await db.get_mapping_queue_counts()
-        return {**res, "counts": counts}
+        missing_count = await db.get_missing_series_books_count()
+        return {**res, "counts": counts, "missing_count": missing_count}
+
+    @router.get("/admin/api/mapping/missing")
+    async def list_missing_series_books(
+        request: Request,
+        library_id: Optional[int] = Query(default=None),
+        search: Optional[str] = Query(default=None),
+        kind: Optional[str] = Query(default=None),
+        include_dismissed: bool = Query(default=False),
+        page: int = Query(default=0, ge=0),
+        size: int = Query(default=100, ge=1, le=200),
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        items, total = await db.get_missing_series_books(
+            library_id=library_id,
+            search=search,
+            kind=kind or None,
+            include_dismissed=include_dismissed,
+            offset=page * size,
+            limit=size,
+        )
+        missing_count = await db.get_missing_series_books_count()
+        return {
+            "items": items,
+            "total": total,
+            "page": page,
+            "size": size,
+            "missing_count": missing_count,
+        }
+
+    @router.post("/admin/api/mapping/missing/refresh")
+    async def refresh_missing_series_books(request: Request) -> Dict[str, Any]:
+        await require_admin_session(request)
+        return await mapping_service.refresh_all_missing_books()
+
+    @router.post("/admin/api/mapping/missing/{missing_id}/dismiss")
+    async def dismiss_missing_series_book(
+        missing_id: int,
+        request: Request,
+        body: Optional[DismissMissingBookRequest] = None,
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        dismissed = bool(body.dismissed) if body else True
+        ok = await db.set_missing_book_dismissed(missing_id, dismissed)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Missing book entry not found")
+        missing_count = await db.get_missing_series_books_count()
+        return {"success": True, "id": missing_id, "dismissed": dismissed, "missing_count": missing_count}
 
     @router.get("/admin/api/mapping/queue/{queue_id}/bookwalker-series-map")
     async def get_bookwalker_series_map(queue_id: int, request: Request) -> Dict[str, Any]:
@@ -519,6 +597,7 @@ def get_admin_mapping_router(
         if result is None:
             raise HTTPException(status_code=404, detail="Mapping queue item not found")
         counts = await db.get_mapping_queue_counts()
-        return {**result, "counts": counts}
+        missing_count = await db.get_missing_series_books_count()
+        return {**result, "counts": counts, "missing_count": missing_count}
 
     return router

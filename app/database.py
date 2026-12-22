@@ -355,6 +355,28 @@ CREATE TABLE IF NOT EXISTS metadata_mapping_queue (
 );
 CREATE INDEX IF NOT EXISTS idx_mapping_queue_status ON metadata_mapping_queue(status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_mapping_queue_target ON metadata_mapping_queue(target_type, target_id);
+
+CREATE TABLE IF NOT EXISTS missing_series_books (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    series_id TEXT NOT NULL,
+    library_id INTEGER NOT NULL DEFAULT 1,
+    series_name TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'bookwalker',
+    series_url TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'volume',
+    title TEXT NOT NULL,
+    number REAL,
+    url TEXT NOT NULL,
+    published_date TEXT,
+    isbn TEXT,
+    dismissed INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(series_id, provider, external_id)
+);
+CREATE INDEX IF NOT EXISTS idx_missing_series_books_active ON missing_series_books(dismissed, series_name, kind, number);
+CREATE INDEX IF NOT EXISTS idx_missing_series_books_series ON missing_series_books(series_id, provider);
 """
 
 
@@ -5020,3 +5042,194 @@ class Database:
         if not result:
             raise RuntimeError("Failed to read manual mapping queue item after upsert")
         return result
+
+    async def sync_missing_books_for_series(
+        self,
+        series_id: str,
+        library_id: int,
+        series_name: str,
+        provider: str,
+        series_url: str,
+        missing_entries: List[Dict[str, Any]],
+    ) -> int:
+        sid = str(series_id)
+        prov = str(provider or "bookwalker").strip().lower()
+        active_count = 0
+
+        async def _op(db):
+            nonlocal active_count
+            keep_ids: List[str] = []
+            for entry in missing_entries:
+                ext_id = str(entry.get("external_id") or "").strip()
+                url = str(entry.get("url") or "").strip()
+                if not ext_id or not url:
+                    continue
+                keep_ids.append(ext_id)
+                kind = str(entry.get("kind") or "volume").strip().lower()
+                if kind not in ("volume", "chapter"):
+                    kind = "volume"
+                await db.execute(
+                    """
+                    INSERT INTO missing_series_books (
+                        series_id, library_id, series_name, provider, series_url,
+                        external_id, kind, title, number, url, published_date, isbn
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(series_id, provider, external_id) DO UPDATE SET
+                        library_id = excluded.library_id,
+                        series_name = excluded.series_name,
+                        series_url = excluded.series_url,
+                        kind = excluded.kind,
+                        title = excluded.title,
+                        number = excluded.number,
+                        url = excluded.url,
+                        published_date = excluded.published_date,
+                        isbn = excluded.isbn,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (
+                        sid,
+                        int(library_id or 1),
+                        str(series_name or sid),
+                        prov,
+                        str(series_url or ""),
+                        ext_id,
+                        kind,
+                        str(entry.get("label") or entry.get("title") or ext_id),
+                        entry.get("number"),
+                        url,
+                        str(entry.get("published_date") or "")[:10] or None,
+                        str(entry.get("isbn") or "").strip() or None,
+                    ),
+                )
+
+            if keep_ids:
+                ph = ",".join("?" for _ in keep_ids)
+                await db.execute(
+                    f"""
+                    DELETE FROM missing_series_books
+                    WHERE series_id = ? AND provider = ? AND external_id NOT IN ({ph})
+                    """,
+                    [sid, prov, *keep_ids],
+                )
+            else:
+                await db.execute(
+                    "DELETE FROM missing_series_books WHERE series_id = ? AND provider = ?",
+                    (sid, prov),
+                )
+
+            cur = await db.execute(
+                """
+                SELECT COUNT(*) FROM missing_series_books
+                WHERE series_id = ? AND provider = ? AND dismissed = 0
+                """,
+                (sid, prov),
+            )
+            row = await cur.fetchone()
+            active_count = int(row[0]) if row and row[0] else 0
+
+        await self._execute_write_with_retry(_op, "sync_missing_books_for_series")
+        return active_count
+
+    async def get_missing_series_books_count(self) -> int:
+        async with self.get_db() as db:
+            cur = await db.execute(
+                """
+                SELECT COUNT(*)
+                FROM missing_series_books m
+                WHERE m.dismissed = 0
+                  AND EXISTS (SELECT 1 FROM books b WHERE b.series_id = m.series_id AND b.deleted = 0)
+                """
+            )
+            row = await cur.fetchone()
+            return int(row[0]) if row and row[0] else 0
+
+    async def get_missing_series_books(
+        self,
+        library_id: Optional[int] = None,
+        search: Optional[str] = None,
+        kind: Optional[str] = None,
+        include_dismissed: bool = False,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        clauses: List[str] = [
+            "EXISTS (SELECT 1 FROM books b WHERE b.series_id = m.series_id AND b.deleted = 0)"
+        ]
+        params: List[Any] = []
+        if not include_dismissed:
+            clauses.append("m.dismissed = 0")
+        if library_id is not None:
+            clauses.append("m.library_id = ?")
+            params.append(int(library_id))
+        if kind in ("volume", "chapter"):
+            clauses.append("m.kind = ?")
+            params.append(kind)
+        if search and search.strip():
+            like = f"%{search.strip()}%"
+            clauses.append("(m.series_name LIKE ? OR m.title LIKE ?)")
+            params.extend([like, like])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}"
+        from_sql = """
+            FROM missing_series_books m
+            LEFT JOIN libraries l ON l.id = m.library_id
+        """
+        count_q = f"SELECT COUNT(*) {from_sql} {where_sql}"
+        data_q = f"""
+            SELECT m.*, COALESCE(l.name, '') AS library_name
+            {from_sql}
+            {where_sql}
+            ORDER BY
+                m.series_name COLLATE NOCASE ASC,
+                CASE WHEN m.kind = 'volume' THEN 0 ELSE 1 END,
+                COALESCE(m.number, 999999.0) ASC,
+                m.title COLLATE NOCASE ASC
+            LIMIT ? OFFSET ?
+        """
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            c_row = await (await db.execute(count_q, params)).fetchone()
+            total = int(c_row[0]) if c_row and c_row[0] else 0
+            rows = await (await db.execute(data_q, params + [int(limit), int(offset)])).fetchall()
+            items: List[Dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["dismissed"] = bool(d.get("dismissed"))
+                items.append(d)
+            return items, total
+
+    async def set_missing_book_dismissed(self, missing_id: int, dismissed: bool) -> bool:
+        updated = False
+
+        async def _op(db):
+            nonlocal updated
+            cur = await db.execute(
+                """
+                UPDATE missing_series_books
+                SET dismissed = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (1 if dismissed else 0, int(missing_id)),
+            )
+            updated = (cur.rowcount or 0) > 0
+
+        await self._execute_write_with_retry(_op, "set_missing_book_dismissed")
+        return updated
+
+    async def get_mapped_bookwalker_series(self) -> List[Dict[str, Any]]:
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                """
+                SELECT target_id, library_id, target_name, selected_url, status
+                FROM metadata_mapping_queue
+                WHERE target_type = 'series'
+                  AND selected_provider = 'bookwalker'
+                  AND status IN ('applied', 'pending_review')
+                  AND LOWER(COALESCE(selected_url, '')) LIKE '%/series/%'
+                  AND EXISTS (SELECT 1 FROM books b WHERE b.series_id = target_id AND b.deleted = 0)
+                ORDER BY target_name COLLATE NOCASE ASC
+                """
+            )
+            return [dict(r) for r in await cur.fetchall()]

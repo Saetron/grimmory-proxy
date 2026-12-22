@@ -44,7 +44,9 @@ CONFIG_FIELDS: List[str] = [
     "metadata_taxonomy_case_modes",
     "metadata_merge_case_duplicates",
     "mangabaka_db_path",
+    "mangabaka_update_interval_hours",
     "bookwalker_db_path",
+    "bookwalker_update_interval_hours",
     "koakuma_url",
     "koakuma_api_key",
     "mapping_auto_apply_manual_url",
@@ -138,7 +140,11 @@ def _cast_setting_value(field_name: str, value: Any, current_val: Any) -> Any:
     if isinstance(current_val, int):
         try:
             parsed_int = int(value)
-            if field_name == "metadata_rules_interval_minutes":
+            if field_name in (
+                "metadata_rules_interval_minutes",
+                "mangabaka_update_interval_hours",
+                "bookwalker_update_interval_hours",
+            ):
                 return max(0, parsed_int)
             return parsed_int
         except (ValueError, TypeError):
@@ -259,9 +265,17 @@ class Settings(BaseSettings):
         default="./data/mangabaka.sqlite",
         description="Path to local MangaBaka v2 SQLite dump",
     )
+    mangabaka_update_interval_hours: int = Field(
+        default=24,
+        description="Interval in hours to automatically check for MangaBaka local DB updates (0 to disable)",
+    )
     bookwalker_db_path: str = Field(
         default="./data/bkwk-db.sqlite",
         description="Path to local BOOK☆WALKER daily SQLite dump",
+    )
+    bookwalker_update_interval_hours: int = Field(
+        default=24,
+        description="Interval in hours to automatically check for BOOK☆WALKER local DB updates (0 to disable)",
     )
     koakuma_url: str = Field(
         default="https://koakuma.moe",

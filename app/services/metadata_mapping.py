@@ -3,6 +3,7 @@ import copy
 import json
 import logging
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Tuple
 
 from app.config import DEFAULT_MAPPING_FIELD_MODES, VALID_FIELD_MODES, normalize_mapping_field_modes, settings
@@ -319,6 +320,7 @@ class MetadataMappingService:
         }
         self._worker_task: Optional[asyncio.Task] = None
         self._stop_requested = False
+        self._db_update_schedule_event = asyncio.Event()
         self.worker_status: Dict[str, Any] = {
             "is_running": False,
             "current_item": "-",
@@ -345,6 +347,112 @@ class MetadataMappingService:
             "configured": bool((settings.koakuma_url or "").strip()),
             "has_api_key": bool((settings.koakuma_api_key or "").strip()),
         }
+
+    def notify_db_schedule_changed(self) -> None:
+        self._db_update_schedule_event.set()
+
+    @staticmethod
+    def _compute_next_check_info(
+        base_status: Dict[str, Any],
+        interval_hours: int,
+    ) -> Tuple[int, Optional[str], Optional[float]]:
+        eff_hours = max(0, int(interval_hours or 0))
+        if eff_hours <= 0 or not base_status.get("installed"):
+            return eff_hours, None, None
+        now = datetime.now(timezone.utc)
+        updated_raw = base_status.get("updated_at")
+        last_dt: Optional[datetime] = None
+        if isinstance(updated_raw, str) and updated_raw.strip():
+            try:
+                parsed = datetime.fromisoformat(updated_raw.strip().replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                last_dt = parsed.astimezone(timezone.utc)
+            except Exception:
+                last_dt = None
+        if last_dt is None:
+            next_dt = now + timedelta(hours=eff_hours)
+        else:
+            next_dt = last_dt + timedelta(hours=eff_hours)
+        secs_until = (next_dt - now).total_seconds()
+        return eff_hours, next_dt.isoformat(), secs_until
+
+    def get_mangabaka_status(self) -> Dict[str, Any]:
+        base = self.mangabaka_manager.get_status()
+        hrs, next_iso, _ = self._compute_next_check_info(base, settings.mangabaka_update_interval_hours)
+        return {**base, "update_interval_hours": hrs, "next_check_at": next_iso}
+
+    def get_bookwalker_status(self) -> Dict[str, Any]:
+        base = self.bookwalker_manager.get_status()
+        hrs, next_iso, _ = self._compute_next_check_info(base, settings.bookwalker_update_interval_hours)
+        return {**base, "update_interval_hours": hrs, "next_check_at": next_iso}
+
+    async def start_db_update_loop(self) -> None:
+        """
+        Periodically checks MangaBaka and BOOK☆WALKER local SQLite dumps for updates
+        according to MANGABAKA_UPDATE_INTERVAL_HOURS / BOOKWALKER_UPDATE_INTERVAL_HOURS
+        (default 24h, 0 to disable). Only checks dumps that are already installed.
+        """
+        startup_grace = True
+        while True:
+            try:
+                self._db_update_schedule_event.clear()
+                mb_base = self.mangabaka_manager.get_status()
+                bw_base = self.bookwalker_manager.get_status()
+                _, _, mb_secs = self._compute_next_check_info(mb_base, settings.mangabaka_update_interval_hours)
+                _, _, bw_secs = self._compute_next_check_info(bw_base, settings.bookwalker_update_interval_hours)
+
+                due_candidates: List[float] = []
+                if mb_secs is not None:
+                    due_candidates.append(mb_secs)
+                if bw_secs is not None:
+                    due_candidates.append(bw_secs)
+
+                if not due_candidates:
+                    await self._db_update_schedule_event.wait()
+                    startup_grace = False
+                    continue
+
+                wait_secs = min(due_candidates)
+                if startup_grace and wait_secs < 60.0:
+                    wait_secs = 60.0
+                startup_grace = False
+
+                if wait_secs > 0:
+                    # Wake up periodically (max 1h) so sidecar changes are respected
+                    timeout = min(wait_secs, 3600.0)
+                    try:
+                        await asyncio.wait_for(self._db_update_schedule_event.wait(), timeout=timeout)
+                        continue
+                    except asyncio.TimeoutError:
+                        pass
+
+                # Re-check which provider(s) are due now
+                for name, mgr, interval_val in (
+                    ("MangaBaka", self.mangabaka_manager, settings.mangabaka_update_interval_hours),
+                    ("BOOK☆WALKER", self.bookwalker_manager, settings.bookwalker_update_interval_hours),
+                ):
+                    st_now = mgr.get_status()
+                    _, _, secs_now = self._compute_next_check_info(st_now, interval_val)
+                    if secs_now is None or secs_now > 5.0 or st_now.get("is_downloading"):
+                        continue
+                    try:
+                        logger.info(f"Scheduled {name} local DB update check started (interval={interval_val}h)...")
+                        await mgr.download_and_install(force=False)
+                        if name == "BOOK☆WALKER":
+                            try:
+                                await self.refresh_all_missing_books()
+                            except Exception as miss_err:
+                                logger.debug(f"Post-update missing books refresh skipped: {miss_err}")
+                    except Exception as exc:
+                        logger.warning(f"Scheduled {name} local DB update check failed: {exc}")
+                        await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                logger.info("Background local DB auto-update scheduler cancelled")
+                break
+            except Exception as exc:
+                logger.error(f"Error in background local DB auto-update scheduler: {exc}")
+                await asyncio.sleep(60)
 
     async def close(self) -> None:
         self.stop_worker()
@@ -424,6 +532,8 @@ class MetadataMappingService:
             "mapping_writeback_enabled": bool(settings.mapping_writeback_enabled),
             "mapping_apply_rules": bool(settings.mapping_apply_rules),
             "mapping_field_modes": normalize_mapping_field_modes(settings.mapping_field_modes),
+            "mangabaka_update_interval_hours": max(0, int(settings.mangabaka_update_interval_hours or 0)),
+            "bookwalker_update_interval_hours": max(0, int(settings.bookwalker_update_interval_hours or 0)),
         }
 
     async def search_providers_direct(
@@ -1029,6 +1139,21 @@ class MetadataMappingService:
                 "error_message": f"{wb_errors} writeback error(s)" if wb_errors else None,
             },
         )
+        if (
+            item.get("target_type") == "series"
+            and item.get("selected_provider") == "bookwalker"
+            and "/series/" in str(item.get("selected_url") or "").lower()
+        ):
+            try:
+                await self.refresh_missing_books_for_series(
+                    series_id=str(item["target_id"]),
+                    series_url=str(item["selected_url"]),
+                    series_name=str(item.get("target_name") or item.get("series_name") or ""),
+                    library_id=int(item.get("library_id") or 1),
+                )
+            except Exception as miss_err:
+                logger.debug(f"Could not refresh missing books for series {item['target_id']}: {miss_err}")
+
         return {
             "status": "applied",
             "item": updated_item,
@@ -1272,6 +1397,20 @@ class MetadataMappingService:
                 "error_message": err_msg,
             },
         )
+        series_url = str(item.get("selected_url") or "")
+        if item.get("selected_provider") == "bookwalker" and "/series/" in series_url.lower():
+            try:
+                mapped_urls = [str(m.get("url")).strip() for m in mappings if m.get("url")]
+                await self.refresh_missing_books_for_series(
+                    series_id=sid,
+                    series_url=series_url,
+                    series_name=str(item.get("target_name") or item.get("series_name") or ""),
+                    library_id=int(item.get("library_id") or 1),
+                    mapped_urls=mapped_urls or None,
+                )
+            except Exception as miss_err:
+                logger.debug(f"Could not refresh missing books for BookWalker series {sid}: {miss_err}")
+
         return {
             "status": updated_item["status"] if updated_item else "applied",
             "item": updated_item,
@@ -1281,6 +1420,123 @@ class MetadataMappingService:
             "error_count": total_errors,
             "fetch_errors": fetch_errors,
             "matched_rule_ids": all_matched_rule_ids,
+        }
+
+    async def refresh_missing_books_for_series(
+        self,
+        series_id: str,
+        series_url: str,
+        series_name: str = "",
+        library_id: int = 1,
+        mapped_urls: Optional[Iterable[str]] = None,
+    ) -> Dict[str, Any]:
+        sid = str(series_id)
+        books = await self.db.get_active_books_by_series_for_rules(sid)
+        if not books:
+            await self.db.sync_missing_books_for_series(sid, library_id, series_name, "bookwalker", series_url, [])
+            return {"series_id": sid, "missing_count": 0}
+
+        bw_data = await self.bookwalker_provider.fetch_series_entries(series_url)
+        entries = list(bw_data.get("entries") or [])
+        if not entries:
+            await self.db.sync_missing_books_for_series(sid, library_id, series_name, "bookwalker", series_url, [])
+            return {"series_id": sid, "missing_count": 0}
+
+        explicit_codes: set[str] = set()
+        explicit_urls: set[str] = set()
+        explicit_kinds: set[str] = set()
+        if mapped_urls:
+            for raw_u in mapped_urls:
+                u = str(raw_u or "").strip().split("?")[0].rstrip("/")
+                if not u:
+                    continue
+                explicit_urls.add(u.lower())
+                info = self.bookwalker_provider.parse_url_info(u)
+                if info:
+                    explicit_kinds.add(info[0])
+                    explicit_codes.add(info[1].upper())
+
+        has_bw_vols = any(e.get("kind") == "volume" for e in entries)
+        has_bw_chs = any(e.get("kind") == "chapter" for e in entries)
+        if explicit_kinds:
+            tracked_kinds = explicit_kinds
+        else:
+            chapter_named_count = sum(
+                1 for b in books
+                if re.search(r"(?i)\b(?:ch(?:apter)?\.?)\s*\d+|#\s*\d+", str(b.get("name") or ""))
+                and not re.search(r"(?i)\bvol(?:ume)?\.?\s*\d+", str(b.get("name") or ""))
+            )
+            if has_bw_vols and not (chapter_named_count == len(books) and has_bw_chs):
+                tracked_kinds = {"volume"}
+            elif has_bw_chs:
+                tracked_kinds = {"chapter"}
+            else:
+                tracked_kinds = {"volume", "chapter"}
+
+        local_nums: List[float] = []
+        local_names: List[str] = []
+        for b in books:
+            b_name = str(b.get("name") or "")
+            local_names.append(b_name)
+            b_num = extract_volume_number(b_name, b.get("number"))
+            if b_num is not None:
+                local_nums.append(float(b_num))
+
+        missing_entries: List[Dict[str, Any]] = []
+        for entry in entries:
+            e_kind = str(entry.get("kind") or "volume").lower()
+            if e_kind not in tracked_kinds:
+                continue
+            e_url = str(entry.get("url") or "").strip().split("?")[0].rstrip("/")
+            e_code = str(entry.get("external_id") or "").strip().upper()
+            if e_url.lower() in explicit_urls or (e_code and e_code in explicit_codes):
+                continue
+
+            e_num = entry.get("number")
+            e_label = str(entry.get("label") or "")
+            owned = False
+            if e_num is not None:
+                for l_num in local_nums:
+                    if abs(float(e_num) - l_num) < 0.01:
+                        owned = True
+                        break
+            if not owned and e_num is None and e_label and local_names:
+                e_norm = re.sub(r"[^\w]+", " ", e_label.lower()).strip()
+                for l_name in local_names:
+                    l_norm = re.sub(r"[^\w]+", " ", l_name.lower()).strip()
+                    if e_norm and l_norm and e_norm == l_norm:
+                        owned = True
+                        break
+            if not owned:
+                missing_entries.append(entry)
+
+        eff_lib = int(library_id or (books[0].get("library_id") if books else 1) or 1)
+        eff_name = series_name or str((bw_data.get("series_candidate").series_name if bw_data.get("series_candidate") else "") or sid)
+        active_cnt = await self.db.sync_missing_books_for_series(
+            sid, eff_lib, eff_name, "bookwalker", series_url, missing_entries
+        )
+        return {"series_id": sid, "missing_count": active_cnt}
+
+    async def refresh_all_missing_books(self) -> Dict[str, Any]:
+        mapped = await self.db.get_mapped_bookwalker_series()
+        refreshed = 0
+        errors: List[str] = []
+        for row in mapped:
+            try:
+                await self.refresh_missing_books_for_series(
+                    series_id=str(row["target_id"]),
+                    series_url=str(row["selected_url"]),
+                    series_name=str(row.get("target_name") or ""),
+                    library_id=int(row.get("library_id") or 1),
+                )
+                refreshed += 1
+            except Exception as exc:
+                errors.append(f"{row.get('target_name') or row['target_id']}: {exc}")
+        total_missing = await self.db.get_missing_series_books_count()
+        return {
+            "refreshed_series": refreshed,
+            "missing_count": total_missing,
+            "errors": errors,
         }
 
     async def reapply_queue(

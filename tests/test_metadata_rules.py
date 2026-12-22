@@ -2645,6 +2645,58 @@ def test_canonicalize_book_raw_does_not_mutate_input():
     assert transformed["metadata"]["description"] == "Line 1\n\nLine 2"
 
 
+@pytest.mark.asyncio
+async def test_push_writebacks_consolidates_case_only_renames_when_grimmory_preserves_old_case(tmp_path, monkeypatch):
+    test_db = Database(str(tmp_path / "case_consolidate.db"))
+    await test_db.connect()
+    svc = MetadataRuleService(test_db)
+
+    await test_db.upsert_libraries([{"id": 1, "name": "Lib1", "paths": [{"path": "/lib1"}]}])
+    await test_db.upsert_series_batch([
+        {"id": "1-cc", "library_id": 1, "name": "CC Series", "slug": "cc-series", "books_count": 1, "raw_json": "{}"},
+    ])
+    raw_book = {"id": 501, "metadata": {"title": "Book 1", "tags": ["Fantasy", "Action"], "categories": ["Light Novel"]}}
+    await test_db.upsert_books_batch([
+        {"id": 501, "series_id": "1-cc", "library_id": 1, "name": "Book 1", "raw_json": json.dumps(raw_book)},
+    ])
+
+    consolidate_calls = []
+
+    async def _mock_update_meta(book_id, metadata, clear_flags=None, replace_mode="REPLACE_WHEN_PROVIDED", token=None):
+        # Simulate Grimmory/MariaDB preserving existing uppercase tag/category rows
+        return {
+            "id": book_id,
+            "metadata": {
+                "tags": ["Fantasy", "Action"],
+                "categories": ["Light Novel"],
+            },
+        }
+
+    async def _mock_consolidate(metadata_type, values_to_merge, target_values, token=None):
+        consolidate_calls.append((metadata_type, list(values_to_merge), list(target_values)))
+
+    monkeypatch.setattr(grimmory_client, "update_book_metadata", _mock_update_meta)
+    monkeypatch.setattr(grimmory_client, "consolidate_metadata", _mock_consolidate)
+
+    written, errs = await svc.push_writebacks(
+        [(501, {"tags": ["fantasy", "action"], "categories": ["light novel"]}, {}, raw_book)],
+        token="tok",
+        base_delay=0.0,
+    )
+    assert written == 1
+    assert errs == 0
+    assert ("tags", ["Fantasy"], ["fantasy__gpcase"]) in consolidate_calls
+    assert ("tags", ["fantasy__gpcase"], ["fantasy"]) in consolidate_calls
+    assert ("tags", ["Action"], ["action__gpcase"]) in consolidate_calls
+    assert ("tags", ["action__gpcase"], ["action"]) in consolidate_calls
+    assert ("categories", ["Light Novel"], ["light novel__gpcase"]) in consolidate_calls
+    assert ("categories", ["light novel__gpcase"], ["light novel"]) in consolidate_calls
+    # Verify hop 1 precedes hop 2 for each renamed term
+    assert consolidate_calls.index(("tags", ["Fantasy"], ["fantasy__gpcase"])) < consolidate_calls.index(
+        ("tags", ["fantasy__gpcase"], ["fantasy"])
+    )
+
+
 
 
 

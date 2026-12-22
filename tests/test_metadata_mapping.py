@@ -2257,6 +2257,7 @@ async def test_bookwalker_provider_local_sqlite_zero_http(tmp_path):
         assert "Sample Translator" not in nia_ser.authors
         assert nia_ser.extra["volume_count"] == 2
         assert nia_ser.extra["source"] == "local_db"
+        assert nia_ser.extra["series_type"] == "Light Novel"
 
         # Book search boosts matching volume number and excludes audiobook
         book_hits = await prov.search("Nia Liston", target_type="book", volume_number=2.0, limit=10)
@@ -2394,8 +2395,195 @@ async def test_admin_api_bookwalker_download_and_manual_search(tmp_path, monkeyp
             assert sr["warnings"] == []
             provs_found = {r["provider"] for r in sr["results"]}
             assert provs_found == {"bookwalker", "mangabaka"}
+            by_prov = {r["provider"]: r for r in sr["results"]}
+            assert by_prov["bookwalker"]["extra"]["series_type"] == "Light Novel"
+            assert by_prov["mangabaka"]["extra"]["series_type"] == "novel"
     finally:
         metadata_mapping_service.bookwalker_manager = orig_bw_mgr
         metadata_mapping_service.bookwalker_provider.dump_manager = orig_bw_prov_mgr
         metadata_mapping_service.mangabaka_manager = orig_mb_mgr
         metadata_mapping_service.mangabaka_provider.dump_manager = orig_mb_prov_mgr
+
+
+@pytest.mark.asyncio
+async def test_db_auto_update_interval_settings_and_status(tmp_path, monkeypatch):
+    admin = _admin_session()
+
+    async def _get_admin(request):
+        return admin
+
+    monkeypatch.setattr("app.routers.admin_mapping.require_admin_session", _get_admin)
+
+    orig_cfg_path = settings.config_path
+    orig_mb_hrs = settings.mangabaka_update_interval_hours
+    orig_bw_hrs = settings.bookwalker_update_interval_hours
+    orig_bw_mgr = metadata_mapping_service.bookwalker_manager
+    orig_mb_mgr = metadata_mapping_service.mangabaka_manager
+    monkeypatch.setattr(settings, "config_path", str(tmp_path / "interval_cfg.json"))
+
+    bw_db = tmp_path / "bkwk-db.sqlite"
+    mb_db = tmp_path / "mangabaka.sqlite"
+    _create_mock_bookwalker_db(bw_db)
+    _create_mock_mangabaka_db(mb_db)
+    updated_iso = datetime.now(timezone.utc).isoformat()
+    Path(f"{bw_db}.meta.json").write_text(json.dumps({"updated_at": updated_iso}), encoding="utf-8")
+    Path(f"{mb_db}.meta.json").write_text(json.dumps({"updated_at": updated_iso}), encoding="utf-8")
+
+    try:
+        metadata_mapping_service.bookwalker_manager = BookWalkerDumpManager(db_path=str(bw_db))
+        metadata_mapping_service.mangabaka_manager = MangaBakaDumpManager(db_path=str(mb_db))
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            st0 = await client.get("/admin/api/mapping/status")
+            assert st0.status_code == 200
+            j0 = st0.json()
+            assert j0["mangabaka_status"]["update_interval_hours"] == 24
+            assert j0["bookwalker_status"]["update_interval_hours"] == 24
+            assert j0["mangabaka_status"]["next_check_at"] is not None
+            assert j0["bookwalker_status"]["next_check_at"] is not None
+
+            pref_res = await client.post(
+                "/admin/api/mapping/preferences",
+                json={"mangabaka_update_interval_hours": 12, "bookwalker_update_interval_hours": 0},
+            )
+            assert pref_res.status_code == 200
+            pj = pref_res.json()
+            assert pj["mangabaka_status"]["update_interval_hours"] == 12
+            assert pj["mangabaka_status"]["next_check_at"] is not None
+            assert pj["bookwalker_status"]["update_interval_hours"] == 0
+            assert pj["bookwalker_status"]["next_check_at"] is None
+    finally:
+        settings.config_path = orig_cfg_path
+        settings.mangabaka_update_interval_hours = orig_mb_hrs
+        settings.bookwalker_update_interval_hours = orig_bw_hrs
+        metadata_mapping_service.bookwalker_manager = orig_bw_mgr
+        metadata_mapping_service.mangabaka_manager = orig_mb_mgr
+
+
+@pytest.mark.asyncio
+async def test_missing_series_books_tracking_refresh_and_dismiss(tmp_path, monkeypatch):
+    admin = _admin_session()
+
+    async def _get_admin(request):
+        return admin
+
+    monkeypatch.setattr("app.routers.admin_mapping.require_admin_session", _get_admin)
+
+    await app_db.connect()
+    bw_db = tmp_path / "bkwk-db.sqlite"
+    _create_mock_bookwalker_db(bw_db)
+    local_bw_mgr = BookWalkerDumpManager(db_path=str(bw_db))
+
+    orig_bw_mgr = metadata_mapping_service.bookwalker_manager
+    orig_bw_prov_mgr = metadata_mapping_service.bookwalker_provider.dump_manager
+    created_qid = None
+
+    try:
+        metadata_mapping_service.bookwalker_manager = local_bw_mgr
+        metadata_mapping_service.bookwalker_provider.dump_manager = local_bw_mgr
+
+        await app_db.upsert_libraries([{"id": 98, "name": "MissingTestLib", "paths": [{"path": "/miss"}]}])
+        await app_db.upsert_series_batch([
+            {
+                "id": "980-epub",
+                "library_id": 98,
+                "name": "Nia Liston: The Merciless Maiden",
+                "slug": "nia-liston-miss",
+                "raw_json": json.dumps({"id": "980-epub", "name": "Nia Liston: The Merciless Maiden"}),
+            }
+        ])
+        await app_db.upsert_books_batch([
+            {
+                "id": 9801,
+                "series_id": "980-epub",
+                "library_id": 98,
+                "name": "Nia Liston: The Merciless Maiden Volume 1",
+                "number": 1.0,
+                "raw_json": json.dumps({"id": 9801, "metadata": {"title": "Nia Liston: The Merciless Maiden Volume 1"}}),
+            }
+        ])
+
+        q_item = await app_db.upsert_manual_mapping_item({
+            "target_type": "series",
+            "target_id": "980-epub",
+            "library_id": 98,
+            "target_name": "Nia Liston: The Merciless Maiden",
+            "series_name": "Nia Liston: The Merciless Maiden",
+            "providers": ["bookwalker"],
+        })
+        created_qid = q_item["id"]
+        await app_db.update_mapping_queue_item(created_qid, {
+            "status": "pending_review",
+            "selected_provider": "bookwalker",
+            "selected_url": "https://bookwalker.com/series/30TVF0GJSM1G/nia-liston-the-merciless-maiden",
+            "proposed_metadata": {
+                "provider": "bookwalker",
+                "external_id": "30TVF0GJSM1G",
+                "url": "https://bookwalker.com/series/30TVF0GJSM1G/nia-liston-the-merciless-maiden",
+                "title": "Nia Liston: The Merciless Maiden",
+                "genres": ["Light Novel", "Fantasy"],
+                "tags": ["Isekai"],
+            },
+        })
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            apply_res = await client.post(
+                f"/admin/api/mapping/queue/{created_qid}/bookwalker-series-apply",
+                json={
+                    "mappings": [
+                        {
+                            "book_id": 9801,
+                            "url": "https://bookwalker.com/volume/23D2B0KW0X50/nia-liston-the-merciless-maiden-volume-1",
+                        }
+                    ],
+                    "apply_rules": False,
+                    "writeback": False,
+                },
+            )
+            assert apply_res.status_code == 200
+            assert apply_res.json()["missing_count"] == 1
+
+            miss_res = await client.get("/admin/api/mapping/missing?library_id=98")
+            assert miss_res.status_code == 200
+            mj = miss_res.json()
+            assert mj["total"] == 1
+            vol2 = mj["items"][0]
+            assert vol2["external_id"] == "NIAVOL0002"
+            assert vol2["kind"] == "volume"
+            assert vol2["url"].startswith("https://bookwalker.com/volume/NIAVOL0002/")
+            assert vol2["published_date"] == "2023-10-15"
+
+            # Dismiss & restore
+            dis_res = await client.post(f"/admin/api/mapping/missing/{vol2['id']}/dismiss", json={"dismissed": True})
+            assert dis_res.status_code == 200
+            assert dis_res.json()["missing_count"] == 0
+
+            res_res = await client.post(f"/admin/api/mapping/missing/{vol2['id']}/dismiss", json={"dismissed": False})
+            assert res_res.status_code == 200
+            assert res_res.json()["missing_count"] == 1
+
+            # Add Volume 2 locally and refresh -> missing item disappears
+            await app_db.upsert_books_batch([
+                {
+                    "id": 9802,
+                    "series_id": "980-epub",
+                    "library_id": 98,
+                    "name": "Nia Liston: The Merciless Maiden Volume 2",
+                    "number": 2.0,
+                    "raw_json": json.dumps({"id": 9802, "metadata": {"title": "Nia Liston: The Merciless Maiden Volume 2"}}),
+                }
+            ])
+            ref_res = await client.post("/admin/api/mapping/missing/refresh")
+            assert ref_res.status_code == 200
+            assert ref_res.json()["missing_count"] == 0
+    finally:
+        metadata_mapping_service.bookwalker_manager = orig_bw_mgr
+        metadata_mapping_service.bookwalker_provider.dump_manager = orig_bw_prov_mgr
+        if created_qid is not None:
+            await app_db.delete_mapping_queue_item(created_qid)
+        async with app_db.write_db() as wdb:
+            await wdb.execute("DELETE FROM missing_series_books WHERE series_id = '980-epub'")
+            await wdb.execute("DELETE FROM books WHERE id IN (9801, 9802)")
+            await wdb.execute("DELETE FROM series WHERE id = '980-epub'")
+            await wdb.execute("DELETE FROM libraries WHERE id = 98")
+            await wdb.commit()

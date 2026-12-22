@@ -308,6 +308,33 @@ class GrimmoryClient:
         resp.raise_for_status()
         return resp.json()
 
+    async def consolidate_metadata(
+        self,
+        metadata_type: str,
+        values_to_merge: List[str],
+        target_values: List[str],
+        token: Optional[str] = None,
+    ) -> None:
+        """
+        Consolidates/renames taxonomy values upstream in Grimmory via
+        POST /api/v1/books/metadata/manage/consolidate.
+        """
+        payload: Dict[str, Any] = {
+            "metadataType": metadata_type,
+            "targetValues": list(target_values),
+            "valuesToMerge": list(values_to_merge),
+            "selectAll": False,
+            "selectionValid": True,
+        }
+        resp, _ = await self._request_with_auth(
+            "POST",
+            "/api/v1/books/metadata/manage/consolidate",
+            token=token,
+            retry_always=True,
+            json=payload,
+        )
+        resp.raise_for_status()
+
     async def update_read_progress(self, progress_req: GrimmoryReadProgressRequest, token: Optional[str] = None) -> bool:
         """Update read progress for the specific authenticated user."""
         payload = progress_req.model_dump(exclude_none=True)

@@ -742,7 +742,11 @@ class BookWalkerProvider(BaseMetadataProvider):
         vol_num = _extract_entry_number(title, slug)
         authors = _dedupe_ci(ld_authors + facet_authors)
 
+        merged_genres = _dedupe_ci(genres + facet_genres)
+        inferred_type = "Light Novel" if "Light Novel" in merged_genres else ("Manga" if "Manga" in merged_genres else "")
         extra: Dict[str, Any] = {"item_kind": kind}
+        if inferred_type:
+            extra["series_type"] = inferred_type
         if series_url:
             extra["series_url"] = series_url
 
@@ -758,7 +762,7 @@ class BookWalkerProvider(BaseMetadataProvider):
             language=language,
             description=desc,
             tags=facet_tags,
-            genres=_dedupe_ci(genres + facet_genres),
+            genres=merged_genres,
             published_date=pub_date,
             isbn=isbn,
             confidence=1.0,
@@ -829,6 +833,12 @@ class BookWalkerProvider(BaseMetadataProvider):
         url_info = self.parse_url_info(url)
         ext_id = url_info[1] if url_info else url
 
+        merged_ser_genres = _dedupe_ci(ld_genres + facet_genres)
+        inferred_ser_type = "Light Novel" if "Light Novel" in merged_ser_genres else ("Manga" if "Manga" in merged_ser_genres else "")
+        ser_extra: Dict[str, Any] = {"volume_urls": volume_urls, "entries": entries}
+        if inferred_ser_type:
+            ser_extra["series_type"] = inferred_ser_type
+
         return MetadataCandidate(
             provider=self.name,
             external_id=ext_id,
@@ -840,10 +850,10 @@ class BookWalkerProvider(BaseMetadataProvider):
             language="en",
             description=desc,
             tags=tags,
-            genres=_dedupe_ci(ld_genres + facet_genres),
+            genres=merged_ser_genres,
             confidence=1.0,
             match_type="series",
-            extra={"volume_urls": volume_urls, "entries": entries},
+            extra=ser_extra,
         )
 
     @staticmethod
@@ -956,7 +966,10 @@ class BookWalkerProvider(BaseMetadataProvider):
         return ""
 
     @staticmethod
-    def _product_entry_dict(product_row: sqlite3.Row) -> Dict[str, Any]:
+    def _product_entry_dict(
+        product_row: sqlite3.Row,
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> Dict[str, Any]:
         kind = "chapter" if int(product_row["level"] or 2) == 3 else "volume"
         code = str(product_row["content_id"] or "").removeprefix("CNT_")
         label = str(product_row["display_title"] or product_row["title"] or code).strip()
@@ -968,13 +981,17 @@ class BookWalkerProvider(BaseMetadataProvider):
                     num = disp
             except (TypeError, ValueError):
                 pass
-        return {
+        entry: Dict[str, Any] = {
             "external_id": code,
             "kind": kind,
             "url": _build_bw_url(kind, code, label),
             "label": label,
             "number": num,
+            "published_date": str(product_row["on_sale_at"] or "")[:10],
         }
+        if conn is not None:
+            entry["isbn"] = BookWalkerProvider._load_isbn_for_product(conn, str(product_row["id"]))
+        return entry
 
     def _build_product_candidate_sync(
         self,
@@ -1031,7 +1048,11 @@ class BookWalkerProvider(BaseMetadataProvider):
             except (TypeError, ValueError):
                 pass
 
-        extra: Dict[str, Any] = {"item_kind": kind, "source": "local_db"}
+        extra: Dict[str, Any] = {
+            "item_kind": kind,
+            "source": "local_db",
+            "series_type": fmt or "",
+        }
         if series_row is not None:
             extra["series_url"] = _build_bw_url("series", str(series_row["id"]), series_name or "")
 
@@ -1110,10 +1131,11 @@ class BookWalkerProvider(BaseMetadataProvider):
             "volume_count": volume_count,
             "chapter_count": chapter_count,
             "source": "local_db",
+            "series_type": fmt or "",
         }
         if include_entries:
             entries = sorted(
-                (self._product_entry_dict(cr) for cr in child_rows),
+                (self._product_entry_dict(cr, conn=conn) for cr in child_rows),
                 key=lambda e: (
                     0 if e["kind"] == "volume" else 1,
                     e["number"] if e["number"] is not None else 999999.0,

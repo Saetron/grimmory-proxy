@@ -18,6 +18,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Manual Match Table Search Modal (`/mapping`)**:
   - Added `POST /admin/api/mapping/manual-search` (`MetadataMappingService.search_providers_direct()`) searching BOOK☆WALKER for books and BOOK☆WALKER + MangaBaka for series.
   - Added a **Search** button on every row of the Manual Match Table and the `#manual-search-modal` dialog (`app/templates/mapping.html`, `app/static/mapping.js`, `app/static/style.css`) with pre-filled title search, source toggles, confidence/kind/ISBN/tag badges, safe external links, and one-click **Select & Match** integration (automatically opening `#bw-series-modal` when selecting a BOOK☆WALKER series).
+- **Scheduled Auto-Updates for MangaBaka & BOOK☆WALKER Local Databases**:
+  - Added `MANGABAKA_UPDATE_INTERVAL_HOURS` and `BOOKWALKER_UPDATE_INTERVAL_HOURS` (default `24`, `0` to disable) in `app/config.py`, `/settings#mapping-providers-settings`, and inline controls on both local database cards in `/mapping`.
+  - Added background scheduler `MetadataMappingService.start_db_update_loop()` (started in `app/main.py` lifespan) that automatically checks installed local DB dumps for updates and refreshes Missing Books after a BOOK☆WALKER dump update.
+- **Missing Books Tab on `/mapping`**:
+  - Added `missing_series_books` SQLite table and helpers (`app/database.py`), enriched BOOK☆WALKER series entries with `published_date` and `isbn`, and added `GET /admin/api/mapping/missing`, `POST /admin/api/mapping/missing/refresh`, and `POST /admin/api/mapping/missing/{id}/dismiss`.
+  - Mapped BOOK☆WALKER series automatically compare their volume/chapter listing against local books and list unowned items in the new **Missing** tab with direct BOOK☆WALKER links, library/type/search filters, and dismiss/restore controls.
+- **Series Type Badges & Background Queue in Mapping Modals**:
+  - Exposed `series_type` (`Light Novel`, `Manga`, etc.) on BOOK☆WALKER local SQLite and HTML-scraped candidates (`app/services/metadata_providers/bookwalker.py`) and rendered a highlighted series type pill in the Manual Match Search Modal for both BOOK☆WALKER and MangaBaka results (`app/static/mapping.js`, `app/static/style.css`).
+  - Updated `#bw-series-modal` confirmation (`Confirm & Fetch Mapped Books` and `Apply Series Text Only`) to close immediately and process sequentially via a live background apply queue (`#mapping-bg-jobs-bar`) so users can queue up multiple series mappings without blocking (`app/templates/mapping.html`, `app/static/mapping.js`, `app/static/style.css`).
+
+### Fixed
+- **Existing Tag / Taxonomy Casing Normalization Writeback in Grimmory**:
+  - Added `GrimmoryClient.consolidate_metadata()` (`POST /api/v1/books/metadata/manage/consolidate`) and automatic two-step case-safe rename detection (`old -> temp -> new`) in `MetadataRuleService.push_writebacks()` when Grimmory's case-insensitive MariaDB collation preserves an existing tag/category/mood/author casing on `PUT /api/v1/books/{id}/metadata`.
+  - Updated `/metadata` dry-run previews (`app/static/metadata.js`) to display `Normalization` instead of an empty `Matched rules:` pill when a book is changed solely by casing/duplicate normalization.
 
 ### Performance
 - **Python Memory & Allocator Optimization**:

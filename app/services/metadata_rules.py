@@ -1901,6 +1901,61 @@ def _reaggregate_series_payload(
     return json.dumps(s_raw), max_age
 
 
+_CASE_CONSOLIDATE_FIELDS = ("tags", "categories", "moods", "authors")
+
+
+def _extract_response_str_list(raw_list: Any) -> List[str]:
+    if not isinstance(raw_list, list):
+        return []
+    out: List[str] = []
+    for item in raw_list:
+        if isinstance(item, str):
+            val = item.strip()
+            if val:
+                out.append(val)
+        elif isinstance(item, dict) and item.get("name"):
+            val = str(item["name"]).strip()
+            if val:
+                out.append(val)
+    return out
+
+
+def _detect_grimmory_case_mismatches(
+    wb_meta: Dict[str, Any],
+    resp_data: Any,
+) -> List[Tuple[str, str, str]]:
+    """
+    Detects taxonomy values where Grimmory's PUT /metadata preserved an existing
+    casing (case-insensitive DB uniqueness in MariaDB/MySQL) instead of storing
+    the requested casing. Returns list of (metadata_type, old_val, desired_val).
+    """
+    if not isinstance(resp_data, dict):
+        return []
+    resp_meta = resp_data.get("metadata") if isinstance(resp_data.get("metadata"), dict) else resp_data
+    mismatches: List[Tuple[str, str, str]] = []
+    for field in _CASE_CONSOLIDATE_FIELDS:
+        req_raw = wb_meta.get(field)
+        if not isinstance(req_raw, list) or not req_raw:
+            continue
+        if field not in resp_meta or not isinstance(resp_meta.get(field), list):
+            continue
+        req_vals = _extract_response_str_list(req_raw)
+        ret_vals = _extract_response_str_list(resp_meta.get(field))
+        if not req_vals or not ret_vals:
+            continue
+        ret_exact = set(ret_vals)
+        ret_by_lower: Dict[str, str] = {}
+        for rv in ret_vals:
+            ret_by_lower.setdefault(rv.lower(), rv)
+        for req_v in req_vals:
+            if req_v in ret_exact:
+                continue
+            existing_v = ret_by_lower.get(req_v.lower())
+            if existing_v and existing_v != req_v:
+                mismatches.append((field, existing_v, req_v))
+    return mismatches
+
+
 class MetadataRuleService:
     """Coordinates metadata rule previews, local re-apply, and optional Grimmory writeback."""
 
@@ -2105,6 +2160,76 @@ class MetadataRuleService:
             "sample_diffs": sample_diffs,
         }
 
+    async def _consolidate_case_renames(
+        self,
+        pending_renames: Dict[Tuple[str, str], Set[str]],
+        token: Optional[str] = None,
+        max_retries: int = 3,
+        base_delay: float = 0.5,
+    ) -> Tuple[int, int]:
+        """
+        Renames case-only taxonomy entries in Grimmory via a two-hop consolidate
+        (old_val -> temp -> new_val) so case-insensitive DB collations update casing.
+        Returns (succeeded_count, error_count).
+        """
+        total_attempts = 1 + max(0, int(max_retries))
+        succeeded = 0
+        errors = 0
+
+        async def _call_hop(meta_type: str, values_to_merge: List[str], target_values: List[str]) -> Tuple[bool, str]:
+            for attempt in range(total_attempts):
+                try:
+                    await grimmory_client.consolidate_metadata(
+                        metadata_type=meta_type,
+                        values_to_merge=values_to_merge,
+                        target_values=target_values,
+                        token=token,
+                    )
+                    return True, ""
+                except Exception as exc:
+                    retryable, reason = _is_retryable_writeback_error(exc)
+                    if retryable and (attempt + 1) < total_attempts:
+                        delay = (
+                            base_delay * (2 ** attempt) + random.uniform(0.0, base_delay * 0.25)
+                            if base_delay > 0
+                            else 0.0
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    return False, reason
+            return False, "retries exhausted"
+
+        for (meta_type, old_val), target_set in sorted(pending_renames.items()):
+            if len(target_set) != 1:
+                logger.debug(
+                    f"Skipping case consolidation for {meta_type} '{old_val}': conflicting targets {sorted(target_set)}"
+                )
+                continue
+            new_val = next(iter(target_set))
+            if old_val == new_val:
+                continue
+            temp_val = f"{new_val}__gpcase"
+            ok1, reason1 = await _call_hop(meta_type, [old_val], [temp_val])
+            if not ok1:
+                errors += 1
+                msg = f"Case rename hop 1 failed for {meta_type} '{old_val}' -> '{temp_val}': {reason1}"
+                logger.warning(msg)
+                self._log(f"ERROR {msg}")
+                continue
+            ok2, reason2 = await _call_hop(meta_type, [temp_val], [new_val])
+            if not ok2:
+                errors += 1
+                msg = f"Case rename hop 2 failed for {meta_type} '{temp_val}' -> '{new_val}': {reason2}"
+                logger.warning(msg)
+                self._log(f"ERROR {msg}")
+                continue
+            succeeded += 1
+            ok_msg = f"Consolidated Grimmory {meta_type} casing: '{old_val}' -> '{new_val}'"
+            logger.info(ok_msg)
+            self._log(ok_msg)
+
+        return succeeded, errors
+
     async def push_writebacks(
         self,
         items: List[Tuple[int, Dict[str, Any], Dict[str, bool], Dict[str, Any]]],
@@ -2115,6 +2240,8 @@ class MetadataRuleService:
         """
         Pushes rule-modified fields back to Grimmory with bounded concurrency and retries
         for transient server-busy errors (e.g. HTTP 400, 409, 429, 5xx, network/timeouts).
+        Also detects when Grimmory preserves existing tag/category/mood/author casing
+        (case-insensitive DB uniqueness) and applies a two-step consolidate rename.
         `items` is a list of `(book_id, writeback_metadata, writeback_clear_flags, updated_upstream_dict)`.
         Returns `(written_count, error_count)`.
         """
@@ -2127,6 +2254,7 @@ class MetadataRuleService:
         total_attempts = 1 + max(0, int(max_retries))
         written = 0
         errors = 0
+        pending_case_renames: Dict[Tuple[str, str], Set[str]] = {}
 
         async def _push_one(
             book_id: int,
@@ -2138,12 +2266,14 @@ class MetadataRuleService:
             async with sem:
                 for attempt in range(total_attempts):
                     try:
-                        await grimmory_client.update_book_metadata(
+                        resp_data = await grimmory_client.update_book_metadata(
                             book_id=book_id,
                             metadata=wb_meta,
                             token=token,
                             clear_flags=wb_clear or None,
                         )
+                        for m_type, old_v, new_v in _detect_grimmory_case_mismatches(wb_meta, resp_data):
+                            pending_case_renames.setdefault((m_type, old_v), set()).add(new_v)
                         await self.db.update_book_upstream_raw_json(book_id, json.dumps(new_upstream))
                         written += 1
                         self.status["written_back_books"] = written
@@ -2180,6 +2310,13 @@ class MetadataRuleService:
                         return
 
         await asyncio.gather(*[_push_one(*item) for item in items])
+        if pending_case_renames:
+            await self._consolidate_case_renames(
+                pending_case_renames,
+                token=token,
+                max_retries=max_retries,
+                base_delay=base_delay,
+            )
         return written, errors
 
     async def apply_all_rules(self, writeback: bool = False, token: Optional[str] = None) -> Dict[str, Any]:

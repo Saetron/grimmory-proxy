@@ -27,6 +27,12 @@
   <!-- Notification Banner -->
   <div id="mapping-banner" class="alert" style="display: none; margin-bottom: 1rem;"></div>
 
+  <!-- Live Background Modal Apply Queue Bar -->
+  <div id="mapping-bg-jobs-bar" class="bg-jobs-bar" style="display: none; margin-bottom: 1rem;" role="status" aria-live="polite">
+    <span class="bg-jobs-spinner" aria-hidden="true"></span>
+    <span id="mapping-bg-jobs-text">Applying metadata in background...</span>
+  </div>
+
   <!-- Top Cards: Local Databases (MangaBaka & BOOK☆WALKER) -->
   <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 1rem; margin-bottom: 1rem;">
     <!-- MangaBaka Local Dump Card -->
@@ -67,9 +73,15 @@
         </div>
       </div>
 
-      <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;">
+      <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.65rem;">
         <button type="button" id="btn-mb-download" class="btn btn-primary btn-sm">Download / Check Update</button>
         <button type="button" id="btn-mb-force" class="btn btn-secondary btn-sm">Force Re-download</button>
+      </div>
+      <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; padding-top: 0.6rem; border-top: 1px solid var(--color-border); font-size: 0.78rem;">
+        <label for="mb-update-hours" style="color: var(--color-text-muted);">Auto-update (h):</label>
+        <input type="number" id="mb-update-hours" class="form-control" min="0" value="{{ mangabaka_status.update_interval_hours if mangabaka_status.update_interval_hours is defined else 24 }}" style="width: 72px; padding: 0.25rem 0.45rem; font-size: 0.78rem;">
+        <button type="button" id="btn-mb-save-interval" class="btn btn-ghost btn-sm">Save</button>
+        <span id="mb-next-check" style="color: var(--color-text-muted);"></span>
       </div>
     </div>
 
@@ -118,9 +130,15 @@
         </div>
       </div>
 
-      <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;">
+      <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.65rem;">
         <button type="button" id="btn-bw-db-download" class="btn btn-primary btn-sm">Download / Check Update</button>
         <button type="button" id="btn-bw-db-force" class="btn btn-secondary btn-sm">Force Re-download</button>
+      </div>
+      <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; padding-top: 0.6rem; border-top: 1px solid var(--color-border); font-size: 0.78rem;">
+        <label for="bw-update-hours" style="color: var(--color-text-muted);">Auto-update (h):</label>
+        <input type="number" id="bw-update-hours" class="form-control" min="0" value="{{ bw_st.update_interval_hours if bw_st.update_interval_hours is defined else 24 }}" style="width: 72px; padding: 0.25rem 0.45rem; font-size: 0.78rem;">
+        <button type="button" id="btn-bw-save-interval" class="btn btn-ghost btn-sm">Save</button>
+        <span id="bw-next-check" style="color: var(--color-text-muted);"></span>
       </div>
     </div>
   </div>
@@ -250,6 +268,9 @@
     </button>
     <button type="button" class="tab-btn" data-mode="manual">
       Manual Match Table
+    </button>
+    <button type="button" class="tab-btn" data-mode="missing">
+      Missing (<span id="count-mode-missing">{{ missing_count or 0 }}</span>)
     </button>
   </div>
 
@@ -494,6 +515,72 @@
     </div>
   </div>
 
+  <!-- Missing Books Mode Panel -->
+  <div id="mapping-panel-missing" style="display: none;">
+    <div class="panel-card" style="margin-bottom: 0;">
+      <div class="panel-header" style="margin-bottom: 0.75rem; flex-wrap: wrap; gap: 0.75rem;">
+        <div>
+          <div class="panel-title">Missing Books</div>
+          <div style="font-size: 0.78rem; color: var(--color-text-muted); margin-top: 0.15rem;">
+            Volumes and chapters listed on BOOK☆WALKER for mapped series that are not currently in your local library.
+          </div>
+        </div>
+        <div style="display: flex; gap: 0.5rem; align-items: center;">
+          <span id="missing-total-label" class="chip-pill">0 missing</span>
+          <button type="button" id="btn-missing-refresh" class="btn btn-primary btn-sm">Refresh Missing</button>
+        </div>
+      </div>
+
+      <div style="display: flex; gap: 0.65rem; flex-wrap: wrap; align-items: flex-end; margin-bottom: 0.85rem;">
+        <div>
+          <label for="missing-library-select" style="display: block; font-size: 0.75rem; color: var(--color-text-muted); margin-bottom: 0.2rem;">Library</label>
+          <select id="missing-library-select" class="form-control" style="width: auto; min-width: 155px;">
+            <option value="">All Libraries</option>
+            {% for lib in libraries %}
+              <option value="{{ lib.id }}">{{ lib.name }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div>
+          <label for="missing-kind-select" style="display: block; font-size: 0.75rem; color: var(--color-text-muted); margin-bottom: 0.2rem;">Type</label>
+          <select id="missing-kind-select" class="form-control" style="width: auto; min-width: 130px;">
+            <option value="">All</option>
+            <option value="volume">Volumes</option>
+            <option value="chapter">Chapters</option>
+          </select>
+        </div>
+        <div style="flex: 1; min-width: 220px;">
+          <label for="missing-search-input" style="display: block; font-size: 0.75rem; color: var(--color-text-muted); margin-bottom: 0.2rem;">Search Series or Title</label>
+          <input type="text" id="missing-search-input" class="form-control" placeholder="Filter missing books...">
+        </div>
+        <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer; font-size: 0.8rem; padding-bottom: 0.45rem;">
+          <input type="checkbox" id="missing-show-dismissed">
+          <span>Show dismissed</span>
+        </label>
+      </div>
+
+      <div class="table-responsive" style="border: 1px solid var(--color-border); border-radius: var(--radius-md);">
+        <table class="data-table" style="width: 100%; border-collapse: collapse; font-size: 0.82rem;">
+          <thead>
+            <tr>
+              <th style="text-align: left; width: 26%;">Series</th>
+              <th style="text-align: left; width: 34%;">Missing Volume / Chapter</th>
+              <th style="text-align: left; width: 18%;">Release / ISBN</th>
+              <th style="text-align: left; width: 22%;">BOOK☆WALKER &amp; Action</th>
+            </tr>
+          </thead>
+          <tbody id="missing-books-tbody"></tbody>
+        </table>
+      </div>
+
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 0.75rem; font-size: 0.8rem;">
+        <button type="button" id="btn-missing-prev" class="btn btn-secondary btn-sm">Prev</button>
+        <span id="missing-page-info" style="color: var(--color-text-muted);">Page 1</span>
+        <button type="button" id="btn-missing-next" class="btn btn-secondary btn-sm">Next</button>
+      </div>
+    </div>
+  </div>
+
   <!-- BookWalker Series Volume/Chapter Mapping Modal -->
   <div id="bw-series-modal" class="bw-modal-backdrop" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="bw-modal-title">
     <div class="bw-modal-card panel-card">
@@ -570,6 +657,7 @@
 <script>
 window.INITIAL_MAPPING_STATE = {
   counts: {{ counts | tojson }},
+  missing_count: {{ missing_count or 0 }},
   mangabaka_status: {{ mangabaka_status | tojson }},
   bookwalker_status: {{ bookwalker_status | tojson }},
   koakuma_status: {{ koakuma_status | tojson }},

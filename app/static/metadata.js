@@ -837,7 +837,13 @@ async function runPreview() {
       header.style.marginBottom = "0.45rem";
       header.appendChild(el("strong", null, `${diff.book_name} (#${diff.book_id})`));
       header.appendChild(
-        el("span", "chip-pill", `Matched rules: ${diff.matched_rule_ids.join(", ")}`)
+        el(
+          "span",
+          "chip-pill",
+          Array.isArray(diff.matched_rule_ids) && diff.matched_rule_ids.length
+            ? `Matched rules: ${diff.matched_rule_ids.join(", ")}`
+            : "Normalization"
+        )
       );
       card.appendChild(header);
 

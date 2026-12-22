@@ -183,6 +183,7 @@ def get_admin_router(
     sync_service: SyncService,
     user_sync: Optional[UserSyncService] = None,
     metadata_rule_service: Optional[Any] = None,
+    metadata_mapping_service: Optional[Any] = None,
 ) -> APIRouter:
     if user_sync is None:
         from app.services.user_sync import user_sync_service
@@ -1039,6 +1040,11 @@ def get_admin_router(
 
         if metadata_rule_service is not None and "metadata_rules_interval_minutes" in updates:
             metadata_rule_service.notify_schedule_changed()
+        if metadata_mapping_service is not None and (
+            "mangabaka_update_interval_hours" in updates
+            or "bookwalker_update_interval_hours" in updates
+        ):
+            metadata_mapping_service.notify_db_schedule_changed()
 
         logger.info(f"Admin '{user.username}' saved configuration to {settings.resolve_config_path()}")
         return {
