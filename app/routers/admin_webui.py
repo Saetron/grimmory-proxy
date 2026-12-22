@@ -973,6 +973,9 @@ def get_admin_router(
         cfg_dict = settings.to_config_dict()
         cfg_path = str(settings.resolve_config_path())
         raw_json_str = json.dumps(cfg_dict, indent=2)
+        from app.services.metadata_mapping import ALL_PROVIDERS
+
+        libraries = await db.get_libraries()
 
         return templates.TemplateResponse(
             request=request,
@@ -983,6 +986,8 @@ def get_admin_router(
                 "settings": cfg_dict,
                 "config_path": cfg_path,
                 "raw_json": raw_json_str,
+                "libraries": libraries,
+                "all_providers": list(ALL_PROVIDERS),
                 "metadata_job_status": metadata_rule_service.get_status() if metadata_rule_service is not None else None,
                 "app_version": settings.app_version,
                 "grimmory_url": settings.grimmory_url,

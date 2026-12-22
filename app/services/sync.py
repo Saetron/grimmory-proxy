@@ -572,13 +572,35 @@ class SyncService:
             await self.db.rebuild_taxonomy_tables(from_books_raw=False)
 
             # Optional Grimmory metadata writeback when enabled
-            if settings.metadata_rules_writeback_enabled and writeback_queue:
-                from app.services.metadata_rules import MetadataRuleService
+            if settings.metadata_rules_writeback_enabled and (
+                writeback_queue
+                or (settings.metadata_rules_enabled and has_active_taxonomy_normalization())
+            ):
+                from app.services.metadata_rules import (
+                    MetadataRuleService,
+                    normalize_taxonomy_case_modes,
+                )
 
                 wb_svc = self.metadata_rule_service or MetadataRuleService(self.db)
-                written, wb_errs = await wb_svc.push_writebacks(writeback_queue)
-                self._log(f"Grimmory metadata writeback: {written} updated, {wb_errs} failed")
-                logger.info(f"Grimmory metadata writeback: {written} updated, {wb_errs} failed")
+                if writeback_queue:
+                    written, wb_errs = await wb_svc.push_writebacks(writeback_queue)
+                    self._log(f"Grimmory metadata writeback: {written} updated, {wb_errs} failed")
+                    logger.info(f"Grimmory metadata writeback: {written} updated, {wb_errs} failed")
+                if settings.metadata_rules_enabled and has_active_taxonomy_normalization():
+                    try:
+                        cons_ok, cons_errs = await wb_svc._reconcile_grimmory_facet_casing(
+                            case_modes=normalize_taxonomy_case_modes(settings.metadata_taxonomy_case_modes),
+                            merge_case_dups=bool(settings.metadata_merge_case_duplicates),
+                        )
+                        if cons_ok or cons_errs:
+                            self._log(
+                                f"Grimmory facet casing reconciliation: {cons_ok} consolidated, {cons_errs} failed"
+                            )
+                            logger.info(
+                                f"Grimmory facet casing reconciliation: {cons_ok} consolidated, {cons_errs} failed"
+                            )
+                    except Exception as exc:
+                        logger.warning(f"Grimmory facet casing reconciliation during sync failed: {exc}")
             writeback_queue.clear()
 
             # Record sync timestamp

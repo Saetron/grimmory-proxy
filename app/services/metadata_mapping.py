@@ -6,7 +6,13 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Tuple
 
-from app.config import DEFAULT_MAPPING_FIELD_MODES, VALID_FIELD_MODES, normalize_mapping_field_modes, settings
+from app.config import (
+    DEFAULT_MAPPING_FIELD_MODES,
+    VALID_FIELD_MODES,
+    normalize_mapping_field_modes,
+    normalize_mapping_library_providers,
+    settings,
+)
 from app.database import Database
 from app.services.mapper import (
     VALID_CONTENT_RATINGS,
@@ -26,11 +32,14 @@ from app.services.metadata_providers import (
     BaseMetadataProvider,
     BookWalkerDumpManager,
     BookWalkerProvider,
+    GoogleBooksProvider,
     JNovelClubProvider,
     KoakumaProvider,
     MangaBakaDumpManager,
     MangaBakaProvider,
+    MangaPassionProvider,
     MetadataCandidate,
+    OpenLibraryProvider,
     compute_title_similarity,
     extract_volume_number,
 )
@@ -68,7 +77,7 @@ MAPPING_FIELDS = (
 )
 
 DEFAULT_PROVIDERS = ("mangabaka", "jnovel", "bookwalker")
-ALL_PROVIDERS = ("mangabaka", "jnovel", "bookwalker", "koakuma")
+ALL_PROVIDERS = ("mangabaka", "jnovel", "bookwalker", "mangapassion", "openlibrary", "googlebooks", "koakuma")
 
 
 def _description_force_fields(
@@ -312,10 +321,16 @@ class MetadataMappingService:
             dump_manager=self.bookwalker_manager,
         )
         self.koakuma_provider = KoakumaProvider()
+        self.mangapassion_provider = MangaPassionProvider()
+        self.openlibrary_provider = OpenLibraryProvider()
+        self.googlebooks_provider = GoogleBooksProvider()
         self.providers: Dict[str, BaseMetadataProvider] = {
             "mangabaka": self.mangabaka_provider,
             "jnovel": self.jnovel_provider,
             "bookwalker": self.bookwalker_provider,
+            "mangapassion": self.mangapassion_provider,
+            "openlibrary": self.openlibrary_provider,
+            "googlebooks": self.googlebooks_provider,
             "koakuma": self.koakuma_provider,
         }
         self._worker_task: Optional[asyncio.Task] = None
@@ -347,6 +362,19 @@ class MetadataMappingService:
             "configured": bool((settings.koakuma_url or "").strip()),
             "has_api_key": bool((settings.koakuma_api_key or "").strip()),
         }
+
+    def get_googlebooks_status(self) -> Dict[str, Any]:
+        return {
+            "has_api_key": bool((settings.google_books_api_key or "").strip()),
+        }
+
+    @staticmethod
+    def get_library_providers(library_id: Optional[int]) -> Optional[List[str]]:
+        if library_id is None:
+            return None
+        lib_map = normalize_mapping_library_providers(settings.mapping_library_providers)
+        configured = lib_map.get(str(library_id))
+        return list(configured) if configured else None
 
     def notify_db_schedule_changed(self) -> None:
         self._db_update_schedule_event.set()
@@ -460,6 +488,9 @@ class MetadataMappingService:
         self.bookwalker_manager.cancel_download()
         await self.jnovel_provider.close()
         await self.bookwalker_provider.close()
+        await self.mangapassion_provider.close()
+        await self.openlibrary_provider.close()
+        await self.googlebooks_provider.close()
         await self.koakuma_provider.close()
 
     def _normalize_providers(self, providers: Optional[Sequence[str]]) -> List[str]:
@@ -477,7 +508,11 @@ class MetadataMappingService:
         providers: Optional[List[str]] = None,
         include_rejected: bool = False,
     ) -> Dict[str, Any]:
-        norm_provs = self._normalize_providers(providers)
+        explicit_provs = (
+            self._normalize_providers(providers)
+            if providers
+            else None
+        )
         items_to_queue: List[Dict[str, Any]] = []
 
         if target_type == "series":
@@ -489,14 +524,16 @@ class MetadataMappingService:
                     has_tax = bool(extract_genres(s_raw) or extract_tags(s_raw))
                     if has_desc and has_tax:
                         continue
+                row_lib_id = int(row.get("library_id") or 1)
+                row_provs = explicit_provs or self.get_library_providers(row_lib_id) or list(DEFAULT_PROVIDERS)
                 items_to_queue.append({
                     "target_type": "series",
                     "target_id": str(row["id"]),
-                    "library_id": int(row.get("library_id") or 1),
+                    "library_id": row_lib_id,
                     "target_name": str(row.get("name") or f"Series {row['id']}"),
                     "series_name": str(row.get("name") or ""),
                     "volume_number": None,
-                    "providers": norm_provs,
+                    "providers": list(row_provs),
                 })
         else:
             rows = await self.db.get_books_for_mapping_enqueue(library_id=library_id, target_ids=target_ids)
@@ -508,14 +545,16 @@ class MetadataMappingService:
                     if has_desc and has_tax:
                         continue
                 b_name = str(row.get("name") or f"Book {row['id']}")
+                row_lib_id = int(row.get("library_id") or 1)
+                row_provs = explicit_provs or self.get_library_providers(row_lib_id) or list(DEFAULT_PROVIDERS)
                 items_to_queue.append({
                     "target_type": "book",
                     "target_id": str(row["id"]),
-                    "library_id": int(row.get("library_id") or 1),
+                    "library_id": row_lib_id,
                     "target_name": b_name,
                     "series_name": str(row.get("series_name") or ""),
                     "volume_number": extract_volume_number(b_name, row.get("number")),
-                    "providers": norm_provs,
+                    "providers": list(row_provs),
                 })
 
         counts = await self.db.enqueue_mapping_items(items_to_queue, include_rejected=include_rejected)
@@ -532,6 +571,7 @@ class MetadataMappingService:
             "mapping_writeback_enabled": bool(settings.mapping_writeback_enabled),
             "mapping_apply_rules": bool(settings.mapping_apply_rules),
             "mapping_field_modes": normalize_mapping_field_modes(settings.mapping_field_modes),
+            "mapping_library_providers": normalize_mapping_library_providers(settings.mapping_library_providers),
             "mangabaka_update_interval_hours": max(0, int(settings.mangabaka_update_interval_hours or 0)),
             "bookwalker_update_interval_hours": max(0, int(settings.bookwalker_update_interval_hours or 0)),
         }
@@ -542,13 +582,15 @@ class MetadataMappingService:
         target_type: Literal["book", "series"] = "book",
         volume_number: Optional[float] = None,
         providers: Optional[Sequence[str]] = None,
+        library_id: Optional[int] = None,
         limit: int = 15,
     ) -> Dict[str, Any]:
         cleaned_query = str(query or "").strip()
         if not cleaned_query:
             raise ValueError("Search query cannot be empty")
 
-        default_provs = ["bookwalker"] if target_type == "book" else ["bookwalker", "mangabaka"]
+        lib_provs = self.get_library_providers(library_id)
+        default_provs = lib_provs or (["bookwalker"] if target_type == "book" else ["bookwalker", "mangabaka"])
         if providers:
             prov_names = [str(p).strip().lower() for p in providers if str(p).strip().lower() in self.providers]
             if not prov_names:
@@ -559,11 +601,19 @@ class MetadataMappingService:
         warnings: List[str] = []
         if "bookwalker" in prov_names and not self.bookwalker_manager.is_available():
             warnings.append(
-                "BOOK☆WALKER local database is not downloaded yet. Download it from the card above for fast offline search."
+                "BOOK☆WALKER database is not downloaded yet. Download it above for faster searches."
             )
         if "mangabaka" in prov_names and not self.mangabaka_provider.is_available():
             warnings.append(
-                "MangaBaka local database is not downloaded yet. Download it from the card above to search MangaBaka."
+                "MangaBaka database is not downloaded yet. Download it above to search MangaBaka."
+            )
+        if "koakuma" in prov_names and not (settings.koakuma_api_key or "").strip():
+            warnings.append(
+                "Koakuma API key is not set in Settings — results may be missing tags."
+            )
+        if "googlebooks" in prov_names and not (settings.google_books_api_key or "").strip():
+            warnings.append(
+                "Google Books API key is not set in Settings — searches may be rate-limited."
             )
 
         candidates: List[MetadataCandidate] = []
@@ -723,7 +773,9 @@ class MetadataMappingService:
         fetch_errors: List[str] = []
 
         try:
-            is_direct_url = query_text.lower().startswith(("http://", "https://", "mangabaka:", "koakuma:"))
+            is_direct_url = query_text.lower().startswith(
+                ("http://", "https://", "mangabaka:", "mangapassion:", "koakuma:", "openlibrary:", "googlebooks:")
+            )
             if is_direct_url:
                 matched_provider: Optional[BaseMetadataProvider] = None
                 for pname in ALL_PROVIDERS:
@@ -733,7 +785,7 @@ class MetadataMappingService:
                         break
                 if matched_provider is None:
                     raise ValueError(
-                        "URL is not from a supported provider (bookwalker.com, j-novel.club, mangabaka.org, koakuma)"
+                        "URL is not from a supported provider (bookwalker.com, j-novel.club, mangabaka.org, manga-passion.de, openlibrary.org, books.google.com, koakuma)"
                     )
                 cand = await matched_provider.fetch_by_url(
                     query_text, target_type=target_type, volume_number=vol_num

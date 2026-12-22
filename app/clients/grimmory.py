@@ -308,6 +308,66 @@ class GrimmoryClient:
         resp.raise_for_status()
         return resp.json()
 
+    async def get_book_facet(
+        self,
+        facet_name: str,
+        token: Optional[str] = None,
+    ) -> Optional[List[Tuple[str, int]]]:
+        """
+        Queries Grimmory's GET /api/v1/books/facets/{facetName} endpoint and returns
+        exact `(value, count)` pairs for live taxonomy entries.
+        Returns None when unsupported, unreachable, or non-200.
+        """
+        try:
+            resp, _ = await self._request_with_auth(
+                "GET",
+                f"/api/v1/books/facets/{facet_name}",
+                token=token,
+                retry_always=True,
+            )
+        except Exception as exc:
+            logger.debug(f"Grimmory get_book_facet('{facet_name}') failed: {exc}")
+            return None
+
+        if resp.status_code != 200:
+            logger.debug(
+                f"Grimmory get_book_facet('{facet_name}') returned HTTP {resp.status_code}"
+            )
+            return None
+
+        try:
+            data = resp.json()
+        except Exception as exc:
+            logger.debug(f"Grimmory get_book_facet('{facet_name}') invalid JSON: {exc}")
+            return None
+
+        if not isinstance(data, dict):
+            return None
+
+        counts: Dict[str, int] = {}
+        facets = data.get("facets")
+        if isinstance(facets, list):
+            for facet in facets:
+                if not isinstance(facet, dict):
+                    continue
+                links = facet.get("links")
+                if not isinstance(links, list):
+                    continue
+                for link in links:
+                    if not isinstance(link, dict):
+                        continue
+                    val = str(link.get("value") or link.get("title") or "").strip()
+                    if not val:
+                        continue
+                    props = link.get("properties") if isinstance(link.get("properties"), dict) else {}
+                    raw_cnt = props.get("numberOfItems")
+                    try:
+                        cnt = max(1, int(raw_cnt)) if raw_cnt is not None else 1
+                    except (TypeError, ValueError):
+                        cnt = 1
+                    counts[val] = counts.get(val, 0) + cnt
+        return list(counts.items())
+
     async def consolidate_metadata(
         self,
         metadata_type: str,

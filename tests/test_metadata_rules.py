@@ -2697,6 +2697,140 @@ async def test_push_writebacks_consolidates_case_only_renames_when_grimmory_pres
     )
 
 
+def test_detect_grimmory_case_mismatches_scalar_publisher_and_language():
+    from app.services.metadata_rules import _detect_grimmory_case_mismatches
+
+    mismatches = _detect_grimmory_case_mismatches(
+        {"publisher": "yen press", "language": "en"},
+        {"metadata": {"publisher": "Yen Press", "language": "EN"}},
+    )
+    assert ("publishers", "Yen Press", "yen press") in mismatches
+    assert ("languages", "EN", "en") in mismatches
+
+
+@pytest.mark.asyncio
+async def test_push_writebacks_propagates_consolidation_error_and_preserves_upstream_casing(tmp_path, monkeypatch):
+    test_db = Database(str(tmp_path / "case_consolidate_err.db"))
+    await test_db.connect()
+    svc = MetadataRuleService(test_db)
+
+    await test_db.upsert_libraries([{"id": 1, "name": "Lib1", "paths": [{"path": "/lib1"}]}])
+    await test_db.upsert_series_batch([
+        {"id": "1-cc2", "library_id": 1, "name": "CC2 Series", "slug": "cc2-series", "books_count": 1, "raw_json": "{}"},
+    ])
+    orig_book = {"id": 502, "metadata": {"title": "Book 2", "tags": ["Fantasy"], "categories": ["Light Novel"]}}
+    desired_up = {"id": 502, "metadata": {"title": "Book 2", "tags": ["fantasy"], "categories": ["light novel"]}}
+    await test_db.upsert_books_batch([
+        {"id": 502, "series_id": "1-cc2", "library_id": 1, "name": "Book 2", "raw_json": json.dumps(orig_book)},
+    ])
+
+    async def _mock_update_meta(book_id, metadata, clear_flags=None, replace_mode="REPLACE_WHEN_PROVIDED", token=None):
+        return {
+            "id": book_id,
+            "metadata": {
+                "tags": ["Fantasy"],
+                "categories": ["light novel"],
+            },
+        }
+
+    async def _mock_consolidate(metadata_type, values_to_merge, target_values, token=None):
+        raise RuntimeError("boom consolidate")
+
+    monkeypatch.setattr(grimmory_client, "update_book_metadata", _mock_update_meta)
+    monkeypatch.setattr(grimmory_client, "consolidate_metadata", _mock_consolidate)
+
+    written, errs = await svc.push_writebacks(
+        [(502, {"tags": ["fantasy"], "categories": ["light novel"]}, {}, desired_up)],
+        token="tok",
+        base_delay=0.0,
+    )
+    assert written == 1
+    assert errs == 1
+    assert svc.status["error_count"] == 1
+
+    async with test_db.get_db() as conn:
+        cur = await conn.execute("SELECT upstream_raw_json FROM books WHERE id = 502")
+        row = await cur.fetchone()
+    saved_up = json.loads(row[0])
+    # Failed field keeps Grimmory's actual returned casing so next run retries
+    assert saved_up["metadata"]["tags"] == ["Fantasy"]
+    # Non-failed field keeps updated casing
+    assert saved_up["metadata"]["categories"] == ["light novel"]
+
+
+@pytest.mark.asyncio
+async def test_apply_all_rules_reconciles_live_grimmory_facets_even_with_stale_lowercase_upstream(tmp_path, monkeypatch):
+    test_db = Database(str(tmp_path / "facet_reconcile.db"))
+    await test_db.connect()
+    svc = MetadataRuleService(test_db)
+
+    await test_db.upsert_libraries([{"id": 1, "name": "Lib1", "paths": [{"path": "/lib1"}]}])
+    await test_db.upsert_series_batch([
+        {"id": "1-fr", "library_id": 1, "name": "FR Series", "slug": "fr-series", "books_count": 1, "raw_json": "{}"},
+    ])
+    # Simulate poisoned upstream_raw_json that already has lowercase tags while Grimmory still has uppercase
+    already_lower = {"id": 601, "metadata": {"title": "Book FR", "tags": ["fantasy", "action"]}}
+    await test_db.upsert_books_batch([
+        {
+            "id": 601,
+            "series_id": "1-fr",
+            "library_id": 1,
+            "name": "Book FR",
+            "raw_json": json.dumps(already_lower),
+        },
+    ])
+    async with test_db.write_db() as conn:
+        await conn.execute(
+            "UPDATE books SET upstream_raw_json = ? WHERE id = 601",
+            (json.dumps(already_lower),),
+        )
+        await conn.commit()
+
+    monkeypatch.setattr(
+        settings,
+        "metadata_taxonomy_case_modes",
+        {
+            "tag": "lowercase",
+            "genre": "none",
+            "mood": "none",
+            "publisher": "none",
+            "language": "none",
+            "author": "none",
+        },
+    )
+    monkeypatch.setattr(settings, "metadata_merge_case_duplicates", True)
+
+    async def _mock_get_facet(facet_name, token=None):
+        if facet_name == "tag":
+            # "Fantasy" has no exact lowercase sibling -> 2-hop rename
+            # "Action" coexists with exact "action" -> single-hop merge
+            return [("Fantasy", 5), ("Action", 2), ("action", 3)]
+        return []
+
+    consolidate_calls = []
+
+    async def _mock_consolidate(metadata_type, values_to_merge, target_values, token=None):
+        consolidate_calls.append((metadata_type, list(values_to_merge), list(target_values)))
+
+    monkeypatch.setattr(grimmory_client, "get_book_facet", _mock_get_facet)
+    monkeypatch.setattr(grimmory_client, "consolidate_metadata", _mock_consolidate)
+
+    res = await svc.apply_all_rules(writeback=True, token="tok")
+    assert res["status"] == "completed"
+    assert res["written_back_books"] == 0
+    assert res["error_count"] == 0
+
+    # Two-hop rename for "Fantasy" -> "fantasy"
+    assert ("tags", ["Fantasy"], ["fantasy__gpcase"]) in consolidate_calls
+    assert ("tags", ["fantasy__gpcase"], ["fantasy"]) in consolidate_calls
+    assert consolidate_calls.index(("tags", ["Fantasy"], ["fantasy__gpcase"])) < consolidate_calls.index(
+        ("tags", ["fantasy__gpcase"], ["fantasy"])
+    )
+    # Single-hop merge for "Action" -> "action" because exact "action" already exists
+    assert ("tags", ["Action"], ["action"]) in consolidate_calls
+    assert ("tags", ["Action"], ["action__gpcase"]) not in consolidate_calls
+
+
 
 
 

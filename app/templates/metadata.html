@@ -3,7 +3,7 @@
 {% block title %}Taxonomy & Metadata Rules - Grimmory Proxy Admin{% endblock %}
 
 {% block content %}
-<div>
+<div style="max-width: 1280px; margin: 0 auto;">
   <!-- Header -->
   <div style="margin-bottom: 1.5rem; display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 1rem;">
     <div>
@@ -15,7 +15,7 @@
         <span>Taxonomy &amp; Metadata Rules</span>
       </h1>
       <p style="color: var(--color-text-muted); font-size: 0.875rem; margin-top: 0.25rem;">
-        Browse normalized authors, tags, genres, moods, and publishers; define user-ordered rewrite, removal, multi-condition AND, description cleanup, and age/content-rating rules; and run dry-run previews or catalog updates.
+        Browse tags, genres, moods, authors, publishers, and languages, set up cleanup and rating rules, and preview or apply changes.
       </p>
     </div>
   </div>
@@ -30,42 +30,42 @@
         <div class="stat-title">Authors</div>
       </div>
       <div class="stat-value" id="kpi-authors">{{ "{:,}".format(summary.authors_count) }}</div>
-      <div class="stat-desc">Distinct normalized authors</div>
+      <div class="stat-desc">In catalog</div>
     </div>
     <div class="stat-card">
       <div class="stat-header">
         <div class="stat-title">Tags</div>
       </div>
       <div class="stat-value" id="kpi-tags">{{ "{:,}".format(summary.tags_count) }}</div>
-      <div class="stat-desc">Distinct normalized tags</div>
+      <div class="stat-desc">In catalog</div>
     </div>
     <div class="stat-card">
       <div class="stat-header">
         <div class="stat-title">Genres</div>
       </div>
       <div class="stat-value" id="kpi-genres">{{ "{:,}".format(summary.genres_count) }}</div>
-      <div class="stat-desc">Distinct normalized genres</div>
+      <div class="stat-desc">In catalog</div>
     </div>
     <div class="stat-card">
       <div class="stat-header">
         <div class="stat-title">Moods</div>
       </div>
       <div class="stat-value" id="kpi-moods">{{ "{:,}".format(summary.moods_count) }}</div>
-      <div class="stat-desc">Distinct Grimmory moods</div>
+      <div class="stat-desc">In catalog</div>
     </div>
     <div class="stat-card">
       <div class="stat-header">
         <div class="stat-title">Publishers &amp; Languages</div>
       </div>
       <div class="stat-value" id="kpi-publishers">{{ "{:,}".format(summary.publishers_count) }}</div>
-      <div class="stat-desc"><span id="kpi-languages">{{ "{:,}".format(summary.languages_count | default(0)) }}</span> distinct languages</div>
+      <div class="stat-desc"><span id="kpi-languages">{{ "{:,}".format(summary.languages_count | default(0)) }}</span> languages</div>
     </div>
     <div class="stat-card">
       <div class="stat-header">
         <div class="stat-title">Active Rules</div>
       </div>
       <div class="stat-value" id="kpi-rules" style="color: var(--color-primary);">{{ summary.rules_enabled }} / {{ summary.rules_total }}</div>
-      <div class="stat-desc"><span id="kpi-rated">{{ "{:,}".format(summary.rated_series_count) }}</span> series age-rated</div>
+      <div class="stat-desc"><span id="kpi-rated">{{ "{:,}".format(summary.rated_series_count) }}</span> series rated</div>
     </div>
   </div>
 
@@ -95,8 +95,8 @@
     </div>
 
     <div class="action-buttons" style="margin-top: 0.5rem;">
-      <button type="button" id="btn-preview-rules" class="btn btn-ghost">Preview Changes (Dry Run)</button>
-      <button type="button" id="btn-apply-local" class="btn btn-primary">Apply Rules Locally (Proxy Only)</button>
+      <button type="button" id="btn-preview-rules" class="btn btn-ghost">Preview Changes</button>
+      <button type="button" id="btn-apply-local" class="btn btn-primary">Apply (Proxy Only)</button>
       <button type="button" id="btn-apply-writeback" class="btn btn-danger-ghost">Apply &amp; Write Back to Grimmory</button>
     </div>
 
@@ -120,8 +120,8 @@
   {% set case_modes = meta_config.metadata_taxonomy_case_modes or {} %}
   <details class="panel-card" style="margin-bottom: 1.5rem;">
     <summary style="cursor: pointer; font-weight: 700; font-size: 0.92rem; color: var(--color-text-strong); list-style: none; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;">
-      <span>Taxonomy Casing &amp; Case-Duplicate Normalization</span>
-      <span class="chip-pill">Auto Lowercase / Capitalize / Merge Case Duplicates</span>
+      <span>Automatic Capitalization &amp; Duplicate Merging</span>
+      <span class="chip-pill">Casing &amp; Case Duplicates</span>
     </summary>
     <div style="margin-top: 0.9rem; padding-top: 0.9rem; border-top: 1px solid var(--color-border);">
       <label style="display: inline-flex; align-items: center; gap: 0.45rem; cursor: pointer; font-size: 0.85rem; margin-bottom: 0.9rem;">
@@ -147,7 +147,7 @@
 
       <div style="display: flex; align-items: center; gap: 0.65rem; flex-wrap: wrap;">
         <button type="button" id="btn-save-normalization" class="btn btn-primary btn-sm">Save Normalization Settings</button>
-        <span style="font-size: 0.78rem; color: var(--color-text-muted);">Applied after custom rules during Preview, Apply, Sync, and Mapping approvals.</span>
+        <span style="font-size: 0.78rem; color: var(--color-text-muted);">Applied automatically after your custom rules.</span>
       </div>
     </div>
   </details>
@@ -234,13 +234,13 @@
             <div class="form-group">
               <label for="rule-match-type">Match Type</label>
               <select id="rule-match-type" class="form-control">
-                <option value="case_insensitive">Case-Insensitive Exact</option>
-                <option value="exact">Case-Sensitive Exact</option>
-                <option value="contains">Contains Substring</option>
-                <option value="regex">Regex (supports \1 groups)</option>
-                <option value="not_exists">Does Not Exist / Missing (Conditional)</option>
-                <option value="matches_book_authors">Matches Book's Authors</option>
-                <option value="matches_any_author">Matches Any Catalog Author</option>
+                <option value="case_insensitive">Exact (ignore case)</option>
+                <option value="exact">Exact (case-sensitive)</option>
+                <option value="contains">Contains</option>
+                <option value="regex">Regex</option>
+                <option value="not_exists">Missing / Does not exist</option>
+                <option value="matches_book_authors">Matches book's authors</option>
+                <option value="matches_any_author">Matches any author</option>
               </select>
             </div>
           </div>
@@ -454,7 +454,7 @@
       </div>
 
       <p id="dup-summary-text" style="font-size: 0.82rem; color: var(--color-text-muted); margin-bottom: 1rem;">
-        Scans normalized catalog taxonomy for casing, punctuation, singular/plural, and author name-order variants so you can merge them with one click.
+        Find tags, genres, moods, publishers, languages, and authors with minor spelling or casing differences and merge them in one click.
       </p>
 
       <div id="dup-groups-list" style="display: flex; flex-direction: column; gap: 0.85rem;"></div>

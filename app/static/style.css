@@ -1099,3 +1099,53 @@ code {
   flex-shrink: 0;
 }
 
+/* Grouped Missing Books Series Cards */
+.missing-series-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.missing-series-card {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.02);
+  overflow: hidden;
+}
+
+.missing-series-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.7rem 0.9rem;
+  cursor: pointer;
+  flex-wrap: wrap;
+  transition: background 0.15s ease;
+}
+
+.missing-series-header:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.missing-series-header-main {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.missing-series-chevron {
+  display: inline-block;
+  width: 1rem;
+  text-align: center;
+  color: var(--color-text-muted);
+  flex-shrink: 0;
+}
+
+.missing-series-body {
+  border-top: 1px solid var(--color-border);
+}
+

@@ -49,6 +49,8 @@ CONFIG_FIELDS: List[str] = [
     "bookwalker_update_interval_hours",
     "koakuma_url",
     "koakuma_api_key",
+    "google_books_api_key",
+    "mapping_library_providers",
     "mapping_auto_apply_manual_url",
     "mapping_writeback_enabled",
     "mapping_apply_rules",
@@ -56,6 +58,7 @@ CONFIG_FIELDS: List[str] = [
 ]
 
 VALID_FIELD_MODES = ("merge", "fill_missing", "overwrite", "ignore")
+VALID_MAPPING_PROVIDERS = ("mangabaka", "jnovel", "bookwalker", "openlibrary", "googlebooks", "mangapassion", "koakuma")
 
 DEFAULT_MAPPING_FIELD_MODES: Dict[str, str] = {
     "authors": "fill_missing",
@@ -118,6 +121,31 @@ def normalize_mapping_field_modes(raw: Any) -> Dict[str, str]:
     return merged
 
 
+def normalize_mapping_library_providers(raw: Any) -> Dict[str, List[str]]:
+    result: Dict[str, List[str]] = {}
+    data = raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return result
+    if isinstance(data, dict):
+        for lib_key, provs in data.items():
+            k = str(lib_key).strip()
+            if not k or not isinstance(provs, (list, tuple, set)):
+                continue
+            cleaned: List[str] = []
+            seen = set()
+            for p in provs:
+                pv = str(p or "").strip().lower()
+                if pv in VALID_MAPPING_PROVIDERS and pv not in seen:
+                    seen.add(pv)
+                    cleaned.append(pv)
+            if cleaned:
+                result[k] = cleaned
+    return result
+
+
 def _cast_setting_value(field_name: str, value: Any, current_val: Any) -> Any:
     if value is None:
         return current_val
@@ -128,6 +156,8 @@ def _cast_setting_value(field_name: str, value: Any, current_val: Any) -> Any:
     if isinstance(current_val, dict):
         if field_name == "mapping_field_modes":
             return normalize_mapping_field_modes(value)
+        if field_name == "mapping_library_providers":
+            return normalize_mapping_library_providers(value)
         if field_name == "metadata_taxonomy_case_modes":
             return normalize_taxonomy_case_modes(value)
         if isinstance(value, str):
@@ -284,6 +314,14 @@ class Settings(BaseSettings):
     koakuma_api_key: str = Field(
         default="",
         description="Optional Koakuma personal API key (Bearer token with read scope; required by Koakuma to return gallery tags)",
+    )
+    google_books_api_key: str = Field(
+        default="",
+        description="Optional Google Books API key for higher search rate limits",
+    )
+    mapping_library_providers: Dict[str, List[str]] = Field(
+        default_factory=dict,
+        description="Per-library default metadata search providers keyed by library ID",
     )
     mapping_auto_apply_manual_url: bool = Field(
         default=True,
@@ -482,7 +520,7 @@ class Settings(BaseSettings):
         if updates:
             for k, v in updates.items():
                 if k in CONFIG_FIELDS:
-                    if k in ("sync_password", "koakuma_api_key") and (v is None or v == ""):
+                    if k in ("sync_password", "koakuma_api_key", "google_books_api_key") and (v is None or v == ""):
                         continue  # Keep existing secret if blank
                     curr_val = getattr(self, k, None)
                     casted = _cast_setting_value(k, v, curr_val)

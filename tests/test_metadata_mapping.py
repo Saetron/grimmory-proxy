@@ -2587,3 +2587,371 @@ async def test_missing_series_books_tracking_refresh_and_dismiss(tmp_path, monke
             await wdb.execute("DELETE FROM series WHERE id = '980-epub'")
             await wdb.execute("DELETE FROM libraries WHERE id = 98")
             await wdb.commit()
+
+
+@pytest.mark.asyncio
+async def test_manual_search_koakuma_provider_and_missing_key_warning(monkeypatch):
+    from app.services.metadata_providers.base import MetadataCandidate
+
+    admin = _admin_session()
+
+    async def _get_admin(request):
+        return admin
+
+    monkeypatch.setattr("app.routers.admin_mapping.require_admin_session", _get_admin)
+    monkeypatch.setattr(settings, "koakuma_api_key", "")
+
+    async def _mock_koakuma_search(query, target_type="book", volume_number=None, limit=15):
+        return [
+            MetadataCandidate(
+                provider="koakuma",
+                external_id="8333",
+                url="https://koakuma.moe/g/8333",
+                title="Test Gallery",
+                confidence=0.92,
+                match_type="book",
+                tags=["comedy", "romance"],
+            )
+        ]
+
+    monkeypatch.setattr(metadata_mapping_service.koakuma_provider, "search", _mock_koakuma_search)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            "/admin/api/mapping/manual-search",
+            json={"target_type": "book", "query": "Test Gallery", "providers": ["koakuma"]},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["providers"] == ["koakuma"]
+        assert any("Koakuma API key" in w for w in data["warnings"])
+        assert len(data["results"]) == 1
+        assert data["results"][0]["provider"] == "koakuma"
+        assert data["results"][0]["external_id"] == "8333"
+
+
+@pytest.mark.asyncio
+async def test_missing_books_grouped_by_series_merged_deduped_and_bulk_dismiss(monkeypatch):
+    admin = _admin_session()
+
+    async def _get_admin(request):
+        return admin
+
+    monkeypatch.setattr("app.routers.admin_mapping.require_admin_session", _get_admin)
+
+    await app_db.upsert_libraries([
+        {"id": 97, "name": "Light Novels", "paths": [{"path": "/ln97"}]},
+        {"id": 96, "name": "Epubs", "paths": [{"path": "/ep96"}]},
+    ])
+    await app_db.upsert_series_batch([
+        {"id": "990-epub", "library_id": 97, "name": "Alpha Series", "slug": "alpha-epub", "books_count": 1, "raw_json": "{}"},
+        {"id": "990-cbz", "library_id": 96, "name": "Alpha Series", "slug": "alpha-cbz", "books_count": 1, "raw_json": "{}"},
+        {"id": "991-epub", "library_id": 97, "name": "Beta Series", "slug": "beta-epub", "books_count": 1, "raw_json": "{}"},
+    ])
+    await app_db.upsert_books_batch([
+        {
+            "id": 9901,
+            "series_id": "990-epub",
+            "library_id": 97,
+            "name": "Alpha Series Vol 1",
+            "number": 1.0,
+            "raw_json": json.dumps({"id": 9901, "metadata": {"title": "Alpha Series Vol 1"}}),
+        },
+        {
+            "id": 9902,
+            "series_id": "990-cbz",
+            "library_id": 96,
+            "name": "Alpha Series Vol 1",
+            "number": 1.0,
+            "raw_json": json.dumps({"id": 9902, "metadata": {"title": "Alpha Series Vol 1"}}),
+        },
+        {
+            "id": 9911,
+            "series_id": "991-epub",
+            "library_id": 97,
+            "name": "Beta Series Vol 1",
+            "number": 1.0,
+            "raw_json": json.dumps({"id": 9911, "metadata": {"title": "Beta Series Vol 1"}}),
+        },
+    ])
+
+    try:
+        alpha_url = "https://bookwalker.com/series/ALPHA001/alpha-series"
+        await app_db.sync_missing_books_for_series(
+            series_id="990-epub",
+            library_id=97,
+            series_name="Alpha Series",
+            provider="bookwalker",
+            series_url=alpha_url,
+            missing_entries=[
+                {"external_id": "ALPHAV3", "kind": "volume", "title": "Alpha Series Vol 3", "number": 3.0, "url": "https://bookwalker.com/volume/ALPHAV3", "published_date": "2024-03-01"},
+                {"external_id": "ALPHAV2", "kind": "volume", "title": "Alpha Series Vol 2", "number": 2.0, "url": "https://bookwalker.com/volume/ALPHAV2", "published_date": "2024-02-01"},
+            ],
+        )
+        # Same BOOK☆WALKER series URL with query string + trailing slash on second local series
+        await app_db.sync_missing_books_for_series(
+            series_id="990-cbz",
+            library_id=96,
+            series_name="Alpha Series",
+            provider="bookwalker",
+            series_url=f"{alpha_url}/?tab=volumes",
+            missing_entries=[
+                {"external_id": "ALPHAV2", "kind": "volume", "title": "Alpha Series Vol 2", "number": 2.0, "url": "https://bookwalker.com/volume/ALPHAV2", "isbn": "9781234567890"},
+            ],
+        )
+        await app_db.sync_missing_books_for_series(
+            series_id="991-epub",
+            library_id=97,
+            series_name="Beta Series",
+            provider="bookwalker",
+            series_url="https://bookwalker.com/series/BETA001/beta-series",
+            missing_entries=[
+                {"external_id": "BETAV2", "kind": "volume", "title": "Beta Series Vol 2", "number": 2.0, "url": "https://bookwalker.com/volume/BETAV2"},
+            ],
+        )
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            p0 = await client.get("/admin/api/mapping/missing?size=1&page=0&search=Series")
+            assert p0.status_code == 200
+            j0 = p0.json()
+            assert j0["total_series"] == 2
+            assert j0["total"] == 3
+            assert len(j0["series_groups"]) == 1
+            alpha = j0["series_groups"][0]
+            assert alpha["series_name"] == "Alpha Series"
+            assert sorted(alpha["series_ids"]) == ["990-cbz", "990-epub"]
+            assert alpha["library_names"] == ["Epubs", "Light Novels"]
+            assert alpha["missing_count"] == 2
+            assert [it["external_id"] for it in alpha["items"]] == ["ALPHAV2", "ALPHAV3"]
+            # ALPHAV2 merged both rows and retained metadata from both
+            vol2 = alpha["items"][0]
+            assert len(vol2["ids"]) == 2
+            assert vol2["published_date"] == "2024-02-01"
+            assert vol2["isbn"] == "9781234567890"
+
+            p1 = await client.get("/admin/api/mapping/missing?size=1&page=1&search=Series")
+            assert p1.status_code == 200
+            j1 = p1.json()
+            assert len(j1["series_groups"]) == 1
+            assert j1["series_groups"][0]["series_name"] == "Beta Series"
+
+            # Bulk dismiss all Alpha Series missing rows (including duplicate ALPHAV2 row IDs)
+            all_alpha_ids = [rid for it in alpha["items"] for rid in it["ids"]]
+            dis = await client.post(
+                "/admin/api/mapping/missing/dismiss-bulk",
+                json={"ids": all_alpha_ids, "dismissed": True},
+            )
+            assert dis.status_code == 200
+            assert dis.json()["updated"] == 3
+
+            after_dis = await client.get("/admin/api/mapping/missing?search=Series")
+            assert after_dis.status_code == 200
+            assert after_dis.json()["total_series"] == 1
+            assert after_dis.json()["total"] == 1
+
+            # Restore Alpha Series
+            res = await client.post(
+                "/admin/api/mapping/missing/dismiss-bulk",
+                json={"ids": all_alpha_ids, "dismissed": False},
+            )
+            assert res.status_code == 200
+            assert res.json()["updated"] == 3
+
+            after_res = await client.get("/admin/api/mapping/missing?search=Series")
+            assert after_res.status_code == 200
+            assert after_res.json()["total_series"] == 2
+            assert after_res.json()["total"] == 3
+    finally:
+        async with app_db.write_db() as wdb:
+            await wdb.execute("DELETE FROM missing_series_books WHERE series_id IN ('990-epub', '990-cbz', '991-epub')")
+            await wdb.execute("DELETE FROM books WHERE id IN (9901, 9902, 9911)")
+            await wdb.execute("DELETE FROM series WHERE id IN ('990-epub', '990-cbz', '991-epub')")
+            await wdb.execute("DELETE FROM libraries WHERE id IN (96, 97)")
+            await wdb.commit()
+
+
+@pytest.mark.asyncio
+async def test_library_provider_preferences_manual_search_and_enqueue(tmp_path, monkeypatch):
+    from app.services.metadata_providers.base import MetadataCandidate
+
+    admin = _admin_session()
+
+    async def _get_admin(request):
+        return admin
+
+    monkeypatch.setattr("app.routers.admin_mapping.require_admin_session", _get_admin)
+    monkeypatch.setattr(settings, "config_path", str(tmp_path / "lib_provs_cfg.json"))
+    monkeypatch.setattr(settings, "google_books_api_key", "")
+    orig_lib_provs = dict(settings.mapping_library_providers or {})
+
+    await app_db.upsert_libraries([
+        {"id": 95, "name": "Regular Novels", "paths": [{"path": "/novels95"}]},
+    ])
+    await app_db.upsert_series_batch([
+        {"id": "950-epub", "library_id": 95, "name": "Dune", "slug": "dune-95", "books_count": 1, "raw_json": "{}"},
+    ])
+    await app_db.upsert_books_batch([
+        {
+            "id": 9501,
+            "series_id": "950-epub",
+            "library_id": 95,
+            "name": "Dune",
+            "raw_json": json.dumps({"id": 9501, "metadata": {"title": "Dune"}}),
+        }
+    ])
+
+    async def _mock_ol_search(query, target_type="book", volume_number=None, limit=15):
+        return [
+            MetadataCandidate(
+                provider="openlibrary",
+                external_id="OL893414W",
+                url="https://openlibrary.org/works/OL893414W",
+                title="Dune",
+                confidence=0.95,
+                match_type="book",
+            )
+        ]
+
+    async def _mock_gb_search(query, target_type="book", volume_number=None, limit=15):
+        return [
+            MetadataCandidate(
+                provider="googlebooks",
+                external_id="B1hSG45JCX4C",
+                url="https://books.google.com/books?id=B1hSG45JCX4C",
+                title="Dune",
+                confidence=0.93,
+                match_type="book",
+            )
+        ]
+
+    monkeypatch.setattr(metadata_mapping_service.openlibrary_provider, "search", _mock_ol_search)
+    monkeypatch.setattr(metadata_mapping_service.googlebooks_provider, "search", _mock_gb_search)
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            pref_res = await client.post(
+                "/admin/api/mapping/preferences",
+                json={
+                    "mapping_library_providers": {
+                        "95": ["openlibrary", "googlebooks", "invalid_provider", "openlibrary"],
+                    }
+                },
+            )
+            assert pref_res.status_code == 200
+            saved_map = pref_res.json()["mapping_preferences"]["mapping_library_providers"]
+            assert saved_map["95"] == ["openlibrary", "googlebooks"]
+
+            # Manual search with library_id and omitted providers uses library config automatically
+            ms_res = await client.post(
+                "/admin/api/mapping/manual-search",
+                json={"target_type": "book", "query": "Dune", "library_id": 95},
+            )
+            assert ms_res.status_code == 200
+            ms_json = ms_res.json()
+            assert ms_json["providers"] == ["openlibrary", "googlebooks"]
+            assert {r["provider"] for r in ms_json["results"]} == {"openlibrary", "googlebooks"}
+            assert any("Google Books API key" in w for w in ms_json["warnings"])
+
+            # Enqueue with omitted providers assigns library's configured providers
+            enq_res = await client.post(
+                "/admin/api/mapping/enqueue",
+                json={
+                    "target_type": "book",
+                    "library_id": 95,
+                    "missing_only": False,
+                    "auto_start": False,
+                },
+            )
+            assert enq_res.status_code == 200
+            assert enq_res.json()["queued"] == 1
+
+            items, _ = await app_db.get_mapping_queue(library_id=95, limit=10)
+            assert len(items) == 1
+            assert items[0]["providers"] == ["openlibrary", "googlebooks"]
+    finally:
+        monkeypatch.setattr(settings, "mapping_library_providers", orig_lib_provs)
+        async with app_db.write_db() as wdb:
+            await wdb.execute("DELETE FROM metadata_mapping_queue WHERE library_id = 95")
+            await wdb.execute("DELETE FROM books WHERE id = 9501")
+            await wdb.execute("DELETE FROM series WHERE id = '950-epub'")
+            await wdb.execute("DELETE FROM libraries WHERE id = 95")
+            await wdb.commit()
+
+
+@pytest.mark.asyncio
+async def test_manual_catalog_language_filter_and_mangapassion_search(tmp_path, monkeypatch):
+    from app.services.metadata_providers.base import MetadataCandidate
+
+    admin = _admin_session()
+
+    async def _get_admin(request):
+        return admin
+
+    monkeypatch.setattr("app.routers.admin_mapping.require_admin_session", _get_admin)
+    monkeypatch.setattr(settings, "config_path", str(tmp_path / "mp_cfg.json"))
+    orig_lib_provs = dict(settings.mapping_library_providers or {})
+
+    await app_db.upsert_libraries([{"id": 94, "name": "Lang Filter Lib", "paths": [{"path": "/lf94"}]}])
+    await app_db.upsert_series_batch([
+        {"id": "940-de", "library_id": 94, "name": "German Manga", "slug": "de-manga", "books_count": 1, "raw_json": json.dumps({"language": "de"})},
+        {"id": "941-en", "library_id": 94, "name": "English Novel", "slug": "en-novel", "books_count": 1, "raw_json": json.dumps({"language": "en"})},
+        {"id": "942-none", "library_id": 94, "name": "No Lang Book", "slug": "no-lang", "books_count": 1, "raw_json": json.dumps({})},
+    ])
+    await app_db.upsert_books_batch([
+        {"id": 9401, "series_id": "940-de", "library_id": 94, "name": "German Manga Vol 1", "raw_json": json.dumps({"id": 9401, "metadata": {"title": "German Manga Vol 1", "language": "de"}})},
+        {"id": 9411, "series_id": "941-en", "library_id": 94, "name": "English Novel Vol 1", "raw_json": json.dumps({"id": 9411, "metadata": {"title": "English Novel Vol 1", "language": "en"}})},
+        {"id": 9421, "series_id": "942-none", "library_id": 94, "name": "No Lang Book Vol 1", "raw_json": json.dumps({"id": 9421, "metadata": {"title": "No Lang Book Vol 1"}})},
+    ])
+    await app_db.rebuild_taxonomy_tables(from_books_raw=True)
+
+    async def _mock_mp_search(query, target_type="book", volume_number=None, limit=15):
+        return [
+            MetadataCandidate(
+                provider="mangapassion",
+                external_id="edition:87",
+                url="https://www.manga-passion.de/editions/87",
+                title="One Piece",
+                language="de",
+                confidence=0.96,
+                match_type="series",
+                extra={"series_type": "Manga"},
+            )
+        ]
+
+    monkeypatch.setattr(metadata_mapping_service.mangapassion_provider, "search", _mock_mp_search)
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            r_de = await client.get("/admin/api/mapping/catalog?target_type=book&library_id=94&language=de")
+            assert r_de.status_code == 200
+            assert [it["target_id"] for it in r_de.json()["items"]] == ["9401"]
+
+            r_en = await client.get("/admin/api/mapping/catalog?target_type=series&library_id=94&language=en")
+            assert r_en.status_code == 200
+            assert [it["target_id"] for it in r_en.json()["items"]] == ["941-en"]
+
+            r_none = await client.get("/admin/api/mapping/catalog?target_type=book&library_id=94&language=__none__")
+            assert r_none.status_code == 200
+            assert [it["target_id"] for it in r_none.json()["items"]] == ["9421"]
+
+            pref_res = await client.post(
+                "/admin/api/mapping/preferences",
+                json={"mapping_library_providers": {"94": ["mangapassion"]}},
+            )
+            assert pref_res.status_code == 200
+            assert pref_res.json()["mapping_preferences"]["mapping_library_providers"]["94"] == ["mangapassion"]
+
+            ms_res = await client.post(
+                "/admin/api/mapping/manual-search",
+                json={"target_type": "series", "query": "One Piece", "library_id": 94},
+            )
+            assert ms_res.status_code == 200
+            assert ms_res.json()["providers"] == ["mangapassion"]
+            assert ms_res.json()["results"][0]["provider"] == "mangapassion"
+    finally:
+        monkeypatch.setattr(settings, "mapping_library_providers", orig_lib_provs)
+        async with app_db.write_db() as wdb:
+            await wdb.execute("DELETE FROM books WHERE id IN (9401, 9411, 9421)")
+            await wdb.execute("DELETE FROM series WHERE id IN ('940-de', '941-en', '942-none')")
+            await wdb.execute("DELETE FROM libraries WHERE id = 94")
+            await wdb.commit()

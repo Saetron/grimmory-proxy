@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.14.7] - 2026-12-22
+
+### Added
+- **Koakuma Option in Manual Match Search Modal (`/mapping`)**:
+  - Added **Koakuma (live)** as an opt-in (unchecked by default) source checkbox in `#manual-search-modal` for both books and series (`app/static/mapping.js`), keeping local DB searches instant while allowing users to query Koakuma live on demand.
+  - Added a helpful warning in `MetadataMappingService.search_providers_direct()` when Koakuma is selected without `KOAKUMA_API_KEY` configured in Settings (`app/services/metadata_mapping.py`).
+- **Grouped Missing Books Series View (`/mapping`)**:
+  - Grouped missing volumes and chapters by series in `GET /admin/api/mapping/missing` (`Database.get_missing_series_books_grouped()`), merging local series that share the same normalized BOOK☆WALKER `series_url` (or `series_name` fallback) and deduplicating overlapping entries by `(provider, external_id)` while preserving all underlying row IDs.
+  - Paginated Missing Books by series group and aligned `get_missing_series_books_count()` to count deduplicated active entries so the tab badge matches the panel total.
+  - Added `POST /admin/api/mapping/missing/dismiss-bulk` and `Database.set_missing_books_dismissed_bulk()` for dismissing/restoring an entire series or deduplicated item in one action.
+  - Replaced the flat Missing Books table with collapsible per-series cards (`app/templates/mapping.html`, `app/static/mapping.js`, `app/static/style.css`) featuring library badges, missing count pills, compact volume/chapter range summaries, **Expand All / Collapse All**, **Series Page**, and **Dismiss / Restore Series** actions.
+- **Open Library & Google Books Providers for Normal Books**:
+  - Added `OpenLibraryProvider` (`app/services/metadata_providers/openlibrary.py`) supporting title/ISBN search, direct URL/shorthand lookup (`openlibrary.org/works/...`, `/books/...`, `/isbn/...`, `openlibrary:...`), subject noise filtering, genre/tag splitting, and 3-letter-to-2-letter language normalization.
+  - Added `GoogleBooksProvider` (`app/services/metadata_providers/googlebooks.py`) supporting title/ISBN search, direct URL/shorthand lookup (`books.google.*`, `google.com/books/edition/...`, `googlebooks:...`), category splitting, mature content rating mapping, optional `GOOGLE_BOOKS_API_KEY` support in Settings, and clear HTTP 429 rate-limit messages.
+- **Per-Library Metadata Search Providers**:
+  - Added `MAPPING_LIBRARY_PROVIDERS` setting (`app/config.py`, `normalize_mapping_library_providers()`) allowing admins to assign default metadata search providers per library in both `/settings#mapping-providers-settings` and `/mapping`.
+  - Automatically applies each library's configured providers when enqueueing items with omitted `providers`, changing the Queue Builder library dropdown, and opening or querying the Manual Match Search Modal.
+- **Language Filter in Manual Match Table (`/mapping`)**:
+  - Added `language` query filtering (`GET /admin/api/mapping/catalog?language=...`, including `__none__` for books/series without a language) backed by `Database.get_catalog_for_manual_match()`.
+  - Added a **Language** dropdown populated from catalog languages and compact language pills in Manual Match Table rows (`app/templates/mapping.html`, `app/static/mapping.js`, `app/routers/admin_mapping.py`).
+- **Manga Passion Provider (`api.manga-passion.de`)**:
+  - Added `MangaPassionProvider` (`app/services/metadata_providers/mangapassion.py`) supporting German manga, light novel, and artbook edition/volume lookups via `https://api.manga-passion.de` and direct URL/shorthand matching (`manga-passion.de/editions/...`, `/volumes/...`, `mangapassion:...`).
+  - Maps `source.type` to `series_type`, demographic tags (`type=0`) to `tags`, genre tags (`type=1`) to `genres` (filtering imprints/extras/print features), age/content ratings, ISBN-13/10, and strips sentinel `2999-12-31` release dates.
+
+### Changed
+- **Admin UI Copy Cleanup & Unification**:
+  - Removed technical/internal jargon (`zero-HTTPS`, `SQLite v2 dump`, `bkwk-db.sqlite.zst`, `Bearer token`, `read scope`, `scalars`, `HTTP 429`, `post-rules`) from user-facing labels, hints, and search warnings across `/mapping`, `/metadata`, `/settings`, `/pages`, and `/admin`.
+  - Unified provider branding (`BOOK☆WALKER`), pagination labels (`Previous` / `Next`), action phrasing (`Proxy Only` vs `Write Back to Grimmory`), and page container width (`1280px` on `/metadata` to match `/mapping`).
+
+### Fixed
+- **Existing Tag / Taxonomy Lowercase & Casing Normalization on Grimmory**:
+  - Added `GrimmoryClient.get_book_facet()` (`GET /api/v1/books/facets/{facetName}`) and `MetadataRuleService._reconcile_grimmory_facet_casing()` so `Apply & Write Back` and scheduled syncs directly detect and consolidate wrongly-cased live Grimmory `tags`, `genres`/`categories`, `moods`, `authors`, `publishers`, and `languages` — even when local `books.upstream_raw_json` already holds normalized values.
+  - Added single-hop consolidation when the desired casing already exists as a distinct exact facet entry alongside the old casing, retaining two-hop rename (`old -> temp -> new`) for case-insensitive DB collations.
+  - Extended `_detect_grimmory_case_mismatches()` to cover scalar `publisher` and `language` fields (`publishers`, `languages`).
+  - Updated `MetadataRuleService.push_writebacks()` to propagate consolidation errors into `error_count` and defer persisting `books.upstream_raw_json` for mismatched books until consolidation completes (restoring Grimmory's actual returned casing if consolidation fails so subsequent runs retry cleanly).
+  - Ensured `rebuild_taxonomy_tables(from_books_raw=True)` runs during `apply_all_rules()` when normalization is active even if `books.raw_json` had zero row diffs.
+
+---
+
 ## [1.14.6] - 2026-12-22
 
 ### Added
@@ -624,6 +663,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+[1.14.7]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.7
 [1.14.6]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.6
 [1.14.5]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.5
 [1.14.4]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.4

@@ -4808,6 +4808,7 @@ class Database:
         self,
         target_type: str = "book",
         library_id: Optional[int] = None,
+        language: Optional[str] = None,
         search: Optional[str] = None,
         missing_only: bool = False,
         unmapped_only: bool = False,
@@ -4827,12 +4828,31 @@ class Database:
         is_series = target_type == "series"
         clauses: List[str] = []
         params: List[Any] = []
+        lang_clean = language.strip() if isinstance(language, str) else ""
 
         if is_series:
             clauses.append("EXISTS (SELECT 1 FROM books b WHERE b.series_id = s.id AND b.deleted = 0)")
             if library_id is not None:
                 clauses.append("s.library_id = ?")
                 params.append(library_id)
+            if lang_clean:
+                if lang_clean == "__none__":
+                    clauses.append(
+                        "("
+                        "COALESCE(NULLIF(TRIM(json_extract(CASE WHEN json_valid(COALESCE(s.raw_json, '{}')) THEN s.raw_json ELSE '{}' END, '$.language')), ''), "
+                        "NULLIF(TRIM(json_extract(CASE WHEN json_valid(COALESCE(s.raw_json, '{}')) THEN s.raw_json ELSE '{}' END, '$.metadata.language')), ''), '') = '' "
+                        "AND NOT EXISTS (SELECT 1 FROM books b2 JOIN book_languages bl ON bl.book_id = b2.id WHERE b2.series_id = s.id AND b2.deleted = 0)"
+                        ")"
+                    )
+                else:
+                    clauses.append(
+                        "("
+                        "EXISTS (SELECT 1 FROM books b2 JOIN book_languages bl ON bl.book_id = b2.id WHERE b2.series_id = s.id AND b2.deleted = 0 AND LOWER(bl.name) = LOWER(?)) "
+                        "OR LOWER(COALESCE(NULLIF(TRIM(json_extract(CASE WHEN json_valid(COALESCE(s.raw_json, '{}')) THEN s.raw_json ELSE '{}' END, '$.language')), ''), "
+                        "NULLIF(TRIM(json_extract(CASE WHEN json_valid(COALESCE(s.raw_json, '{}')) THEN s.raw_json ELSE '{}' END, '$.metadata.language')), ''), '')) = LOWER(?)"
+                        ")"
+                    )
+                    params.extend([lang_clean, lang_clean])
             if search and search.strip():
                 clauses.append("s.name LIKE ?")
                 params.append(f"%{search.strip()}%")
@@ -4887,6 +4907,24 @@ class Database:
             if library_id is not None:
                 clauses.append("b.library_id = ?")
                 params.append(library_id)
+            if lang_clean:
+                if lang_clean == "__none__":
+                    clauses.append(
+                        "("
+                        "COALESCE(NULLIF(TRIM(json_extract(CASE WHEN json_valid(COALESCE(b.raw_json, '{}')) THEN b.raw_json ELSE '{}' END, '$.metadata.language')), ''), "
+                        "NULLIF(TRIM(json_extract(CASE WHEN json_valid(COALESCE(b.raw_json, '{}')) THEN b.raw_json ELSE '{}' END, '$.language')), ''), '') = '' "
+                        "AND NOT EXISTS (SELECT 1 FROM book_languages bl WHERE bl.book_id = b.id)"
+                        ")"
+                    )
+                else:
+                    clauses.append(
+                        "("
+                        "EXISTS (SELECT 1 FROM book_languages bl WHERE bl.book_id = b.id AND LOWER(bl.name) = LOWER(?)) "
+                        "OR LOWER(COALESCE(NULLIF(TRIM(json_extract(CASE WHEN json_valid(COALESCE(b.raw_json, '{}')) THEN b.raw_json ELSE '{}' END, '$.metadata.language')), ''), "
+                        "NULLIF(TRIM(json_extract(CASE WHEN json_valid(COALESCE(b.raw_json, '{}')) THEN b.raw_json ELSE '{}' END, '$.language')), ''), '')) = LOWER(?)"
+                        ")"
+                    )
+                    params.extend([lang_clean, lang_clean])
             if search and search.strip():
                 like = f"%{search.strip()}%"
                 clauses.append("(b.name LIKE ? OR COALESCE(s.name, '') LIKE ?)")
@@ -5135,7 +5173,22 @@ class Database:
         async with self.get_db() as db:
             cur = await db.execute(
                 """
-                SELECT COUNT(*)
+                SELECT COUNT(DISTINCT
+                    COALESCE(
+                        NULLIF(
+                            LOWER(RTRIM(TRIM(
+                                CASE
+                                    WHEN INSTR(COALESCE(m.series_url, ''), '?') > 0
+                                        THEN SUBSTR(m.series_url, 1, INSTR(m.series_url, '?') - 1)
+                                    ELSE COALESCE(m.series_url, '')
+                                END
+                            ), '/')),
+                            ''
+                        ),
+                        NULLIF('name:' || LOWER(TRIM(COALESCE(m.series_name, ''))), 'name:'),
+                        'id:' || m.series_id
+                    ) || '|' || m.provider || '|' || m.external_id
+                )
                 FROM missing_series_books m
                 WHERE m.dismissed = 0
                   AND EXISTS (SELECT 1 FROM books b WHERE b.series_id = m.series_id AND b.deleted = 0)
@@ -5143,6 +5196,167 @@ class Database:
             )
             row = await cur.fetchone()
             return int(row[0]) if row and row[0] else 0
+
+    async def get_missing_series_books_grouped(
+        self,
+        library_id: Optional[int] = None,
+        search: Optional[str] = None,
+        kind: Optional[str] = None,
+        include_dismissed: bool = False,
+        offset: int = 0,
+        limit: int = 25,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int, int]:
+        """
+        Returns missing books grouped by series (merging local series that share the same
+        normalized provider `series_url`, or normalized `series_name` when URL is absent)
+        and deduplicated by `(provider, external_id)`.
+        Paginates by series group so a series is never split across pages.
+        Returns `(paged_groups, paged_items, total_items, total_series)`.
+        """
+        clauses: List[str] = [
+            "EXISTS (SELECT 1 FROM books b WHERE b.series_id = m.series_id AND b.deleted = 0)"
+        ]
+        params: List[Any] = []
+        if not include_dismissed:
+            clauses.append("m.dismissed = 0")
+        if library_id is not None:
+            clauses.append("m.library_id = ?")
+            params.append(int(library_id))
+        if kind in ("volume", "chapter"):
+            clauses.append("m.kind = ?")
+            params.append(kind)
+        if search and search.strip():
+            like = f"%{search.strip()}%"
+            clauses.append("(m.series_name LIKE ? OR m.title LIKE ?)")
+            params.extend([like, like])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}"
+        query = f"""
+            SELECT m.*, COALESCE(l.name, '') AS library_name
+            FROM missing_series_books m
+            LEFT JOIN libraries l ON l.id = m.library_id
+            {where_sql}
+        """
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            rows = await (await db.execute(query, params)).fetchall()
+
+        groups_map: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            d = dict(r)
+            raw_surl = str(d.get("series_url") or "").strip()
+            norm_surl = raw_surl.split("?")[0].rstrip("/").lower() if raw_surl else ""
+            raw_sname = str(d.get("series_name") or "").strip()
+            sid = str(d.get("series_id") or "")
+            if norm_surl:
+                gkey = norm_surl
+            elif raw_sname:
+                gkey = f"name:{raw_sname.lower()}"
+            else:
+                gkey = f"id:{sid}"
+
+            grp = groups_map.get(gkey)
+            if grp is None:
+                grp = {
+                    "group_key": gkey,
+                    "series_name": raw_sname or sid,
+                    "series_ids": [],
+                    "_series_ids_set": set(),
+                    "library_names": [],
+                    "_library_names_set": set(),
+                    "provider": str(d.get("provider") or "bookwalker"),
+                    "series_url": raw_surl,
+                    "_items_by_ext": {},
+                }
+                groups_map[gkey] = grp
+
+            if sid and sid not in grp["_series_ids_set"]:
+                grp["_series_ids_set"].add(sid)
+                grp["series_ids"].append(sid)
+
+            lib_name = str(d.get("library_name") or "").strip()
+            if lib_name and lib_name not in grp["_library_names_set"]:
+                grp["_library_names_set"].add(lib_name)
+                grp["library_names"].append(lib_name)
+
+            if not grp["series_url"] and raw_surl:
+                grp["series_url"] = raw_surl
+            if raw_sname and (not grp["series_name"] or grp["series_name"] == sid):
+                grp["series_name"] = raw_sname
+
+            prov = str(d.get("provider") or "bookwalker")
+            ext_id = str(d.get("external_id") or "")
+            item_key = (prov, ext_id)
+            row_id = int(d["id"])
+            row_dismissed = bool(d.get("dismissed"))
+
+            existing = grp["_items_by_ext"].get(item_key)
+            if existing is None:
+                grp["_items_by_ext"][item_key] = {
+                    **d,
+                    "id": row_id,
+                    "ids": [row_id],
+                    "dismissed": row_dismissed,
+                    "_library_names_set": {lib_name} if lib_name else set(),
+                    "library_names": [lib_name] if lib_name else [],
+                }
+            else:
+                if row_id not in existing["ids"]:
+                    existing["ids"].append(row_id)
+                existing["dismissed"] = existing["dismissed"] and row_dismissed
+                if not existing.get("published_date") and d.get("published_date"):
+                    existing["published_date"] = d["published_date"]
+                if not existing.get("isbn") and d.get("isbn"):
+                    existing["isbn"] = d["isbn"]
+                if not existing.get("url") and d.get("url"):
+                    existing["url"] = d["url"]
+                if existing.get("number") is None and d.get("number") is not None:
+                    existing["number"] = d["number"]
+                if lib_name and lib_name not in existing["_library_names_set"]:
+                    existing["_library_names_set"].add(lib_name)
+                    existing["library_names"].append(lib_name)
+
+        all_groups: List[Dict[str, Any]] = []
+        for grp in groups_map.values():
+            raw_items = list(grp["_items_by_ext"].values())
+            for it in raw_items:
+                it.pop("_library_names_set", None)
+                it["ids"].sort()
+                it["id"] = it["ids"][0]
+            raw_items.sort(
+                key=lambda it: (
+                    0 if str(it.get("kind") or "volume").lower() == "volume" else 1,
+                    float(it["number"]) if it.get("number") is not None else 999999.0,
+                    str(it.get("title") or "").lower(),
+                )
+            )
+            active_count = sum(1 for it in raw_items if not it["dismissed"])
+            dismissed_count = len(raw_items) - active_count
+            volume_count = sum(1 for it in raw_items if str(it.get("kind") or "volume").lower() == "volume")
+            chapter_count = len(raw_items) - volume_count
+            all_groups.append({
+                "group_key": grp["group_key"],
+                "series_name": grp["series_name"],
+                "series_ids": grp["series_ids"],
+                "library_names": sorted(grp["library_names"], key=str.lower),
+                "provider": grp["provider"],
+                "series_url": grp["series_url"],
+                "missing_count": len(raw_items),
+                "active_count": active_count,
+                "dismissed_count": dismissed_count,
+                "volume_count": volume_count,
+                "chapter_count": chapter_count,
+                "items": raw_items,
+            })
+
+        all_groups.sort(key=lambda g: (str(g["series_name"] or "").lower(), g["group_key"]))
+        total_series = len(all_groups)
+        total_items = sum(g["missing_count"] for g in all_groups)
+        start = max(0, int(offset))
+        end = start + max(1, int(limit))
+        paged_groups = all_groups[start:end]
+        paged_items = [item for g in paged_groups for item in g["items"]]
+        return paged_groups, paged_items, total_items, total_series
 
     async def get_missing_series_books(
         self,
@@ -5215,6 +5429,28 @@ class Database:
             updated = (cur.rowcount or 0) > 0
 
         await self._execute_write_with_retry(_op, "set_missing_book_dismissed")
+        return updated
+
+    async def set_missing_books_dismissed_bulk(self, missing_ids: List[int], dismissed: bool) -> int:
+        clean_ids = sorted({int(mid) for mid in missing_ids if mid is not None})
+        if not clean_ids:
+            return 0
+        updated = 0
+
+        async def _op(db):
+            nonlocal updated
+            placeholders = ",".join("?" for _ in clean_ids)
+            cur = await db.execute(
+                f"""
+                UPDATE missing_series_books
+                SET dismissed = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id IN ({placeholders})
+                """,
+                [1 if dismissed else 0, *clean_ids],
+            )
+            updated = int(cur.rowcount or 0)
+
+        await self._execute_write_with_retry(_op, "set_missing_books_dismissed_bulk")
         return updated
 
     async def get_mapped_bookwalker_series(self) -> List[Dict[str, Any]]:

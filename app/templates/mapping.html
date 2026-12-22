@@ -13,10 +13,10 @@
           <path d="M11 8v6"></path>
           <path d="M8 11h6"></path>
         </svg>
-        <span>External Metadata Mapping</span>
+        <span>Metadata Mapping</span>
       </h1>
       <p style="color: var(--color-text-muted); font-size: 0.875rem; margin-top: 0.25rem;">
-        Queue series or standalone books, fetch metadata from MangaBaka, J-Novel Club, BOOK☆WALKER, and Koakuma, preview Metadata Rules transformations, and approve writebacks to Grimmory.
+        Match books and series with external metadata sources, preview changes, and update Grimmory.
       </p>
     </div>
     <div style="display: flex; gap: 0.5rem; align-items: center;">
@@ -39,9 +39,9 @@
     <div class="panel-card" style="margin-bottom: 0;">
       <div class="panel-header" style="margin-bottom: 0.75rem;">
         <div>
-          <div class="panel-title">MangaBaka Local Database</div>
+          <div class="panel-title">MangaBaka Database</div>
           <div style="font-size: 0.78rem; color: var(--color-text-muted); margin-top: 0.15rem;">
-            Local SQLite v2 dump used for fast offline series lookup &amp; BOOK☆WALKER links
+            Offline database for fast manga and light novel lookups.
           </div>
         </div>
         <span id="mb-status-badge" class="chip-pill {{ 'chip-pill-success' if mangabaka_status.installed else 'chip-pill-danger' }}">
@@ -51,15 +51,15 @@
 
       <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem 1rem; font-size: 0.82rem; margin-bottom: 0.85rem;">
         <div>
-          <span style="color: var(--color-text-muted);">Dump Date / Version:</span>
+          <span style="color: var(--color-text-muted);">Last Updated:</span>
           <strong id="mb-version" style="color: var(--color-text-strong); margin-left: 0.3rem;">{{ mangabaka_status.dump_date or '—' }}</strong>
         </div>
         <div>
-          <span style="color: var(--color-text-muted);">Series Count:</span>
+          <span style="color: var(--color-text-muted);">Series:</span>
           <strong id="mb-series-count" style="color: var(--color-text-strong); margin-left: 0.3rem;">{{ '{:,}'.format(mangabaka_status.series_count) if mangabaka_status.series_count else '—' }}</strong>
         </div>
         <div style="grid-column: 1 / -1; word-break: break-all;">
-          <span style="color: var(--color-text-muted);">DB Path:</span>
+          <span style="color: var(--color-text-muted);">File:</span>
           <code id="mb-db-path" style="font-size: 0.76rem; margin-left: 0.3rem;">{{ mangabaka_status.db_path }}</code>
         </div>
       </div>
@@ -90,9 +90,9 @@
     <div class="panel-card" style="margin-bottom: 0;">
       <div class="panel-header" style="margin-bottom: 0.75rem;">
         <div>
-          <div class="panel-title">BOOK☆WALKER Local Database</div>
+          <div class="panel-title">BOOK☆WALKER Database</div>
           <div style="font-size: 0.78rem; color: var(--color-text-muted); margin-top: 0.15rem;">
-            Daily SQLite dump (<code>bkwk-db.sqlite.zst</code>) for zero-HTTPS lookups &amp; instant search
+            Offline database for fast volume, chapter, and series lookups.
           </div>
         </div>
         <span id="bw-db-status-badge" class="chip-pill {{ 'chip-pill-success' if bw_st.installed else 'chip-pill-danger' }}">
@@ -102,11 +102,11 @@
 
       <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem 1rem; font-size: 0.82rem; margin-bottom: 0.85rem;">
         <div>
-          <span style="color: var(--color-text-muted);">Dump Date:</span>
+          <span style="color: var(--color-text-muted);">Last Updated:</span>
           <strong id="bw-db-version" style="color: var(--color-text-strong); margin-left: 0.3rem;">{{ bw_st.dump_date or '—' }}</strong>
         </div>
         <div>
-          <span style="color: var(--color-text-muted);">Series / Items:</span>
+          <span style="color: var(--color-text-muted);">Series / Books:</span>
           <strong id="bw-db-counts" style="color: var(--color-text-strong); margin-left: 0.3rem;">
             {%- if bw_st.series_count or bw_st.products_count -%}
               {{ '{:,}'.format(bw_st.series_count or 0) }} / {{ '{:,}'.format(bw_st.products_count or 0) }}
@@ -116,7 +116,7 @@
           </strong>
         </div>
         <div style="grid-column: 1 / -1; word-break: break-all;">
-          <span style="color: var(--color-text-muted);">DB Path:</span>
+          <span style="color: var(--color-text-muted);">File:</span>
           <code id="bw-db-path" style="font-size: 0.76rem; margin-left: 0.3rem;">{{ bw_st.db_path or '' }}</code>
         </div>
       </div>
@@ -147,7 +147,7 @@
   <div class="panel-card" style="margin-bottom: 1.25rem;">
       <div class="panel-header" style="margin-bottom: 0.75rem;">
         <div>
-          <div class="panel-title">Queue Builder &amp; Fetch Worker</div>
+          <div class="panel-title">Queue Builder</div>
           <div id="worker-status-text" style="font-size: 0.78rem; color: var(--color-text-muted); margin-top: 0.15rem;">
             {{ worker_status.current_item or 'Idle' }}
           </div>
@@ -159,10 +159,10 @@
 
       <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.65rem; margin-bottom: 0.75rem;">
         <div>
-          <label for="map-target-type" style="display: block; font-size: 0.75rem; color: var(--color-text-muted); margin-bottom: 0.2rem;">Target Scope</label>
+          <label for="map-target-type" style="display: block; font-size: 0.75rem; color: var(--color-text-muted); margin-bottom: 0.2rem;">Match By</label>
           <select id="map-target-type" class="form-control">
-            <option value="series">Series (spreads metadata to volumes)</option>
-            <option value="book">Individual Books / Volumes</option>
+            <option value="series">Series (applies to all volumes)</option>
+            <option value="book">Individual Books</option>
           </select>
         </div>
         <div>
@@ -176,16 +176,20 @@
         </div>
       </div>
 
+      {% set prov_labels = {'mangabaka': 'MangaBaka', 'jnovel': 'J-Novel Club', 'bookwalker': 'BOOK☆WALKER', 'mangapassion': 'Manga Passion', 'openlibrary': 'Open Library', 'googlebooks': 'Google Books', 'koakuma': 'Koakuma'} %}
       <div style="display: flex; gap: 0.85rem; flex-wrap: wrap; align-items: center; font-size: 0.8rem; margin-bottom: 0.65rem;">
         <span style="color: var(--color-text-muted);">Providers:</span>
         {% for prov in all_providers %}
           <label style="display: inline-flex; align-items: center; gap: 0.3rem; cursor: pointer;">
             <input type="checkbox" class="enqueue-provider-cb" value="{{ prov }}" {% if prov in default_providers %}checked{% endif %}>
-            <span>{{ 'MangaBaka' if prov == 'mangabaka' else ('J-Novel Club' if prov == 'jnovel' else ('BOOK☆WALKER' if prov == 'bookwalker' else 'Koakuma')) }}</span>
+            <span>{{ prov_labels.get(prov, prov) }}</span>
           </label>
         {% endfor %}
         <a href="/settings#mapping-providers-settings" id="koakuma-key-pill" class="chip-pill {{ 'chip-pill-success' if koakuma_status.has_api_key else '' }}" style="text-decoration: none;" title="Configure Koakuma URL & API key in Settings">
-          {{ 'Koakuma key set' if koakuma_status.has_api_key else 'Koakuma: set API key in Settings for tags' }}
+          {{ 'Koakuma: API Key Set' if koakuma_status.has_api_key else 'Koakuma: Add API Key' }}
+        </a>
+        <a href="/settings#mapping-providers-settings" id="googlebooks-key-pill" class="chip-pill {{ 'chip-pill-success' if googlebooks_status and googlebooks_status.has_api_key else '' }}" style="text-decoration: none;" title="Configure optional Google Books API key in Settings">
+          {{ 'Google Books: API Key Set' if googlebooks_status and googlebooks_status.has_api_key else 'Google Books: Optional API Key' }}
         </a>
       </div>
 
@@ -205,7 +209,7 @@
       </div>
 
       <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;">
-        <button type="button" id="btn-enqueue-items" class="btn btn-primary btn-sm">Enqueue Matching Items</button>
+        <button type="button" id="btn-enqueue-items" class="btn btn-primary btn-sm">Add to Queue</button>
         <button type="button" id="btn-worker-start" class="btn btn-secondary btn-sm">Start Worker</button>
         <button type="button" id="btn-worker-stop" class="btn btn-secondary btn-sm">Stop Worker</button>
         <button type="button" id="btn-clear-finished" class="btn btn-ghost btn-sm" title="Clear applied and rejected queue items">Clear Finished</button>
@@ -218,14 +222,14 @@
   {% set list_fields = ['authors', 'tags', 'genres', 'moods'] %}
   <details class="panel-card" style="margin-bottom: 1rem;">
     <summary style="cursor: pointer; font-weight: 700; font-size: 0.9rem; color: var(--color-text-strong); list-style: none; display: flex; justify-content: space-between; align-items: center;">
-      <span>Default Field Merge / Overwrite Policies &amp; Auto-Apply Settings</span>
-      <span class="chip-pill">ISBN, Overwrite &amp; Ignore</span>
+      <span>Mapping Policies &amp; Library Sources</span>
+      <span class="chip-pill">Defaults &amp; Per-Library</span>
     </summary>
     <div style="margin-top: 0.85rem; padding-top: 0.85rem; border-top: 1px solid var(--color-border);">
       <div style="display: flex; gap: 1.25rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.85rem; font-size: 0.82rem;">
         <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
           <input type="checkbox" id="pref-auto-apply" {% if prefs.get('mapping_auto_apply_manual_url', True) %}checked{% endif %}>
-          <span>Auto-apply tags/metadata when dropping or pasting a link</span>
+          <span>Auto-apply when pasting or dropping a link</span>
         </label>
         <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
           <input type="checkbox" id="pref-writeback" {% if prefs.get('mapping_writeback_enabled', True) %}checked{% endif %}>
@@ -254,8 +258,49 @@
           </div>
         {% endfor %}
       </div>
+      {% if libraries %}
+        {% set lib_provs_cfg = prefs.get('mapping_library_providers') or {} %}
+        <div style="margin-bottom: 0.85rem; padding-top: 0.75rem; border-top: 1px solid var(--color-border);">
+          <div style="font-size: 0.82rem; font-weight: 700; color: var(--color-text-strong); margin-bottom: 0.25rem;">
+            Per-Library Default Search Providers
+          </div>
+          <div style="font-size: 0.75rem; color: var(--color-text-muted); margin-bottom: 0.55rem;">
+            Choose default search sources for each library. Leave unchecked to use global defaults.
+          </div>
+          <div class="table-responsive" style="border: 1px solid var(--color-border); border-radius: var(--radius-md);">
+            <table class="data-table" style="width: 100%; border-collapse: collapse; font-size: 0.79rem;">
+              <thead>
+                <tr>
+                  <th style="text-align: left; padding: 0.4rem 0.65rem; width: 24%;">Library</th>
+                  <th style="text-align: left; padding: 0.4rem 0.65rem;">Default Search Providers</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for lib in libraries %}
+                  {% set selected_lp = lib_provs_cfg.get(lib.id|string) or [] %}
+                  <tr>
+                    <td style="padding: 0.45rem 0.65rem; border-top: 1px solid var(--color-border); font-weight: 600;">
+                      {{ lib.name }}
+                    </td>
+                    <td style="padding: 0.45rem 0.65rem; border-top: 1px solid var(--color-border);">
+                      <div style="display: flex; gap: 0.7rem; flex-wrap: wrap;">
+                        {% for prov in all_providers %}
+                          <label style="display: inline-flex; align-items: center; gap: 0.3rem; cursor: pointer;">
+                            <input type="checkbox" class="pref-lib-provider-cb" data-library-id="{{ lib.id }}" value="{{ prov }}" {% if prov in selected_lp %}checked{% endif %}>
+                            <span>{{ prov_labels.get(prov, prov) }}</span>
+                          </label>
+                        {% endfor %}
+                      </div>
+                    </td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      {% endif %}
       <div style="display: flex; gap: 0.5rem; align-items: center;">
-        <button type="button" id="btn-save-mapping-prefs" class="btn btn-primary btn-sm">Save Default Policies</button>
+        <button type="button" id="btn-save-mapping-prefs" class="btn btn-primary btn-sm">Save Policies</button>
         <a href="/settings#mapping-providers-settings" class="btn btn-ghost btn-sm">Open Full Settings</a>
       </div>
     </div>
@@ -315,7 +360,7 @@
       </div>
       <div id="mapping-queue-list" class="mapping-queue-list"></div>
       <div id="queue-pagination" style="display: flex; justify-content: space-between; align-items: center; margin-top: 0.75rem; font-size: 0.8rem;">
-        <button type="button" id="btn-page-prev" class="btn btn-secondary btn-sm">Prev</button>
+        <button type="button" id="btn-page-prev" class="btn btn-secondary btn-sm">Previous</button>
         <span id="queue-page-info" style="color: var(--color-text-muted);">Page 1</span>
         <button type="button" id="btn-page-next" class="btn btn-secondary btn-sm">Next</button>
       </div>
@@ -324,7 +369,7 @@
     <!-- Right Column: Approval Inspector -->
     <div class="panel-card" style="margin-bottom: 0;">
       <div id="inspector-empty" style="padding: 3rem 1.5rem; text-align: center; color: var(--color-text-muted);">
-        Select an item from the queue on the left to review matched metadata, paste an override URL, preview Metadata Rules, and approve writeback.
+        Select an item from the queue to review changes, search manually, or approve updates.
       </div>
 
       <div id="inspector-body" style="display: none;">
@@ -346,10 +391,10 @@
         <!-- Manual Search / Direct URL Override -->
         <div style="margin-bottom: 1rem;">
           <label for="insp-search-input" style="display: block; font-size: 0.78rem; color: var(--color-text-muted); margin-bottom: 0.3rem;">
-            Manual Title Search or Direct Provider URL (MangaBaka, J-Novel Club, BOOK☆WALKER, or Koakuma /g/...)
+            Search by Title, ISBN, or Direct Link
           </label>
           <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
-            <input type="text" id="insp-search-input" class="form-control" style="flex: 1; min-width: 240px;" placeholder="Search title or paste bookwalker.com, j-novel.club, mangabaka.org, or koakuma /g/... URL">
+            <input type="text" id="insp-search-input" class="form-control" style="flex: 1; min-width: 240px;" placeholder="Search by title or ISBN, or paste a supported link...">
             <button type="button" id="btn-insp-search" class="btn btn-secondary btn-sm">Search / Fetch URL</button>
           </div>
         </div>
@@ -367,14 +412,14 @@
               <label for="insp-merge-mode" style="font-size: 0.8rem; color: var(--color-text-muted);">Preset:</label>
               <select id="insp-merge-mode" class="form-control" style="width: auto;">
                 <option value="defaults">Use Saved Defaults</option>
-                <option value="fill_missing">Fill missing fields only</option>
-                <option value="merge">Add / Merge lists &amp; fill scalars</option>
+                <option value="fill_missing">Fill empty fields only</option>
+                <option value="merge">Merge lists &amp; fill empty fields</option>
                 <option value="overwrite">Overwrite all fields</option>
               </select>
             </div>
             <label style="display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.82rem; cursor: pointer;">
               <input type="checkbox" id="insp-apply-rules" {% if prefs.get('mapping_apply_rules', True) %}checked{% endif %}>
-              <span>Apply active Metadata Rules before writeback</span>
+              <span>Apply Metadata Rules</span>
             </label>
           </div>
 
@@ -400,7 +445,7 @@
         <!-- Preview Diff Header & Matched Rules -->
         <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem;">
           <div style="font-size: 0.85rem; font-weight: 700; color: var(--color-text-strong);">
-            Approval Preview (Current vs. Post-Rules)
+            Change Preview
           </div>
           <div id="insp-preview-summary" style="font-size: 0.78rem; color: var(--color-text-muted);"></div>
         </div>
@@ -410,8 +455,8 @@
             <thead>
               <tr>
                 <th style="text-align: left; padding: 0.5rem 0.65rem; width: 140px;">Field</th>
-                <th style="text-align: left; padding: 0.5rem 0.65rem;">Current (Catalog)</th>
-                <th style="text-align: left; padding: 0.5rem 0.65rem;">Proposed (After Rules)</th>
+                <th style="text-align: left; padding: 0.5rem 0.65rem;">Current</th>
+                <th style="text-align: left; padding: 0.5rem 0.65rem;">Proposed</th>
               </tr>
             </thead>
             <tbody id="insp-diff-tbody"></tbody>
@@ -422,11 +467,11 @@
         <div style="display: flex; gap: 0.55rem; flex-wrap: wrap; align-items: center; justify-content: space-between; padding-top: 0.75rem; border-top: 1px solid var(--color-border);">
           <div style="display: flex; gap: 0.55rem; flex-wrap: wrap;">
             <button type="button" id="btn-approve-writeback" class="btn btn-primary btn-sm">Approve &amp; Write Back to Grimmory</button>
-            <button type="button" id="btn-approve-local" class="btn btn-secondary btn-sm">Approve Locally Only</button>
+            <button type="button" id="btn-approve-local" class="btn btn-secondary btn-sm">Approve (Proxy Only)</button>
             <button type="button" id="btn-reject-item" class="btn btn-danger btn-sm">Reject</button>
           </div>
           <div style="display: flex; gap: 0.5rem;">
-            <button type="button" id="btn-skip-next" class="btn btn-ghost btn-sm">Skip / Next</button>
+            <button type="button" id="btn-skip-next" class="btn btn-ghost btn-sm">Skip</button>
             <button type="button" id="btn-delete-item" class="btn btn-danger-ghost btn-sm">Remove</button>
           </div>
         </div>
@@ -442,7 +487,7 @@
         <div>
           <div class="panel-title">Manual Match Table</div>
           <div style="font-size: 0.78rem; color: var(--color-text-muted); margin-top: 0.15rem;">
-            Scroll through all books or series, drag-and-drop or paste a provider link, or click <strong>Search</strong> to look up matches directly in BOOK☆WALKER (books) or BOOK☆WALKER &amp; MangaBaka (series).
+            Browse your catalog, paste or drop a link, or click <strong>Search</strong> to find a match.
           </div>
         </div>
         <span id="manual-total-label" class="chip-pill">0 items</span>
@@ -466,6 +511,16 @@
             {% endfor %}
           </select>
         </div>
+        <div>
+          <label for="manual-language-select" style="display: block; font-size: 0.75rem; color: var(--color-text-muted); margin-bottom: 0.2rem;">Language</label>
+          <select id="manual-language-select" class="form-control" style="width: auto; min-width: 145px;">
+            <option value="">All Languages</option>
+            <option value="__none__">No Language Set</option>
+            {% for lang in languages or [] %}
+              <option value="{{ lang }}">{{ lang }}</option>
+            {% endfor %}
+          </select>
+        </div>
         <div style="flex: 1; min-width: 220px;">
           <label for="manual-search-input" style="display: block; font-size: 0.75rem; color: var(--color-text-muted); margin-bottom: 0.2rem;">Search Title or Series</label>
           <input type="text" id="manual-search-input" class="form-control" placeholder="Filter books or series...">
@@ -485,7 +540,7 @@
           </label>
           <label style="display: inline-flex; align-items: center; gap: 0.3rem; cursor: pointer;">
             <input type="checkbox" id="manual-auto-apply" {% if prefs.get('mapping_auto_apply_manual_url', True) %}checked{% endif %}>
-            <span>Auto-apply (add tags/etc.)</span>
+            <span>Auto-apply on match</span>
           </label>
         </div>
         <div>
@@ -522,11 +577,13 @@
         <div>
           <div class="panel-title">Missing Books</div>
           <div style="font-size: 0.78rem; color: var(--color-text-muted); margin-top: 0.15rem;">
-            Volumes and chapters listed on BOOK☆WALKER for mapped series that are not currently in your local library.
+            Volumes and chapters available on BOOK☆WALKER that aren't in your library yet.
           </div>
         </div>
-        <div style="display: flex; gap: 0.5rem; align-items: center;">
+        <div style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
           <span id="missing-total-label" class="chip-pill">0 missing</span>
+          <button type="button" id="btn-missing-expand-all" class="btn btn-ghost btn-sm">Expand All</button>
+          <button type="button" id="btn-missing-collapse-all" class="btn btn-ghost btn-sm">Collapse All</button>
           <button type="button" id="btn-missing-refresh" class="btn btn-primary btn-sm">Refresh Missing</button>
         </div>
       </div>
@@ -559,22 +616,10 @@
         </label>
       </div>
 
-      <div class="table-responsive" style="border: 1px solid var(--color-border); border-radius: var(--radius-md);">
-        <table class="data-table" style="width: 100%; border-collapse: collapse; font-size: 0.82rem;">
-          <thead>
-            <tr>
-              <th style="text-align: left; width: 26%;">Series</th>
-              <th style="text-align: left; width: 34%;">Missing Volume / Chapter</th>
-              <th style="text-align: left; width: 18%;">Release / ISBN</th>
-              <th style="text-align: left; width: 22%;">BOOK☆WALKER &amp; Action</th>
-            </tr>
-          </thead>
-          <tbody id="missing-books-tbody"></tbody>
-        </table>
-      </div>
+      <div id="missing-series-list" class="missing-series-list"></div>
 
       <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 0.75rem; font-size: 0.8rem;">
-        <button type="button" id="btn-missing-prev" class="btn btn-secondary btn-sm">Prev</button>
+        <button type="button" id="btn-missing-prev" class="btn btn-secondary btn-sm">Previous</button>
         <span id="missing-page-info" style="color: var(--color-text-muted);">Page 1</span>
         <button type="button" id="btn-missing-next" class="btn btn-secondary btn-sm">Next</button>
       </div>
@@ -586,9 +631,9 @@
     <div class="bw-modal-card panel-card">
       <div class="panel-header" style="margin-bottom: 0.65rem;">
         <div>
-          <h3 id="bw-modal-title" class="panel-title" style="margin: 0;">Confirm BookWalker Volume / Chapter Mapping</h3>
+          <h3 id="bw-modal-title" class="panel-title" style="margin: 0;">Match BOOK☆WALKER Volumes &amp; Chapters</h3>
           <p id="bw-modal-subtitle" style="font-size: 0.8rem; color: var(--color-text-muted); margin: 0.25rem 0 0 0;">
-            Match each local book to its BookWalker volume or chapter so individual descriptions, ISBNs, and release dates are pulled instead of copying series text everywhere.
+            Match each book to its BOOK☆WALKER volume or chapter to pull individual descriptions, ISBNs, and release dates.
           </p>
         </div>
         <button type="button" id="btn-bw-modal-close" class="btn btn-ghost btn-sm" aria-label="Close modal">Close</button>
@@ -601,7 +646,7 @@
           <thead>
             <tr>
               <th style="text-align: left; padding: 0.5rem 0.65rem; width: 42%;">Local Book</th>
-              <th style="text-align: left; padding: 0.5rem 0.65rem;">BookWalker Volume / Chapter</th>
+              <th style="text-align: left; padding: 0.5rem 0.65rem;">BOOK☆WALKER Match</th>
             </tr>
           </thead>
           <tbody id="bw-modal-tbody"></tbody>
@@ -610,8 +655,8 @@
 
       <div style="display: flex; justify-content: space-between; gap: 0.65rem; flex-wrap: wrap; align-items: center;">
         <div style="display: flex; gap: 0.55rem; flex-wrap: wrap;">
-          <button type="button" id="btn-bw-modal-confirm" class="btn btn-primary btn-sm">Confirm &amp; Fetch Mapped Books</button>
-          <button type="button" id="btn-bw-modal-series-only" class="btn btn-secondary btn-sm">Apply Series Text Only</button>
+          <button type="button" id="btn-bw-modal-confirm" class="btn btn-primary btn-sm">Confirm &amp; Match</button>
+          <button type="button" id="btn-bw-modal-series-only" class="btn btn-secondary btn-sm">Use Series Info Only</button>
         </div>
         <button type="button" id="btn-bw-modal-cancel" class="btn btn-ghost btn-sm">Cancel</button>
       </div>
@@ -628,14 +673,14 @@
             <h3 id="ms-modal-title" class="panel-title" style="margin: 0;">Search Metadata</h3>
           </div>
           <p id="ms-modal-subtitle" style="font-size: 0.8rem; color: var(--color-text-muted); margin: 0.25rem 0 0 0;">
-            Search the local database and select a match to populate this row.
+            Search supported sources and select a match.
           </p>
         </div>
         <button type="button" id="btn-ms-modal-close" class="btn btn-ghost btn-sm" aria-label="Close search modal">Close</button>
       </div>
 
       <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.6rem;">
-        <input type="text" id="ms-modal-query" class="form-control" style="flex: 1; min-width: 240px;" placeholder="Enter book or series title...">
+        <input type="text" id="ms-modal-query" class="form-control" style="flex: 1; min-width: 240px;" placeholder="Search by title or ISBN...">
         <button type="button" id="btn-ms-modal-search" class="btn btn-primary btn-sm">Search</button>
       </div>
 

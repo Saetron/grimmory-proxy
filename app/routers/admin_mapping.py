@@ -28,6 +28,7 @@ class CatalogManualSearchRequest(BaseModel):
     target_type: Literal["book", "series"] = "book"
     query: str
     volume_number: Optional[float] = None
+    library_id: Optional[int] = None
     providers: Optional[List[str]] = None
     limit: int = Field(default=15, ge=1, le=30)
 
@@ -83,11 +84,17 @@ class MappingPreferencesRequest(BaseModel):
     mapping_writeback_enabled: Optional[bool] = None
     mapping_apply_rules: Optional[bool] = None
     mapping_field_modes: Optional[Dict[str, str]] = None
+    mapping_library_providers: Optional[Dict[str, List[str]]] = None
     mangabaka_update_interval_hours: Optional[int] = None
     bookwalker_update_interval_hours: Optional[int] = None
 
 
 class DismissMissingBookRequest(BaseModel):
+    dismissed: bool = True
+
+
+class MissingBooksBulkDismissRequest(BaseModel):
+    ids: List[int] = Field(default_factory=list)
     dismissed: bool = True
 
 
@@ -134,6 +141,17 @@ def get_admin_mapping_router(
         except Exception:
             missing_count = 0
 
+        try:
+            lang_rows = await db.get_all_taxonomy_counts(kind="language")
+            seen_langs = {}
+            for r in lang_rows:
+                name = str(r.get("name") or "").strip()
+                if name and name.lower() not in seen_langs:
+                    seen_langs[name.lower()] = name
+            languages = sorted(seen_langs.values(), key=str.lower)
+        except Exception:
+            languages = []
+
         return templates.TemplateResponse(
             request=request,
             name="mapping.html",
@@ -142,11 +160,13 @@ def get_admin_mapping_router(
                 "active_page": "mapping",
                 "app_version": settings.app_version,
                 "libraries": libraries,
+                "languages": languages,
                 "counts": counts,
                 "missing_count": missing_count,
                 "mangabaka_status": mapping_service.get_mangabaka_status(),
                 "bookwalker_status": mapping_service.get_bookwalker_status(),
                 "koakuma_status": mapping_service.get_koakuma_status(),
+                "googlebooks_status": mapping_service.get_googlebooks_status(),
                 "worker_status": mapping_service.get_worker_status(),
                 "all_providers": list(ALL_PROVIDERS),
                 "default_providers": list(DEFAULT_PROVIDERS),
@@ -166,6 +186,7 @@ def get_admin_mapping_router(
             "mangabaka_status": mapping_service.get_mangabaka_status(),
             "bookwalker_status": mapping_service.get_bookwalker_status(),
             "koakuma_status": mapping_service.get_koakuma_status(),
+            "googlebooks_status": mapping_service.get_googlebooks_status(),
             "worker_status": mapping_service.get_worker_status(),
             "all_providers": list(ALL_PROVIDERS),
             "default_providers": list(DEFAULT_PROVIDERS),
@@ -188,6 +209,8 @@ def get_admin_mapping_router(
             updates["mapping_apply_rules"] = body.mapping_apply_rules
         if body.mapping_field_modes is not None:
             updates["mapping_field_modes"] = body.mapping_field_modes
+        if body.mapping_library_providers is not None:
+            updates["mapping_library_providers"] = body.mapping_library_providers
         if body.mangabaka_update_interval_hours is not None:
             if body.mangabaka_update_interval_hours < 0:
                 raise HTTPException(status_code=400, detail="mangabaka_update_interval_hours must be >= 0")
@@ -453,6 +476,7 @@ def get_admin_mapping_router(
         request: Request,
         target_type: Literal["book", "series"] = Query(default="book"),
         library_id: Optional[int] = Query(default=None),
+        language: Optional[str] = Query(default=None),
         search: Optional[str] = Query(default=None),
         missing_only: bool = Query(default=False),
         unmapped_only: bool = Query(default=False),
@@ -463,6 +487,7 @@ def get_admin_mapping_router(
         items, total = await db.get_catalog_for_manual_match(
             target_type=target_type,
             library_id=library_id,
+            language=language or None,
             search=search,
             missing_only=missing_only,
             unmapped_only=unmapped_only,
@@ -489,6 +514,7 @@ def get_admin_mapping_router(
                 target_type=body.target_type,
                 volume_number=body.volume_number,
                 providers=body.providers,
+                library_id=body.library_id,
                 limit=body.limit,
             )
         except ValueError as exc:
@@ -522,10 +548,10 @@ def get_admin_mapping_router(
         kind: Optional[str] = Query(default=None),
         include_dismissed: bool = Query(default=False),
         page: int = Query(default=0, ge=0),
-        size: int = Query(default=100, ge=1, le=200),
+        size: int = Query(default=25, ge=1, le=200),
     ) -> Dict[str, Any]:
         await require_admin_session(request)
-        items, total = await db.get_missing_series_books(
+        paged_groups, paged_items, total_items, total_series = await db.get_missing_series_books_grouped(
             library_id=library_id,
             search=search,
             kind=kind or None,
@@ -535,8 +561,10 @@ def get_admin_mapping_router(
         )
         missing_count = await db.get_missing_series_books_count()
         return {
-            "items": items,
-            "total": total,
+            "items": paged_items,
+            "series_groups": paged_groups,
+            "total": total_items,
+            "total_series": total_series,
             "page": page,
             "size": size,
             "missing_count": missing_count,
@@ -546,6 +574,21 @@ def get_admin_mapping_router(
     async def refresh_missing_series_books(request: Request) -> Dict[str, Any]:
         await require_admin_session(request)
         return await mapping_service.refresh_all_missing_books()
+
+    @router.post("/admin/api/mapping/missing/dismiss-bulk")
+    async def dismiss_missing_series_books_bulk(
+        request: Request,
+        body: MissingBooksBulkDismissRequest,
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        updated = await db.set_missing_books_dismissed_bulk(body.ids, bool(body.dismissed))
+        missing_count = await db.get_missing_series_books_count()
+        return {
+            "success": True,
+            "updated": updated,
+            "dismissed": bool(body.dismissed),
+            "missing_count": missing_count,
+        }
 
     @router.post("/admin/api/mapping/missing/{missing_id}/dismiss")
     async def dismiss_missing_series_book(

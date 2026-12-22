@@ -1902,6 +1902,18 @@ def _reaggregate_series_payload(
 
 
 _CASE_CONSOLIDATE_FIELDS = ("tags", "categories", "moods", "authors")
+_CASE_CONSOLIDATE_SCALAR_FIELDS: Tuple[Tuple[str, str], ...] = (
+    ("publisher", "publishers"),
+    ("language", "languages"),
+)
+_GRIMMORY_FACET_CONSOLIDATE_MAP: Tuple[Tuple[str, str, str], ...] = (
+    ("tag", "tag", "tags"),
+    ("genre", "genre", "categories"),
+    ("mood", "mood", "moods"),
+    ("author", "author", "authors"),
+    ("publisher", "publisher", "publishers"),
+    ("language", "language", "languages"),
+)
 
 
 def _extract_response_str_list(raw_list: Any) -> List[str]:
@@ -1953,7 +1965,46 @@ def _detect_grimmory_case_mismatches(
             existing_v = ret_by_lower.get(req_v.lower())
             if existing_v and existing_v != req_v:
                 mismatches.append((field, existing_v, req_v))
+
+    for req_key, meta_type in _CASE_CONSOLIDATE_SCALAR_FIELDS:
+        req_raw = wb_meta.get(req_key)
+        if not isinstance(req_raw, str):
+            continue
+        req_v = req_raw.strip()
+        if not req_v:
+            continue
+        ret_raw = resp_meta.get(req_key)
+        if not isinstance(ret_raw, str):
+            continue
+        ret_v = ret_raw.strip()
+        if ret_v and ret_v.lower() == req_v.lower() and ret_v != req_v:
+            mismatches.append((meta_type, ret_v, req_v))
     return mismatches
+
+
+def _restore_failed_case_fields_in_upstream(
+    new_upstream: Dict[str, Any],
+    resp_meta: Dict[str, Any],
+    failed_mismatches: List[Tuple[str, str, str]],
+) -> Dict[str, Any]:
+    """
+    Returns a copy of `new_upstream` where fields that failed consolidation retain
+    Grimmory's actual returned casing so `upstream_raw_json` is not poisoned and
+    subsequent runs retry the rename.
+    """
+    fallback = dict(new_upstream)
+    orig_meta = fallback.get("metadata")
+    meta = dict(orig_meta) if isinstance(orig_meta, dict) else {}
+    fallback["metadata"] = meta
+
+    failed_types = {m_type for m_type, _, _ in failed_mismatches}
+    for field in _CASE_CONSOLIDATE_FIELDS:
+        if field in failed_types and isinstance(resp_meta.get(field), list):
+            meta[field] = list(resp_meta[field])
+    for req_key, meta_type in _CASE_CONSOLIDATE_SCALAR_FIELDS:
+        if meta_type in failed_types and isinstance(resp_meta.get(req_key), str):
+            meta[req_key] = resp_meta[req_key]
+    return fallback
 
 
 class MetadataRuleService:
@@ -2166,15 +2217,20 @@ class MetadataRuleService:
         token: Optional[str] = None,
         max_retries: int = 3,
         base_delay: float = 0.5,
-    ) -> Tuple[int, int]:
+        existing_exact_by_type: Optional[Dict[str, Set[str]]] = None,
+    ) -> Tuple[int, int, Set[Tuple[str, str]]]:
         """
-        Renames case-only taxonomy entries in Grimmory via a two-hop consolidate
-        (old_val -> temp -> new_val) so case-insensitive DB collations update casing.
-        Returns (succeeded_count, error_count).
+        Renames/merges case-only taxonomy entries in Grimmory.
+        Uses a single-hop consolidate when `new_val` already exists as a distinct exact
+        entry on Grimmory; otherwise uses a two-hop rename (old_val -> temp -> new_val)
+        so case-insensitive DB collations update casing.
+        Returns (succeeded_count, error_count, failed_keys).
         """
         total_attempts = 1 + max(0, int(max_retries))
         succeeded = 0
         errors = 0
+        failed_keys: Set[Tuple[str, str]] = set()
+        exact_map = existing_exact_by_type or {}
 
         async def _call_hop(meta_type: str, values_to_merge: List[str], target_values: List[str]) -> Tuple[bool, str]:
             for attempt in range(total_attempts):
@@ -2208,10 +2264,27 @@ class MetadataRuleService:
             new_val = next(iter(target_set))
             if old_val == new_val:
                 continue
-            temp_val = f"{new_val}__gpcase"
+
+            if new_val in exact_map.get(meta_type, set()):
+                ok, reason = await _call_hop(meta_type, [old_val], [new_val])
+                if not ok:
+                    errors += 1
+                    failed_keys.add((meta_type, old_val))
+                    msg = f"Case merge failed for {meta_type} '{old_val}' -> '{new_val}': {reason}"
+                    logger.warning(msg)
+                    self._log(f"ERROR {msg}")
+                    continue
+                succeeded += 1
+                ok_msg = f"Merged Grimmory {meta_type} casing: '{old_val}' -> '{new_val}'"
+                logger.info(ok_msg)
+                self._log(ok_msg)
+                continue
+
+            temp_val = f"{new_val[:240]}__gpcase"
             ok1, reason1 = await _call_hop(meta_type, [old_val], [temp_val])
             if not ok1:
                 errors += 1
+                failed_keys.add((meta_type, old_val))
                 msg = f"Case rename hop 1 failed for {meta_type} '{old_val}' -> '{temp_val}': {reason1}"
                 logger.warning(msg)
                 self._log(f"ERROR {msg}")
@@ -2219,6 +2292,7 @@ class MetadataRuleService:
             ok2, reason2 = await _call_hop(meta_type, [temp_val], [new_val])
             if not ok2:
                 errors += 1
+                failed_keys.add((meta_type, old_val))
                 msg = f"Case rename hop 2 failed for {meta_type} '{temp_val}' -> '{new_val}': {reason2}"
                 logger.warning(msg)
                 self._log(f"ERROR {msg}")
@@ -2228,7 +2302,66 @@ class MetadataRuleService:
             logger.info(ok_msg)
             self._log(ok_msg)
 
-        return succeeded, errors
+        return succeeded, errors, failed_keys
+
+    async def _reconcile_grimmory_facet_casing(
+        self,
+        case_modes: Dict[str, str],
+        merge_case_dups: bool,
+        token: Optional[str] = None,
+        max_retries: int = 3,
+        base_delay: float = 0.5,
+    ) -> Tuple[int, int]:
+        """
+        Queries Grimmory's live facets (`GET /api/v1/books/facets/{facetName}`) to find
+        and consolidate any existing incorrectly-cased taxonomy entries directly on Grimmory,
+        even when local `upstream_raw_json` already contains normalized values.
+        Returns (consolidated_count, error_count).
+        """
+        pending_renames: Dict[Tuple[str, str], Set[str]] = {}
+        existing_exact_by_type: Dict[str, Set[str]] = {}
+
+        for singular, facet_name, meta_type in _GRIMMORY_FACET_CONSOLIDATE_MAP:
+            mode = case_modes.get(singular, "none")
+            if mode == "none" and not merge_case_dups:
+                continue
+            facet_items = await grimmory_client.get_book_facet(facet_name, token=token)
+            if facet_items is None:
+                continue
+            existing_exact_by_type[meta_type] = {val for val, _ in facet_items}
+
+            if mode != "none":
+                for val, _cnt in facet_items:
+                    desired = transform_taxonomy_case(val, mode)
+                    if desired and desired != val:
+                        pending_renames.setdefault((meta_type, val), set()).add(desired)
+            else:
+                snap_key = dict(_CASE_FIELD_MAP).get(singular, singular)
+                by_lower: Dict[str, Dict[str, int]] = {}
+                for val, cnt in facet_items:
+                    low = val.lower()
+                    vmap = by_lower.setdefault(low, {})
+                    vmap[val] = vmap.get(val, 0) + max(1, int(cnt))
+                cmap = _select_canonical_case_map({snap_key: by_lower}).get(snap_key, {})
+                for val, _cnt in facet_items:
+                    winner = cmap.get(val.lower())
+                    if winner and winner != val:
+                        pending_renames.setdefault((meta_type, val), set()).add(winner)
+
+        if not pending_renames:
+            return 0, 0
+
+        self._log(
+            f"Found {len(pending_renames)} live Grimmory taxonomy term(s) needing casing consolidation..."
+        )
+        cons_ok, cons_errs, _ = await self._consolidate_case_renames(
+            pending_renames,
+            token=token,
+            max_retries=max_retries,
+            base_delay=base_delay,
+            existing_exact_by_type=existing_exact_by_type,
+        )
+        return cons_ok, cons_errs
 
     async def push_writebacks(
         self,
@@ -2240,8 +2373,9 @@ class MetadataRuleService:
         """
         Pushes rule-modified fields back to Grimmory with bounded concurrency and retries
         for transient server-busy errors (e.g. HTTP 400, 409, 429, 5xx, network/timeouts).
-        Also detects when Grimmory preserves existing tag/category/mood/author casing
-        (case-insensitive DB uniqueness) and applies a two-step consolidate rename.
+        Also detects when Grimmory preserves existing tag/category/mood/author/publisher/language
+        casing (case-insensitive DB uniqueness) and applies consolidate renames before finalizing
+        `upstream_raw_json`.
         `items` is a list of `(book_id, writeback_metadata, writeback_clear_flags, updated_upstream_dict)`.
         Returns `(written_count, error_count)`.
         """
@@ -2255,6 +2389,7 @@ class MetadataRuleService:
         written = 0
         errors = 0
         pending_case_renames: Dict[Tuple[str, str], Set[str]] = {}
+        book_mismatches: List[Tuple[int, Dict[str, Any], Dict[str, Any], List[Tuple[str, str, str]]]] = []
 
         async def _push_one(
             book_id: int,
@@ -2272,9 +2407,18 @@ class MetadataRuleService:
                             token=token,
                             clear_flags=wb_clear or None,
                         )
-                        for m_type, old_v, new_v in _detect_grimmory_case_mismatches(wb_meta, resp_data):
-                            pending_case_renames.setdefault((m_type, old_v), set()).add(new_v)
-                        await self.db.update_book_upstream_raw_json(book_id, json.dumps(new_upstream))
+                        mismatches = _detect_grimmory_case_mismatches(wb_meta, resp_data)
+                        if mismatches:
+                            for m_type, old_v, new_v in mismatches:
+                                pending_case_renames.setdefault((m_type, old_v), set()).add(new_v)
+                            resp_meta = (
+                                resp_data.get("metadata")
+                                if isinstance(resp_data, dict) and isinstance(resp_data.get("metadata"), dict)
+                                else (resp_data if isinstance(resp_data, dict) else {})
+                            )
+                            book_mismatches.append((book_id, new_upstream, resp_meta, mismatches))
+                        else:
+                            await self.db.update_book_upstream_raw_json(book_id, json.dumps(new_upstream))
                         written += 1
                         self.status["written_back_books"] = written
                         if attempt > 0:
@@ -2310,13 +2454,28 @@ class MetadataRuleService:
                         return
 
         await asyncio.gather(*[_push_one(*item) for item in items])
+        failed_keys: Set[Tuple[str, str]] = set()
         if pending_case_renames:
-            await self._consolidate_case_renames(
+            _, cons_errs, failed_keys = await self._consolidate_case_renames(
                 pending_case_renames,
                 token=token,
                 max_retries=max_retries,
                 base_delay=base_delay,
             )
+            if cons_errs:
+                errors += cons_errs
+                self.status["error_count"] = errors
+
+        for book_id, new_upstream, resp_meta, mismatches in book_mismatches:
+            failed_for_book = [m for m in mismatches if (m[0], m[1]) in failed_keys]
+            if failed_for_book:
+                safe_upstream = _restore_failed_case_fields_in_upstream(
+                    new_upstream, resp_meta, failed_for_book
+                )
+                await self.db.update_book_upstream_raw_json(book_id, json.dumps(safe_upstream))
+            else:
+                await self.db.update_book_upstream_raw_json(book_id, json.dumps(new_upstream))
+
         return written, errors
 
     async def apply_all_rules(self, writeback: bool = False, token: Optional[str] = None) -> Dict[str, Any]:
@@ -2467,6 +2626,7 @@ class MetadataRuleService:
                     if new_s_raw_str != (s_raw_str or "") or s_age != row_series_age:
                         series_updates.append((new_s_raw_str, s_age, sid))
 
+                norm_active = has_active_taxonomy_normalization(case_modes, merge_case_dups)
                 if flushed_book_chunks or book_updates or series_updates:
                     self.status["current_book"] = "Saving updated metadata & rebuilding taxonomy tables..."
                     await self.db.apply_book_rule_updates(book_updates, series_updates)
@@ -2475,6 +2635,8 @@ class MetadataRuleService:
                         f"({modified_count} rule-modified, {updated_books_count} book rows & {len(series_updates)} series rows updated)"
                     )
                 else:
+                    if norm_active:
+                        await self.db.rebuild_taxonomy_tables(from_books_raw=True)
                     self._log(f"Catalog already up to date across {total_books} books (0 local DB updates needed)")
 
                 written = 0
@@ -2487,6 +2649,21 @@ class MetadataRuleService:
                     )
                 elif writeback:
                     self._log("No books required upstream Grimmory writeback.")
+
+                if writeback and norm_active:
+                    self.status["current_book"] = "Reconciling live Grimmory taxonomy casing..."
+                    cons_ok, cons_errs = await self._reconcile_grimmory_facet_casing(
+                        case_modes=case_modes,
+                        merge_case_dups=merge_case_dups,
+                        token=token,
+                    )
+                    if cons_errs:
+                        errors += cons_errs
+                        self.status["error_count"] = errors
+                    if cons_ok or cons_errs:
+                        self._log(
+                            f"Grimmory facet casing reconciliation complete: {cons_ok} consolidated, {cons_errs} failed"
+                        )
 
                 writeback_queue.clear()
                 series_aggs.clear()
