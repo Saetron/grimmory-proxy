@@ -51,6 +51,7 @@ CONFIG_FIELDS: List[str] = [
     "koakuma_api_key",
     "google_books_api_key",
     "mapping_library_providers",
+    "mapping_provider_field_modes",
     "mapping_auto_apply_manual_url",
     "mapping_writeback_enabled",
     "mapping_apply_rules",
@@ -121,6 +122,31 @@ def normalize_mapping_field_modes(raw: Any) -> Dict[str, str]:
     return merged
 
 
+def normalize_mapping_provider_field_modes(raw: Any) -> Dict[str, Dict[str, str]]:
+    """Sparse per-provider overrides of field modes: {provider: {field: mode}}."""
+    data = raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return {}
+    result: Dict[str, Dict[str, str]] = {}
+    if isinstance(data, dict):
+        for prov, modes in data.items():
+            if not isinstance(modes, dict):
+                continue
+            pk = str(prov).strip().lower()
+            clean = {}
+            for k, v in modes.items():
+                key = str(k).strip().lower()
+                val = str(v).strip().lower()
+                if key in DEFAULT_MAPPING_FIELD_MODES and val in VALID_FIELD_MODES:
+                    clean[key] = val
+            if pk and clean:
+                result[pk] = clean
+    return result
+
+
 def normalize_mapping_library_providers(raw: Any) -> Dict[str, List[str]]:
     result: Dict[str, List[str]] = {}
     data = raw
@@ -158,6 +184,8 @@ def _cast_setting_value(field_name: str, value: Any, current_val: Any) -> Any:
             return normalize_mapping_field_modes(value)
         if field_name == "mapping_library_providers":
             return normalize_mapping_library_providers(value)
+        if field_name == "mapping_provider_field_modes":
+            return normalize_mapping_provider_field_modes(value)
         if field_name == "metadata_taxonomy_case_modes":
             return normalize_taxonomy_case_modes(value)
         if isinstance(value, str):
@@ -322,6 +350,10 @@ class Settings(BaseSettings):
     mapping_library_providers: Dict[str, List[str]] = Field(
         default_factory=dict,
         description="Per-library default metadata search providers keyed by library ID",
+    )
+    mapping_provider_field_modes: Dict[str, Dict[str, str]] = Field(
+        default_factory=dict,
+        description="Per-provider overrides of field merge/overwrite modes: {provider: {field: mode}}; unset fields use the global defaults",
     )
     mapping_auto_apply_manual_url: bool = Field(
         default=True,

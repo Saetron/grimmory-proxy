@@ -1293,6 +1293,11 @@
       document.querySelectorAll(".pref-field-mode-select").forEach((sel) => {
         if (sel.dataset.field) fieldModes[sel.dataset.field] = sel.value;
       });
+      const provModes = {};
+      document.querySelectorAll(".pref-provider-mode-select").forEach((sel) => {
+        if (!sel.value || !sel.dataset.provider || !sel.dataset.field) return;
+        (provModes[sel.dataset.provider] ||= {})[sel.dataset.field] = sel.value;
+      });
       const libProviders = {};
       document.querySelectorAll(".pref-lib-provider-cb:checked").forEach((cb) => {
         const lid = cb.dataset.libraryId;
@@ -1308,6 +1313,7 @@
             mapping_writeback_enabled: Boolean(document.getElementById("pref-writeback")?.checked),
             mapping_apply_rules: Boolean(document.getElementById("pref-apply-rules")?.checked),
             mapping_field_modes: fieldModes,
+            mapping_provider_field_modes: provModes,
             mapping_library_providers: libProviders,
           },
         });

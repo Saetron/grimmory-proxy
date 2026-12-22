@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Missing Books ignored manual volume mappings**: per-book BookWalker volume/chapter mappings chosen in the manual search modal are now persisted (`book_provider_mappings` table) and used by `refresh_missing_books_for_series()` (including full refreshes), so oddly named books mapped by hand are no longer listed as missing.
 
 ### Added
+- **Per-Provider Overwrite Policies (`/mapping` and Settings tab)**: new `mapping_provider_field_modes` setting (`{provider: {field: mode}}`) lets every metadata provider override the global Fill / Merge / Overwrite / Ignore policy per field. Unset fields fall back to the global defaults. Enforced centrally in `merge_candidate_into_book_raw()` by the candidate's provider, configurable in a new provider×field grid in the mapping defaults panel.
 - **Koakuma Option in Manual Match Search Modal (`/mapping`)**:
   - Added **Koakuma (live)** as an opt-in (unchecked by default) source checkbox in `#manual-search-modal` for both books and series (`app/static/mapping.js`), keeping local DB searches instant while allowing users to query Koakuma live on demand.
   - Added a helpful warning in `MetadataMappingService.search_providers_direct()` when Koakuma is selected without `KOAKUMA_API_KEY` configured in Settings (`app/services/metadata_mapping.py`).

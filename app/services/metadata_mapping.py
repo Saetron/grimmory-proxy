@@ -11,6 +11,7 @@ from app.config import (
     VALID_FIELD_MODES,
     normalize_mapping_field_modes,
     normalize_mapping_library_providers,
+    normalize_mapping_provider_field_modes,
     settings,
 )
 from app.database import Database
@@ -168,8 +169,14 @@ def merge_candidate_into_book_raw(
 
     allowed_fields = set(selected_fields) if selected_fields is not None else None
     norm_modes: Dict[str, str] = {}
-    if isinstance(field_modes, dict):
-        for fk, fv in field_modes.items():
+    cand_provider = str((candidate or {}).get("provider") or "").strip().lower()
+    provider_overrides = normalize_mapping_provider_field_modes(
+        settings.mapping_provider_field_modes
+    ).get(cand_provider, {})
+    if isinstance(field_modes, dict) or provider_overrides:
+        merged_modes = dict(field_modes) if isinstance(field_modes, dict) else {}
+        merged_modes.update(provider_overrides)
+        for fk, fv in merged_modes.items():
             fks = str(fk).strip().lower()
             fvs = str(fv).strip().lower()
             if fks in MAPPING_FIELDS and fvs in VALID_FIELD_MODES:
@@ -723,6 +730,7 @@ class MetadataMappingService:
             "mapping_apply_rules": bool(settings.mapping_apply_rules),
             "mapping_field_modes": normalize_mapping_field_modes(settings.mapping_field_modes),
             "mapping_library_providers": normalize_mapping_library_providers(settings.mapping_library_providers),
+            "mapping_provider_field_modes": normalize_mapping_provider_field_modes(settings.mapping_provider_field_modes),
             "mangabaka_update_interval_hours": max(0, int(settings.mangabaka_update_interval_hours or 0)),
             "bookwalker_update_interval_hours": max(0, int(settings.bookwalker_update_interval_hours or 0)),
         }

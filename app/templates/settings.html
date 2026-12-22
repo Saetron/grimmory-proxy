@@ -369,6 +369,47 @@
           {% endfor %}
         </div>
 
+        {% set prov_modes_cfg = settings.mapping_provider_field_modes or {} %}
+        {% set prov_labels_pm = {'mangabaka': 'MangaBaka', 'jnovel': 'J-Novel Club', 'bookwalker': 'BOOK☆WALKER', 'mangapassion': 'Manga Passion', 'openlibrary': 'Open Library', 'googlebooks': 'Google Books', 'koakuma': 'Koakuma'} %}
+        <div style="margin-top: 1.15rem; padding-top: 1rem; border-top: 1px solid var(--color-border);">
+          <div style="font-size: 0.85rem; font-weight: 700; color: var(--color-text-strong); margin-bottom: 0.3rem;">Per-Provider Overwrite Policies</div>
+          <div style="font-size: 0.78rem; color: var(--color-text-muted); margin-bottom: 0.65rem;">
+            Override the field policies above for a specific provider. "Default" uses the global policy.
+          </div>
+          <div class="table-responsive" style="border: 1px solid var(--color-border); border-radius: var(--radius-md);">
+            <table class="data-table" style="width: 100%; border-collapse: collapse; font-size: 0.75rem;">
+              <thead>
+                <tr>
+                  <th style="text-align: left; padding: 0.4rem 0.5rem;">Provider</th>
+                  {% for field in ['authors', 'tags', 'genres', 'moods', 'publisher', 'language', 'description', 'age_rating', 'content_rating', 'published_date', 'isbn'] %}
+                    <th style="text-align: left; padding: 0.4rem;">{{ 'ISBN' if field == 'isbn' else (field | replace('_', ' ') | title) }}</th>
+                  {% endfor %}
+                </tr>
+              </thead>
+              <tbody>
+                {% for prov in all_providers %}
+                  {% set pm = prov_modes_cfg.get(prov) or {} %}
+                  <tr>
+                    <td style="padding: 0.35rem 0.5rem; border-top: 1px solid var(--color-border); font-weight: 600;">{{ prov_labels_pm.get(prov, prov) }}</td>
+                    {% for field in ['authors', 'tags', 'genres', 'moods', 'publisher', 'language', 'description', 'age_rating', 'content_rating', 'published_date', 'isbn'] %}
+                      {% set cm = pm.get(field, '') %}
+                      <td style="padding: 0.3rem; border-top: 1px solid var(--color-border);">
+                        <select class="form-control mapping-provider-mode-select" data-provider="{{ prov }}" data-field="{{ field }}" style="font-size: 0.72rem; padding: 0.2rem 0.3rem;">
+                          <option value="" {% if not cm %}selected{% endif %}>Default</option>
+                          {% if field in list_fields %}<option value="merge" {% if cm == 'merge' %}selected{% endif %}>Add / Merge</option>{% endif %}
+                          <option value="fill_missing" {% if cm == 'fill_missing' %}selected{% endif %}>Fill if empty</option>
+                          <option value="overwrite" {% if cm == 'overwrite' %}selected{% endif %}>Overwrite</option>
+                          <option value="ignore" {% if cm == 'ignore' %}selected{% endif %}>Ignore</option>
+                        </select>
+                      </td>
+                    {% endfor %}
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
         {% if libraries %}
           {% set lib_provs_cfg = settings.mapping_library_providers or {} %}
           {% set prov_labels = {'mangabaka': 'MangaBaka', 'jnovel': 'J-Novel Club', 'bookwalker': 'BOOK☆WALKER', 'mangapassion': 'Manga Passion', 'openlibrary': 'Open Library', 'googlebooks': 'Google Books', 'koakuma': 'Koakuma'} %}
@@ -630,6 +671,15 @@ async function saveSettings() {
       if (sel.dataset.field) fieldModes[sel.dataset.field] = sel.value;
     });
     payload.mapping_field_modes = fieldModes;
+  }
+  const provModeSelects = document.querySelectorAll(".mapping-provider-mode-select");
+  if (provModeSelects.length) {
+    const provModes = {};
+    provModeSelects.forEach((sel) => {
+      if (!sel.value || !sel.dataset.provider || !sel.dataset.field) return;
+      (provModes[sel.dataset.provider] ||= {})[sel.dataset.field] = sel.value;
+    });
+    payload.mapping_provider_field_modes = provModes;
   }
   const caseModeSelects = document.querySelectorAll(".meta-case-mode-select");
   if (caseModeSelects.length) {

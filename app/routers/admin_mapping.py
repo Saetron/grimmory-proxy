@@ -86,6 +86,7 @@ class MappingPreferencesRequest(BaseModel):
     mapping_apply_rules: Optional[bool] = None
     mapping_field_modes: Optional[Dict[str, str]] = None
     mapping_library_providers: Optional[Dict[str, List[str]]] = None
+    mapping_provider_field_modes: Optional[Dict[str, Dict[str, str]]] = None
     mangabaka_update_interval_hours: Optional[int] = None
     bookwalker_update_interval_hours: Optional[int] = None
 
@@ -213,6 +214,8 @@ def get_admin_mapping_router(
             updates["mapping_apply_rules"] = body.mapping_apply_rules
         if body.mapping_field_modes is not None:
             updates["mapping_field_modes"] = body.mapping_field_modes
+        if body.mapping_provider_field_modes is not None:
+            updates["mapping_provider_field_modes"] = body.mapping_provider_field_modes
         if body.mapping_library_providers is not None:
             updates["mapping_library_providers"] = body.mapping_library_providers
         if body.mangabaka_update_interval_hours is not None:
