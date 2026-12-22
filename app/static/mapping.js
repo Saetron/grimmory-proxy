@@ -67,6 +67,7 @@
     bwModalItem: null,
     bwModalWriteback: true,
     bwModalFromManualRow: null,
+    manualSearchCtx: null,
   };
 
   function el(tag, className, text) {
@@ -172,6 +173,32 @@
     if (progFill) progFill.style.width = `${Math.max(0, Math.min(100, Number(mb.progress_pct || 0)))}%`;
   }
 
+  function updateBookWalkerCard(bw) {
+    if (!bw) return;
+    const badge = document.getElementById("bw-db-status-badge");
+    if (badge) {
+      badge.textContent = bw.installed ? "Installed" : "Not Downloaded";
+      badge.className = `chip-pill ${bw.installed ? "chip-pill-success" : "chip-pill-danger"}`;
+    }
+    const ver = document.getElementById("bw-db-version");
+    if (ver) ver.textContent = bw.dump_date || "—";
+    const cnt = document.getElementById("bw-db-counts");
+    if (cnt) {
+      cnt.textContent = (bw.series_count || bw.products_count)
+        ? `${Number(bw.series_count || 0).toLocaleString()} / ${Number(bw.products_count || 0).toLocaleString()}`
+        : "—";
+    }
+    const pathEl = document.getElementById("bw-db-path");
+    if (pathEl && bw.db_path) pathEl.textContent = bw.db_path;
+
+    const progBox = document.getElementById("bw-db-progress-box");
+    const progMsg = document.getElementById("bw-db-progress-msg");
+    const progFill = document.getElementById("bw-db-progress-fill");
+    if (progBox) progBox.style.display = bw.is_downloading || bw.error_message ? "block" : "none";
+    if (progMsg) progMsg.textContent = bw.error_message ? `Error: ${bw.error_message}` : (bw.stage || "");
+    if (progFill) progFill.style.width = `${Math.max(0, Math.min(100, Number(bw.progress_pct || 0)))}%`;
+  }
+
   function updateWorkerCard(ws) {
     if (!ws) return;
     const badge = document.getElementById("worker-status-badge");
@@ -195,11 +222,13 @@
           const st = await apiJson("/admin/api/mapping/status");
           updateCounts(st.counts);
           updateMangaBakaCard(st.mangabaka_status);
+          updateBookWalkerCard(st.bookwalker_status);
           updateWorkerCard(st.worker_status);
           await loadQueue(false);
           const stillBusy = Boolean(
             (st.worker_status && st.worker_status.is_running) ||
-            (st.mangabaka_status && st.mangabaka_status.is_downloading)
+            (st.mangabaka_status && st.mangabaka_status.is_downloading) ||
+            (st.bookwalker_status && st.bookwalker_status.is_downloading)
           );
           if (!stillBusy) {
             ensurePolling(false);
@@ -857,6 +886,32 @@
       }
     });
 
+    document.getElementById("btn-bw-db-download")?.addEventListener("click", async () => {
+      try {
+        const res = await apiJson("/admin/api/mapping/bookwalker/download", { method: "POST", body: { force: false } });
+        updateBookWalkerCard(res.bookwalker_status);
+        showBanner(
+          res.status === "already_running"
+            ? "BOOK☆WALKER DB download is already running."
+            : "BOOK☆WALKER DB download started."
+        );
+        if (res.bookwalker_status?.is_downloading) ensurePolling(true);
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    });
+
+    document.getElementById("btn-bw-db-force")?.addEventListener("click", async () => {
+      try {
+        const res = await apiJson("/admin/api/mapping/bookwalker/download", { method: "POST", body: { force: true } });
+        updateBookWalkerCard(res.bookwalker_status);
+        showBanner("BOOK☆WALKER DB re-download started.");
+        ensurePolling(true);
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    });
+
     document.getElementById("btn-enqueue-items")?.addEventListener("click", async () => {
       const targetType = document.getElementById("map-target-type")?.value || "series";
       const libRaw = document.getElementById("map-library-select")?.value;
@@ -1086,6 +1141,35 @@
       closeBookWalkerSeriesModal();
       if (item) await applySeriesFallbackDirectly(item, wb);
     });
+    document.getElementById("bw-series-modal")?.addEventListener("click", (ev) => {
+      if (ev.target && ev.target.id === "bw-series-modal") closeBookWalkerSeriesModal();
+    });
+
+    document.getElementById("btn-ms-modal-close")?.addEventListener("click", closeManualSearchModal);
+    document.getElementById("btn-ms-modal-cancel")?.addEventListener("click", closeManualSearchModal);
+    document.getElementById("btn-ms-modal-search")?.addEventListener("click", () => runManualSearchModalQuery());
+    document.getElementById("ms-modal-query")?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        runManualSearchModalQuery();
+      }
+    });
+    document.getElementById("manual-search-modal")?.addEventListener("click", (ev) => {
+      if (ev.target && ev.target.id === "manual-search-modal") closeManualSearchModal();
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        const msModal = document.getElementById("manual-search-modal");
+        if (msModal && msModal.style.display !== "none") {
+          closeManualSearchModal();
+          return;
+        }
+        const bwModal = document.getElementById("bw-series-modal");
+        if (bwModal && bwModal.style.display !== "none") {
+          closeBookWalkerSeriesModal();
+        }
+      }
+    });
 
     document.getElementById("btn-approve-writeback")?.addEventListener("click", () => handleApprove(true));
     document.getElementById("btn-approve-local")?.addEventListener("click", () => handleApprove(false));
@@ -1268,6 +1352,252 @@
     }
   }
 
+  function closeManualSearchModal() {
+    const modal = document.getElementById("manual-search-modal");
+    if (modal) modal.style.display = "none";
+    state.manualSearchCtx = null;
+  }
+
+  function setManualSearchStatus(msg, variant = "info") {
+    const box = document.getElementById("ms-modal-status");
+    if (!box) return;
+    if (!msg) {
+      box.style.display = "none";
+      return;
+    }
+    box.textContent = msg;
+    box.className = variant === "danger"
+      ? "alert alert-danger"
+      : (variant === "success" ? "alert alert-success" : "alert");
+    box.style.display = "block";
+  }
+
+  async function openManualSearchModal(row, uiRefs) {
+    state.manualSearchCtx = { row, uiRefs };
+    const modal = document.getElementById("manual-search-modal");
+    const badge = document.getElementById("ms-modal-type-badge");
+    const titleEl = document.getElementById("ms-modal-title");
+    const subEl = document.getElementById("ms-modal-subtitle");
+    const queryInput = document.getElementById("ms-modal-query");
+    const provWrap = document.getElementById("ms-modal-providers");
+    const resultsEl = document.getElementById("ms-modal-results");
+    if (!modal || !queryInput || !provWrap || !resultsEl) return;
+
+    const isSeries = row.target_type === "series";
+    if (badge) badge.textContent = isSeries ? "SERIES" : "BOOK";
+    if (titleEl) titleEl.textContent = `Search — ${row.title || `#${row.target_id}`}`;
+    if (subEl) {
+      subEl.textContent = isSeries
+        ? "Search BOOK☆WALKER and MangaBaka local databases and select a series to match."
+        : "Search the BOOK☆WALKER local database for this volume or chapter.";
+    }
+
+    queryInput.value = row.title || row.series_name || "";
+    clearNode(provWrap);
+    provWrap.appendChild(el("span", null, "Sources:"));
+    const allowedProviders = isSeries ? ["bookwalker", "mangabaka"] : ["bookwalker"];
+    allowedProviders.forEach((pKey) => {
+      const lbl = document.createElement("label");
+      lbl.style.display = "inline-flex";
+      lbl.style.alignItems = "center";
+      lbl.style.gap = "0.3rem";
+      lbl.style.cursor = "pointer";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "ms-provider-cb";
+      cb.value = pKey;
+      cb.checked = true;
+      cb.addEventListener("change", () => runManualSearchModalQuery());
+      lbl.append(cb, el("span", null, PROVIDER_LABELS[pKey] || pKey));
+      provWrap.appendChild(lbl);
+    });
+
+    clearNode(resultsEl);
+    setManualSearchStatus("Searching...", "info");
+    modal.style.display = "flex";
+    queryInput.focus();
+    queryInput.select();
+    await runManualSearchModalQuery();
+  }
+
+  async function runManualSearchModalQuery() {
+    const ctx = state.manualSearchCtx;
+    if (!ctx) return;
+    const { row, uiRefs } = ctx;
+    const queryInput = document.getElementById("ms-modal-query");
+    const searchBtn = document.getElementById("btn-ms-modal-search");
+    const resultsEl = document.getElementById("ms-modal-results");
+    if (!queryInput || !resultsEl) return;
+
+    const query = queryInput.value.trim();
+    if (!query) {
+      setManualSearchStatus("Enter a title to search.", "danger");
+      clearNode(resultsEl);
+      return;
+    }
+
+    const selectedProvs = Array.from(document.querySelectorAll(".ms-provider-cb:checked")).map((cb) => cb.value);
+    if (!selectedProvs.length) {
+      setManualSearchStatus("Select at least one source to search.", "danger");
+      clearNode(resultsEl);
+      return;
+    }
+
+    if (searchBtn) searchBtn.disabled = true;
+    setManualSearchStatus("Searching...", "info");
+    clearNode(resultsEl);
+
+    try {
+      const data = await apiJson("/admin/api/mapping/manual-search", {
+        method: "POST",
+        body: {
+          target_type: row.target_type,
+          query,
+          volume_number: row.volume_number !== undefined ? row.volume_number : null,
+          providers: selectedProvs,
+          limit: 15,
+        },
+      });
+      if (state.manualSearchCtx !== ctx) return;
+
+      const results = Array.isArray(data.results) ? data.results : [];
+      const warnings = Array.isArray(data.warnings) ? data.warnings : [];
+
+      if (warnings.length) {
+        const prefix = results.length ? `Found ${results.length} result(s). ` : "";
+        setManualSearchStatus(`${prefix}${warnings.join(" • ")}`, results.length ? "info" : "danger");
+      } else if (results.length) {
+        setManualSearchStatus(`Found ${results.length} match${results.length === 1 ? "" : "es"}.`, "success");
+      } else {
+        setManualSearchStatus("No matches found. Try shortening or simplifying the title.", "info");
+      }
+
+      if (!results.length) {
+        const empty = el("div", null, "No matching results returned.");
+        empty.style.padding = "1.5rem 0.75rem";
+        empty.style.textAlign = "center";
+        empty.style.color = "var(--color-text-muted)";
+        empty.style.fontSize = "0.84rem";
+        resultsEl.appendChild(empty);
+        return;
+      }
+
+      results.forEach((cand) => {
+        const card = el("div", "manual-search-card");
+
+        const header = el("div", "manual-search-card-header");
+        const left = el("div");
+        left.style.display = "flex";
+        left.style.flexDirection = "column";
+        left.style.gap = "0.25rem";
+        left.style.minWidth = "0";
+
+        const badgeRow = el("div");
+        badgeRow.style.display = "flex";
+        badgeRow.style.gap = "0.35rem";
+        badgeRow.style.flexWrap = "wrap";
+        badgeRow.style.alignItems = "center";
+
+        badgeRow.appendChild(el("span", "chip-pill chip-pill-primary", PROVIDER_LABELS[cand.provider] || cand.provider));
+
+        const itemKind = cand.extra?.item_kind;
+        if (itemKind === "volume") {
+          badgeRow.appendChild(el("span", "chip-pill", "Vol"));
+        } else if (itemKind === "chapter") {
+          badgeRow.appendChild(el("span", "chip-pill", "Ch"));
+        } else if (cand.match_type === "series") {
+          badgeRow.appendChild(el("span", "chip-pill", "Series"));
+        }
+
+        if (cand.confidence) {
+          badgeRow.appendChild(el("span", "chip-pill", `${Math.round(cand.confidence * 100)}%`));
+        }
+        if (cand.extra?.volume_count) {
+          badgeRow.appendChild(el("span", "chip-pill", `${cand.extra.volume_count} vol(s)`));
+        }
+        if (cand.extra?.chapter_count) {
+          badgeRow.appendChild(el("span", "chip-pill", `${cand.extra.chapter_count} ch(s)`));
+        }
+
+        const titleEl = el("div", null, cand.title || cand.external_id || "Untitled");
+        titleEl.style.fontWeight = "700";
+        titleEl.style.fontSize = "0.9rem";
+        titleEl.style.color = "var(--color-text-strong)";
+        titleEl.style.wordBreak = "break-word";
+        left.append(badgeRow, titleEl);
+
+        if (cand.series_name && cand.match_type !== "series" && cand.series_name !== cand.title) {
+          const serLine = el("div", null, `Series: ${cand.series_name}`);
+          serLine.style.fontSize = "0.75rem";
+          serLine.style.color = "var(--color-text-muted)";
+          left.appendChild(serLine);
+        }
+
+        const actions = el("div");
+        actions.style.display = "flex";
+        actions.style.gap = "0.4rem";
+        actions.style.flexShrink = "0";
+        actions.style.alignItems = "flex-start";
+
+        const selectBtn = el("button", "btn btn-primary btn-sm", "Select & Match");
+        selectBtn.type = "button";
+        selectBtn.addEventListener("click", async () => {
+          const chosenUrl = cand.url;
+          closeManualSearchModal();
+          if (uiRefs.input) uiRefs.input.value = chosenUrl;
+          await submitManualMatch(row, chosenUrl, uiRefs);
+        });
+        actions.appendChild(selectBtn);
+
+        const safeHref = toSafeHttpUrl(cand.url);
+        if (safeHref) {
+          const openLink = el("a", "btn btn-ghost btn-sm", "Open");
+          openLink.href = safeHref;
+          openLink.target = "_blank";
+          openLink.rel = "noopener noreferrer";
+          actions.appendChild(openLink);
+        }
+
+        header.append(left, actions);
+        card.appendChild(header);
+
+        const metaParts = [];
+        if (Array.isArray(cand.authors) && cand.authors.length) metaParts.push(cand.authors.join(", "));
+        if (cand.publisher) metaParts.push(cand.publisher);
+        if (cand.published_date) metaParts.push(cand.published_date);
+        if (cand.isbn) metaParts.push(`ISBN ${cand.isbn}`);
+        if (metaParts.length) {
+          card.appendChild(el("div", "manual-search-card-meta", metaParts.join(" • ")));
+        }
+
+        const chipItems = []
+          .concat(Array.isArray(cand.genres) ? cand.genres : [])
+          .concat(Array.isArray(cand.tags) ? cand.tags.slice(0, 6) : []);
+        if (chipItems.length) {
+          const chipsWrap = el("div");
+          chipsWrap.style.display = "flex";
+          chipsWrap.style.gap = "0.3rem";
+          chipsWrap.style.flexWrap = "wrap";
+          chipsWrap.style.marginTop = "0.4rem";
+          chipItems.forEach((lbl) => chipsWrap.appendChild(el("span", "chip-pill", lbl)));
+          card.appendChild(chipsWrap);
+        }
+
+        if (cand.description) {
+          const rawDesc = String(cand.description).replace(/\s+/g, " ").trim();
+          const snippet = rawDesc.length > 260 ? `${rawDesc.slice(0, 260)}…` : rawDesc;
+          card.appendChild(el("div", "manual-search-card-desc", snippet));
+        }
+
+        resultsEl.appendChild(card);
+      });
+    } catch (err) {
+      setManualSearchStatus(`Search failed: ${err.message}`, "danger");
+    } finally {
+      if (searchBtn) searchBtn.disabled = false;
+    }
+  }
+
   function renderManualRowStatus(row, statusWrap) {
     clearNode(statusWrap);
     const st = row.queue_status;
@@ -1433,7 +1763,13 @@
         const fetchBtn = el("button", "btn btn-primary btn-sm", "Fetch");
         fetchBtn.type = "button";
 
-        inputRow.append(input, fetchBtn);
+        const searchBtn = el("button", "btn btn-secondary btn-sm", "Search");
+        searchBtn.type = "button";
+        searchBtn.title = row.target_type === "series"
+          ? "Search BOOK☆WALKER and MangaBaka"
+          : "Search BOOK☆WALKER";
+
+        inputRow.append(input, fetchBtn, searchBtn);
         tdDrop.appendChild(inputRow);
 
         // Col 4: Status & Actions
@@ -1446,6 +1782,7 @@
         const uiRefs = { input, fetchBtn, statusWrap: tdStatus };
 
         fetchBtn.addEventListener("click", () => submitManualMatch(row, input.value, uiRefs));
+        searchBtn.addEventListener("click", () => openManualSearchModal(row, uiRefs));
         input.addEventListener("keydown", (ev) => {
           if (ev.key === "Enter") {
             ev.preventDefault();
@@ -1542,12 +1879,14 @@
   document.addEventListener("DOMContentLoaded", async () => {
     updateCounts(initialState.counts);
     updateMangaBakaCard(initialState.mangabaka_status);
+    updateBookWalkerCard(initialState.bookwalker_status);
     updateWorkerCard(initialState.worker_status);
     bindEvents();
 
     const busy = Boolean(
       initialState.worker_status?.is_running ||
-      initialState.mangabaka_status?.is_downloading
+      initialState.mangabaka_status?.is_downloading ||
+      initialState.bookwalker_status?.is_downloading
     );
     if (busy) ensurePolling(true);
     await loadQueue(false);

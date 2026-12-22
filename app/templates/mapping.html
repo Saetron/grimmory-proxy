@@ -27,8 +27,8 @@
   <!-- Notification Banner -->
   <div id="mapping-banner" class="alert" style="display: none; margin-bottom: 1rem;"></div>
 
-  <!-- Top Cards: MangaBaka Local DB & Queue Builder / Worker -->
-  <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 1rem; margin-bottom: 1.25rem;">
+  <!-- Top Cards: Local Databases (MangaBaka & BOOK☆WALKER) -->
+  <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 1rem; margin-bottom: 1rem;">
     <!-- MangaBaka Local Dump Card -->
     <div class="panel-card" style="margin-bottom: 0;">
       <div class="panel-header" style="margin-bottom: 0.75rem;">
@@ -73,8 +73,60 @@
       </div>
     </div>
 
-    <!-- Queue Builder & Fetch Worker Card -->
+    <!-- BOOK☆WALKER Local Dump Card -->
+    {% set bw_st = bookwalker_status or {} %}
     <div class="panel-card" style="margin-bottom: 0;">
+      <div class="panel-header" style="margin-bottom: 0.75rem;">
+        <div>
+          <div class="panel-title">BOOK☆WALKER Local Database</div>
+          <div style="font-size: 0.78rem; color: var(--color-text-muted); margin-top: 0.15rem;">
+            Daily SQLite dump (<code>bkwk-db.sqlite.zst</code>) for zero-HTTPS lookups &amp; instant search
+          </div>
+        </div>
+        <span id="bw-db-status-badge" class="chip-pill {{ 'chip-pill-success' if bw_st.installed else 'chip-pill-danger' }}">
+          {{ 'Installed' if bw_st.installed else 'Not Downloaded' }}
+        </span>
+      </div>
+
+      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem 1rem; font-size: 0.82rem; margin-bottom: 0.85rem;">
+        <div>
+          <span style="color: var(--color-text-muted);">Dump Date:</span>
+          <strong id="bw-db-version" style="color: var(--color-text-strong); margin-left: 0.3rem;">{{ bw_st.dump_date or '—' }}</strong>
+        </div>
+        <div>
+          <span style="color: var(--color-text-muted);">Series / Items:</span>
+          <strong id="bw-db-counts" style="color: var(--color-text-strong); margin-left: 0.3rem;">
+            {%- if bw_st.series_count or bw_st.products_count -%}
+              {{ '{:,}'.format(bw_st.series_count or 0) }} / {{ '{:,}'.format(bw_st.products_count or 0) }}
+            {%- else -%}
+              —
+            {%- endif -%}
+          </strong>
+        </div>
+        <div style="grid-column: 1 / -1; word-break: break-all;">
+          <span style="color: var(--color-text-muted);">DB Path:</span>
+          <code id="bw-db-path" style="font-size: 0.76rem; margin-left: 0.3rem;">{{ bw_st.db_path or '' }}</code>
+        </div>
+      </div>
+
+      <div id="bw-db-progress-box" style="display: {{ 'block' if bw_st.is_downloading else 'none' }}; margin-bottom: 0.75rem;">
+        <div style="font-size: 0.78rem; color: var(--color-text-secondary); margin-bottom: 0.25rem;" id="bw-db-progress-msg">
+          {{ bw_st.stage or 'idle' }}
+        </div>
+        <div class="metric-bar-track">
+          <div id="bw-db-progress-fill" class="metric-bar-fill" style="width: {{ bw_st.progress_pct or 0 }}%;"></div>
+        </div>
+      </div>
+
+      <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;">
+        <button type="button" id="btn-bw-db-download" class="btn btn-primary btn-sm">Download / Check Update</button>
+        <button type="button" id="btn-bw-db-force" class="btn btn-secondary btn-sm">Force Re-download</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Queue Builder & Fetch Worker Card -->
+  <div class="panel-card" style="margin-bottom: 1.25rem;">
       <div class="panel-header" style="margin-bottom: 0.75rem;">
         <div>
           <div class="panel-title">Queue Builder &amp; Fetch Worker</div>
@@ -140,7 +192,6 @@
         <button type="button" id="btn-worker-stop" class="btn btn-secondary btn-sm">Stop Worker</button>
         <button type="button" id="btn-clear-finished" class="btn btn-ghost btn-sm" title="Clear applied and rejected queue items">Clear Finished</button>
       </div>
-    </div>
   </div>
 
   <!-- Default Merge / Overwrite Policies -->
@@ -370,7 +421,7 @@
         <div>
           <div class="panel-title">Manual Match Table</div>
           <div style="font-size: 0.78rem; color: var(--color-text-muted); margin-top: 0.15rem;">
-            Scroll through all books or series and drag-and-drop or paste a MangaBaka, J-Novel Club, BOOK☆WALKER, or Koakuma link onto any row to fetch metadata directly.
+            Scroll through all books or series, drag-and-drop or paste a provider link, or click <strong>Search</strong> to look up matches directly in BOOK☆WALKER (books) or BOOK☆WALKER &amp; MangaBaka (series).
           </div>
         </div>
         <span id="manual-total-label" class="chip-pill">0 items</span>
@@ -479,6 +530,39 @@
       </div>
     </div>
   </div>
+
+  <!-- Manual Match Search Modal -->
+  <div id="manual-search-modal" class="bw-modal-backdrop" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="ms-modal-title">
+    <div class="bw-modal-card panel-card" style="width: min(920px, 100%);">
+      <div class="panel-header" style="margin-bottom: 0.65rem;">
+        <div>
+          <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+            <span id="ms-modal-type-badge" class="chip-pill chip-pill-primary">BOOK</span>
+            <h3 id="ms-modal-title" class="panel-title" style="margin: 0;">Search Metadata</h3>
+          </div>
+          <p id="ms-modal-subtitle" style="font-size: 0.8rem; color: var(--color-text-muted); margin: 0.25rem 0 0 0;">
+            Search the local database and select a match to populate this row.
+          </p>
+        </div>
+        <button type="button" id="btn-ms-modal-close" class="btn btn-ghost btn-sm" aria-label="Close search modal">Close</button>
+      </div>
+
+      <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.6rem;">
+        <input type="text" id="ms-modal-query" class="form-control" style="flex: 1; min-width: 240px;" placeholder="Enter book or series title...">
+        <button type="button" id="btn-ms-modal-search" class="btn btn-primary btn-sm">Search</button>
+      </div>
+
+      <div id="ms-modal-providers" style="display: flex; gap: 0.85rem; flex-wrap: wrap; align-items: center; font-size: 0.8rem; margin-bottom: 0.7rem;"></div>
+
+      <div id="ms-modal-status" class="alert" style="display: none; margin-bottom: 0.7rem;"></div>
+
+      <div id="ms-modal-results" class="manual-search-results"></div>
+
+      <div style="display: flex; justify-content: flex-end; gap: 0.5rem; margin-top: 0.85rem; padding-top: 0.65rem; border-top: 1px solid var(--color-border);">
+        <button type="button" id="btn-ms-modal-cancel" class="btn btn-ghost btn-sm">Close</button>
+      </div>
+    </div>
+  </div>
 </div>
 {% endblock %}
 
@@ -487,6 +571,7 @@
 window.INITIAL_MAPPING_STATE = {
   counts: {{ counts | tojson }},
   mangabaka_status: {{ mangabaka_status | tojson }},
+  bookwalker_status: {{ bookwalker_status | tojson }},
   koakuma_status: {{ koakuma_status | tojson }},
   worker_status: {{ worker_status | tojson }},
   all_providers: {{ all_providers | tojson }},

@@ -7,7 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [1.14.6] - 2026-12-22
+
+### Added
+- **BOOK☆WALKER Daily SQLite Database Dump Integration (`bkwk-db.sqlite.zst`)**:
+  - Added `BookWalkerDumpManager` (`app/services/metadata_providers/bookwalker.py`) to download, ETag/`Last-Modified`-check, zstd-decompress, index, and atomically install `https://static.bookwalker.com/data/bkwk-db.sqlite.zst` locally (configured via `BOOKWALKER_DB_PATH`, default `./data/bkwk-db.sqlite`, editable in `/settings#mapping-providers-settings`).
+  - Added `zstandard>=0.23.0` to `requirements.txt` for Python 3.12 Docker decompression with Python 3.14 stdlib `compression.zstd` fallback.
+  - Updated `BookWalkerProvider` to perform `search()`, `fetch_by_url()`, and `fetch_series_entries()` directly against the local SQLite dump with zero HTTPS requests when installed (filtering audiobooks, add-ons, and BISAC namespace-4 tags; mapping namespace-1 genres, namespace-2 tags, namespace-3 `adult` to `content_rating="ADULT"`, primary non-translator contributors, combined short + long descriptions, and valid ISBN-13/ISBN-10 values), falling back gracefully to live HTTP when the local DB is absent or an entry is missing.
+  - Added `POST /admin/api/mapping/bookwalker/download`, exposed `bookwalker_status` in `/mapping` and `GET /admin/api/mapping/status`, and added a **BOOK☆WALKER Local Database** status/download card next to MangaBaka on `/mapping`.
+- **Manual Match Table Search Modal (`/mapping`)**:
+  - Added `POST /admin/api/mapping/manual-search` (`MetadataMappingService.search_providers_direct()`) searching BOOK☆WALKER for books and BOOK☆WALKER + MangaBaka for series.
+  - Added a **Search** button on every row of the Manual Match Table and the `#manual-search-modal` dialog (`app/templates/mapping.html`, `app/static/mapping.js`, `app/static/style.css`) with pre-filled title search, source toggles, confidence/kind/ISBN/tag badges, safe external links, and one-click **Select & Match** integration (automatically opening `#bw-series-modal` when selecting a BOOK☆WALKER series).
 
 ### Performance
 - **Python Memory & Allocator Optimization**:
@@ -600,6 +610,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+[1.14.6]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.6
 [1.14.5]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.5
 [1.14.4]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.4
 [1.14.3]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.3

@@ -20,6 +20,18 @@ class MangaBakaDownloadRequest(BaseModel):
     force: bool = False
 
 
+class BookWalkerDownloadRequest(BaseModel):
+    force: bool = False
+
+
+class CatalogManualSearchRequest(BaseModel):
+    target_type: Literal["book", "series"] = "book"
+    query: str
+    volume_number: Optional[float] = None
+    providers: Optional[List[str]] = None
+    limit: int = Field(default=15, ge=1, le=30)
+
+
 class EnqueueMappingRequest(BaseModel):
     target_type: Literal["series", "book"] = "series"
     library_id: Optional[int] = None
@@ -121,6 +133,7 @@ def get_admin_mapping_router(
                 "libraries": libraries,
                 "counts": counts,
                 "mangabaka_status": mapping_service.mangabaka_manager.get_status(),
+                "bookwalker_status": mapping_service.bookwalker_manager.get_status(),
                 "koakuma_status": mapping_service.get_koakuma_status(),
                 "worker_status": mapping_service.get_worker_status(),
                 "all_providers": list(ALL_PROVIDERS),
@@ -137,6 +150,7 @@ def get_admin_mapping_router(
         return {
             "counts": counts,
             "mangabaka_status": mapping_service.mangabaka_manager.get_status(),
+            "bookwalker_status": mapping_service.bookwalker_manager.get_status(),
             "koakuma_status": mapping_service.get_koakuma_status(),
             "worker_status": mapping_service.get_worker_status(),
             "all_providers": list(ALL_PROVIDERS),
@@ -175,6 +189,19 @@ def get_admin_mapping_router(
         return {
             **result,
             "mangabaka_status": mapping_service.mangabaka_manager.get_status(),
+        }
+
+    @router.post("/admin/api/mapping/bookwalker/download")
+    async def download_bookwalker_dump(
+        request: Request,
+        body: Optional[BookWalkerDownloadRequest] = None,
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        force = body.force if body else False
+        result = mapping_service.bookwalker_manager.start_download(force=force)
+        return {
+            **result,
+            "bookwalker_status": mapping_service.bookwalker_manager.get_status(),
         }
 
     @router.post("/admin/api/mapping/enqueue")
@@ -419,6 +446,23 @@ def get_admin_mapping_router(
             "size": size,
             "has_more": (page + 1) * size < total,
         }
+
+    @router.post("/admin/api/mapping/manual-search")
+    async def manual_search_providers(
+        request: Request,
+        body: CatalogManualSearchRequest,
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        try:
+            return await mapping_service.search_providers_direct(
+                query=body.query,
+                target_type=body.target_type,
+                volume_number=body.volume_number,
+                providers=body.providers,
+                limit=body.limit,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/admin/api/mapping/manual-match")
     async def manual_match_mapping_item(

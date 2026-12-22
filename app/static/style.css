@@ -1025,3 +1025,47 @@ code {
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
 }
 
+/* Manual Match Search Modal Results */
+.manual-search-results {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  max-height: 54vh;
+  overflow-y: auto;
+  padding-right: 0.2rem;
+}
+
+.manual-search-card {
+  padding: 0.75rem 0.9rem;
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--color-border);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.manual-search-card:hover {
+  border-color: var(--color-primary);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.manual-search-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.manual-search-card-meta {
+  font-size: 0.78rem;
+  color: var(--color-text-secondary);
+  margin-top: 0.4rem;
+}
+
+.manual-search-card-desc {
+  font-size: 0.78rem;
+  color: var(--color-text-muted);
+  margin-top: 0.4rem;
+  line-height: 1.4;
+}
+

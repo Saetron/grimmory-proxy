@@ -14,7 +14,7 @@ from app.main import app, db as app_db, metadata_mapping_service
 from app.models.internal import UserSession
 from app.services.auth import AuthService
 from app.services.mapper import extract_language
-from app.services.metadata_providers.bookwalker import BookWalkerProvider
+from app.services.metadata_providers.bookwalker import BookWalkerDumpManager, BookWalkerProvider
 from app.services.metadata_providers.jnovel import JNovelClubProvider
 from app.services.metadata_providers.mangabaka import MangaBakaDumpManager, MangaBakaProvider
 from app.services.metadata_rules import (
@@ -1906,3 +1906,496 @@ async def test_bookwalker_series_genres_merge_and_review_br_formatting(tmp_path,
                 await wdb.execute("DELETE FROM series WHERE id = '970-epub'")
                 await wdb.execute("DELETE FROM libraries WHERE id = 97")
                 await wdb.commit()
+
+
+def _create_mock_bookwalker_db(db_path: Path) -> None:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE export_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE publishers (id TEXT PRIMARY KEY, display_name TEXT NOT NULL, aliases TEXT NOT NULL, country TEXT NOT NULL);
+            CREATE TABLE labels (id TEXT PRIMARY KEY, publisher_id TEXT NOT NULL, geoblock_id TEXT, name TEXT NOT NULL, aliases TEXT NOT NULL);
+            CREATE TABLE series (
+                id TEXT PRIMARY KEY,
+                type INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                alt_titles TEXT NOT NULL,
+                subtitle TEXT NOT NULL,
+                display_title TEXT NOT NULL,
+                display_title_short TEXT NOT NULL,
+                description TEXT NOT NULL,
+                description_short TEXT NOT NULL,
+                image_id TEXT,
+                listed_at TEXT
+            );
+            CREATE TABLE products (
+                id TEXT PRIMARY KEY,
+                content_id TEXT NOT NULL,
+                series_id TEXT NOT NULL,
+                parent_content_id TEXT,
+                level INTEGER NOT NULL,
+                content_type INTEGER NOT NULL,
+                product_type INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                alt_titles TEXT NOT NULL,
+                subtitle TEXT NOT NULL,
+                display_title TEXT NOT NULL,
+                display_title_short TEXT NOT NULL,
+                description TEXT NOT NULL,
+                description_short TEXT NOT NULL,
+                image_id TEXT,
+                display_order REAL,
+                listed_at TEXT,
+                label_id TEXT,
+                geoblock_id TEXT,
+                display_name TEXT,
+                copyright TEXT,
+                on_presale_at TEXT,
+                on_sale_at TEXT,
+                off_sale_at TEXT,
+                add_on INTEGER DEFAULT 0,
+                add_on_campaign_only INTEGER DEFAULT 0
+            );
+            CREATE TABLE tags (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                slug TEXT NOT NULL,
+                description TEXT NOT NULL,
+                namespace INTEGER NOT NULL,
+                priority INTEGER NOT NULL
+            );
+            CREATE TABLE series_tags (series_id TEXT NOT NULL, tag_id TEXT NOT NULL, PRIMARY KEY (series_id, tag_id));
+            CREATE TABLE product_tags (product_id TEXT NOT NULL, tag_id TEXT NOT NULL, PRIMARY KEY (product_id, tag_id));
+            CREATE TABLE contributors (id TEXT PRIMARY KEY, name TEXT NOT NULL, name_alt TEXT NOT NULL);
+            CREATE TABLE product_contributors (
+                product_id TEXT NOT NULL,
+                contributor_id TEXT NOT NULL,
+                role INTEGER NOT NULL,
+                name_override TEXT,
+                PRIMARY KEY (product_id, contributor_id, role)
+            );
+            CREATE TABLE product_external_ids (
+                id TEXT PRIMARY KEY,
+                product_id TEXT NOT NULL,
+                source TEXT NOT NULL,
+                type INTEGER NOT NULL,
+                external_id TEXT NOT NULL,
+                external_id_original TEXT NOT NULL
+            );
+            """
+        )
+
+        conn.execute("INSERT INTO export_metadata VALUES ('schema_version', '4')")
+        conn.execute("INSERT INTO export_metadata VALUES ('generated_at', '2026-12-22T00:00:00.101Z')")
+        conn.executemany(
+            "INSERT INTO publishers VALUES (?, ?, '[]', 'XX')",
+            [
+                ("PUB_JNC", "J-Novel Club"),
+                ("PUB_YEN", "Yen Press"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO labels VALUES (?, ?, NULL, ?, '[]')",
+            [
+                ("LAB_JNC", "PUB_JNC", "J-Novel Club"),
+                ("LAB_YEN", "PUB_YEN", "Yen On"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO tags VALUES (?, ?, '', '', ?, 0)",
+            [
+                ("T_FAN", "Fantasy", 1),
+                ("T_ACT", "Action", 1),
+                ("T_COM", "Comedy", 1),
+                ("T_ISEKAI", "Isekai", 2),
+                ("T_REINC", "Reincarnation", 2),
+                ("T_ADULT", "adult", 3),
+                ("T_SAFE", "safe", 3),
+                ("T_BISAC", "FIC009000", 4),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO contributors VALUES (?, ?, '')",
+            [
+                ("C_UMI", "Umikaze Minamino"),
+                ("C_KAD", "Kaduho"),
+                ("C_TRANS", "Sample Translator"),
+                ("C_TORU", "Toru Toba"),
+                ("C_ADULT_AUTH", "Night Author"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO series VALUES (?, ?, ?, ?, '', ?, '', ?, ?, NULL, '2025-01-01T00:00:00Z')",
+            [
+                (
+                    "CNT_30TVF0GJSM1G",
+                    2,
+                    "Nia Liston: The Merciless Maiden",
+                    '["Kyoran Reijo Nia Liston"]',
+                    "Nia Liston: The Merciless Maiden",
+                    "A great hero lies undefeated on her deathbed.",
+                    "Most people dream of a peaceful end, but not Nia Liston.",
+                ),
+                (
+                    "CNT_39TN8NRB18M0",
+                    1,
+                    "The Genius Prince's Guide to Raising a Nation Out of Debt",
+                    '[]',
+                    "The Genius Prince's Guide to Raising a Nation Out of Debt",
+                    "Wein, a young prince, leads a weak kingdom.",
+                    "The tale of running a weak government and full of unexpected surprises!",
+                ),
+                (
+                    "CNT_AUDIO123",
+                    4,
+                    "Nia Liston Audiobook",
+                    '[]',
+                    "Nia Liston Audiobook",
+                    "Audiobook edition should be excluded.",
+                    "",
+                ),
+                (
+                    "CNT_ADULT123",
+                    1,
+                    "Midnight Tales",
+                    '[]',
+                    "Midnight Tales",
+                    "Mature anthology.",
+                    "",
+                ),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO series_tags VALUES (?, ?)",
+            [
+                ("CNT_30TVF0GJSM1G", "T_FAN"),
+                ("CNT_30TVF0GJSM1G", "T_ACT"),
+                ("CNT_30TVF0GJSM1G", "T_ISEKAI"),
+                ("CNT_30TVF0GJSM1G", "T_SAFE"),
+                ("CNT_30TVF0GJSM1G", "T_BISAC"),
+                ("CNT_39TN8NRB18M0", "T_COM"),
+                ("CNT_ADULT123", "T_ADULT"),
+            ],
+        )
+        conn.executemany(
+            """
+            INSERT INTO products VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, '[]', '', ?, '', ?, ?, NULL, ?, '2025-01-01T00:00:00Z',
+                ?, NULL, ?, '', NULL, ?, NULL, 0, 0
+            )
+            """,
+            [
+                (
+                    "PRD_NIA_1", "CNT_23D2B0KW0X50", "CNT_30TVF0GJSM1G", "CNT_30TVF0GJSM1G",
+                    2, 2, 1, "Volume 1", "Nia Liston: The Merciless Maiden Volume 1",
+                    "Volume 1 full synopsis.", "Volume 1 short teaser.", 1.0,
+                    "LAB_JNC", "Nia Liston Volume 1", "2023-06-15T00:00:00.000Z",
+                ),
+                (
+                    "PRD_NIA_2", "CNT_NIAVOL0002", "CNT_30TVF0GJSM1G", "CNT_30TVF0GJSM1G",
+                    2, 2, 1, "Volume 2", "Nia Liston: The Merciless Maiden Volume 2",
+                    "Volume 2 full synopsis.", "", 2.0,
+                    "LAB_JNC", "Nia Liston Volume 2", "2023-10-15T00:00:00.000Z",
+                ),
+                (
+                    "PRD_GP_CH1", "CNT_01KZMSPPP4BG", "CNT_39TN8NRB18M0", "CNT_39TN8NRB18M0",
+                    3, 1, 1, "Chapter 1", "The Genius Prince's Guide to Raising a Nation Out of Debt #001",
+                    "Wein, a young prince, is in charge of politics.",
+                    "The tale of running a weak government and full of unexpected surprises!",
+                    1.0, "LAB_YEN", "Genius Prince Ch 1", "2024-01-05T08:00:00.000Z",
+                ),
+                (
+                    "PRD_AUDIO_1", "CNT_AUDIOVOL01", "CNT_AUDIO123", "CNT_AUDIO123",
+                    2, 4, 2, "Audiobook 1", "Nia Liston Audiobook Vol 1",
+                    "Should never be returned.", "", 1.0,
+                    "LAB_JNC", "Nia Liston Audiobook", "2024-02-01T00:00:00.000Z",
+                ),
+                (
+                    "PRD_ADULT_1", "CNT_ADULTVOL01", "CNT_ADULT123", "CNT_ADULT123",
+                    2, 1, 1, "Volume 1", "Midnight Tales Volume 1",
+                    "Adult content.", "", 1.0,
+                    "LAB_YEN", "Midnight Tales Vol 1", "2024-03-01T00:00:00.000Z",
+                ),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO product_tags VALUES (?, ?)",
+            [
+                ("PRD_NIA_1", "T_REINC"),
+                ("PRD_NIA_1", "T_BISAC"),
+                ("PRD_ADULT_1", "T_ADULT"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO product_contributors VALUES (?, ?, ?, ?)",
+            [
+                ("PRD_NIA_1", "C_TRANS", 0, None),
+                ("PRD_NIA_1", "C_UMI", 1, None),
+                ("PRD_NIA_1", "C_KAD", 2, ""),
+                ("PRD_GP_CH1", "C_TORU", 1, None),
+                ("PRD_ADULT_1", "C_ADULT_AUTH", 1, None),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO product_external_ids VALUES (?, ?, 'product', ?, ?, '')",
+            [
+                ("E_NONISBN", "PRD_NIA_1", 2, "bwg_migration.12345"),
+                ("E_STORE", "PRD_NIA_1", 3, "6810000004033"),  # Non-978/979 store id must be ignored
+                ("E_ISBN13", "PRD_NIA_1", 3, "9781718399013"),
+                ("E_ISBN7", "PRD_GP_CH1", 7, "9781975385163"),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _compress_zst_bytes(raw_bytes: bytes) -> bytes:
+    try:
+        import zstandard
+
+        return zstandard.ZstdCompressor().compress(raw_bytes)
+    except ImportError:
+        from compression import zstd
+
+        return zstd.compress(raw_bytes)
+
+
+@pytest.mark.asyncio
+async def test_bookwalker_dump_manager_download_extract_and_etag_skip(tmp_path, monkeypatch):
+    src_sqlite = tmp_path / "src_bkwk.sqlite"
+    _create_mock_bookwalker_db(src_sqlite)
+    zst_payload = _compress_zst_bytes(src_sqlite.read_bytes())
+
+    state = {"etag": '"etag-v1"', "get_calls": 0, "head_calls": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            state["head_calls"] += 1
+            return httpx.Response(200, headers={"etag": state["etag"], "last-modified": "Tue, 22 Dec 2026 00:01:14 GMT"})
+        if request.method == "GET":
+            state["get_calls"] += 1
+            return httpx.Response(
+                200,
+                content=zst_payload,
+                headers={
+                    "etag": state["etag"],
+                    "last-modified": "Tue, 22 Dec 2026 00:01:14 GMT",
+                    "content-length": str(len(zst_payload)),
+                },
+            )
+        return httpx.Response(405)
+
+    transport = httpx.MockTransport(_handler)
+    real_async_client = httpx.AsyncClient
+
+    def _patched_client(*args, **kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr("app.services.metadata_providers.bookwalker.httpx.AsyncClient", _patched_client)
+
+    target_db = tmp_path / "bkwk-db.sqlite"
+    mgr = BookWalkerDumpManager(db_path=str(target_db), dump_url="https://static.bookwalker.com/data/bkwk-db.sqlite.zst")
+
+    st1 = await mgr.download_and_install(force=False)
+    assert st1["installed"] is True
+    assert st1["stage"] == "ready"
+    assert st1["dump_date"] == "2026-12-22"
+    assert st1["series_count"] == 4
+    assert st1["products_count"] == 5
+    assert st1["etag"] == '"etag-v1"'
+    assert state["get_calls"] == 1
+
+    # Verify indexes were created
+    conn = sqlite3.connect(str(target_db))
+    try:
+        idxs = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+        assert "idx_bw_series_title_nocase" in idxs
+        assert "idx_bw_products_display_title_nocase" in idxs
+    finally:
+        conn.close()
+
+    # Second run with matching ETag must skip GET download
+    st2 = await mgr.download_and_install(force=False)
+    assert st2["stage"] == "ready"
+    assert state["head_calls"] == 1
+    assert state["get_calls"] == 1
+
+    # force=True must re-download even with identical ETag
+    st3 = await mgr.download_and_install(force=True)
+    assert st3["stage"] == "ready"
+    assert state["get_calls"] == 2
+
+
+@pytest.mark.asyncio
+async def test_bookwalker_provider_local_sqlite_zero_http(tmp_path):
+    db_file = tmp_path / "bkwk-db.sqlite"
+    _create_mock_bookwalker_db(db_file)
+    mgr = BookWalkerDumpManager(db_path=str(db_file))
+
+    def _fail_http(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Unexpected HTTPS request when local BookWalker DB is installed: {request.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_fail_http)) as client:
+        prov = BookWalkerProvider(http_client=client, dump_manager=mgr)
+
+        # Series search excludes audiobook (type=4) and BISAC tags (namespace=4)
+        ser_hits = await prov.search("Nia Liston", target_type="series", limit=10)
+        assert len(ser_hits) == 1
+        nia_ser = ser_hits[0]
+        assert nia_ser.external_id == "30TVF0GJSM1G"
+        assert "Light Novel" in nia_ser.genres
+        assert "Fantasy" in nia_ser.genres
+        assert "Action" in nia_ser.genres
+        assert "Isekai" in nia_ser.tags
+        assert "FIC009000" not in nia_ser.tags
+        assert "safe" not in nia_ser.tags
+        assert nia_ser.publisher == "J-Novel Club"
+        assert "Umikaze Minamino" in nia_ser.authors
+        assert "Sample Translator" not in nia_ser.authors
+        assert nia_ser.extra["volume_count"] == 2
+        assert nia_ser.extra["source"] == "local_db"
+
+        # Book search boosts matching volume number and excludes audiobook
+        book_hits = await prov.search("Nia Liston", target_type="book", volume_number=2.0, limit=10)
+        assert len(book_hits) >= 2
+        assert book_hits[0].external_id == "NIAVOL0002"
+        assert all("audiobook" not in h.title.lower() for h in book_hits)
+
+        # Direct volume fetch preserves ISBN-13 (ignoring non-ISBN store IDs) and combines short + long description
+        vol_cand = await prov.fetch_by_url(
+            "https://bookwalker.com/volume/23D2B0KW0X50/nia-liston-the-merciless-maiden-volume-1",
+            target_type="book",
+        )
+        assert vol_cand is not None
+        assert vol_cand.isbn == "9781718399013"
+        assert vol_cand.description == "Volume 1 short teaser.\n\nVolume 1 full synopsis."
+        assert vol_cand.published_date == "2023-06-15"
+        assert "Reincarnation" in vol_cand.tags
+        assert "Isekai" in vol_cand.tags
+        assert "FIC009000" not in vol_cand.tags
+        assert "Umikaze Minamino" in vol_cand.authors
+        assert "Sample Translator" not in vol_cand.authors
+
+        # Direct chapter fetch combines short + long description & reads ISBN from type=7
+        ch_cand = await prov.fetch_by_url(
+            "https://bookwalker.com/chapter/01KZMSPPP4BG/the-genius-princes-guide-to-raising-a-nation-out-of-debt-001",
+            target_type="book",
+        )
+        assert ch_cand is not None
+        assert ch_cand.isbn == "9781975385163"
+        assert ch_cand.extra["item_kind"] == "chapter"
+        assert "The tale of running a weak government" in ch_cand.description
+        assert "\n\nWein, a young prince" in ch_cand.description
+        assert "Comedy" in ch_cand.genres
+
+        # Adult content flag maps to content_rating="ADULT"
+        adult_cand = await prov.fetch_by_url("https://bookwalker.com/series/ADULT123/midnight-tales")
+        assert adult_cand is not None
+        assert adult_cand.content_rating == "ADULT"
+        assert "adult" not in adult_cand.tags
+
+        # Series entries listing works locally with zero HTTP requests
+        entries_res = await prov.fetch_series_entries(
+            "https://bookwalker.com/series/30TVF0GJSM1G/nia-liston-the-merciless-maiden"
+        )
+        assert len(entries_res["entries"]) == 2
+        assert entries_res["entries"][0]["kind"] == "volume"
+        assert entries_res["entries"][0]["external_id"] == "23D2B0KW0X50"
+
+
+@pytest.mark.asyncio
+async def test_admin_api_bookwalker_download_and_manual_search(tmp_path, monkeypatch):
+    admin = _admin_session()
+
+    orig_bw_mgr = metadata_mapping_service.bookwalker_manager
+    orig_bw_prov_mgr = metadata_mapping_service.bookwalker_provider.dump_manager
+    orig_mb_mgr = metadata_mapping_service.mangabaka_manager
+    orig_mb_prov_mgr = metadata_mapping_service.mangabaka_provider.dump_manager
+
+    bw_db = tmp_path / "bkwk-db.sqlite"
+    mb_db = tmp_path / "mangabaka.sqlite"
+    _create_mock_bookwalker_db(bw_db)
+    _create_mock_mangabaka_db(mb_db)
+
+    missing_bw_mgr = BookWalkerDumpManager(db_path=str(tmp_path / "missing_bw.sqlite"))
+    missing_mb_mgr = MangaBakaDumpManager(db_path=str(tmp_path / "missing_mb.sqlite"))
+    local_bw_mgr = BookWalkerDumpManager(db_path=str(bw_db))
+    local_mb_mgr = MangaBakaDumpManager(db_path=str(mb_db))
+
+    download_called = {"force": None}
+
+    def _fake_start_download(force: bool = False):
+        download_called["force"] = force
+        return {"status": "started", **missing_bw_mgr.get_status()}
+
+    monkeypatch.setattr(missing_bw_mgr, "start_download", _fake_start_download)
+
+    async def _get_admin(request):
+        return admin
+
+    monkeypatch.setattr("app.routers.admin_mapping.require_admin_session", _get_admin)
+
+    try:
+        metadata_mapping_service.bookwalker_manager = missing_bw_mgr
+        metadata_mapping_service.bookwalker_provider.dump_manager = missing_bw_mgr
+        metadata_mapping_service.mangabaka_manager = missing_mb_mgr
+        metadata_mapping_service.mangabaka_provider.dump_manager = missing_mb_mgr
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            st_resp = await client.get("/admin/api/mapping/status")
+            assert st_resp.status_code == 200
+            st_json = st_resp.json()
+            assert "bookwalker_status" in st_json
+            assert st_json["bookwalker_status"]["installed"] is False
+
+            dl_resp = await client.post("/admin/api/mapping/bookwalker/download", json={"force": True})
+            assert dl_resp.status_code == 200
+            assert dl_resp.json()["status"] == "started"
+            assert download_called["force"] is True
+
+            # Missing DB warning when searching book
+            warn_book = await client.post(
+                "/admin/api/mapping/manual-search",
+                json={"target_type": "book", "query": "Nia Liston"},
+            )
+            assert warn_book.status_code == 200
+            wb_json = warn_book.json()
+            assert wb_json["providers"] == ["bookwalker"]
+            assert any("BOOK☆WALKER" in w for w in wb_json["warnings"])
+
+            # Swap in local DBs and verify book -> bookwalker only, series -> bookwalker + mangabaka
+            metadata_mapping_service.bookwalker_manager = local_bw_mgr
+            metadata_mapping_service.bookwalker_provider.dump_manager = local_bw_mgr
+            metadata_mapping_service.mangabaka_manager = local_mb_mgr
+            metadata_mapping_service.mangabaka_provider.dump_manager = local_mb_mgr
+
+            book_res = await client.post(
+                "/admin/api/mapping/manual-search",
+                json={"target_type": "book", "query": "Nia Liston", "volume_number": 1.0},
+            )
+            assert book_res.status_code == 200
+            br = book_res.json()
+            assert br["providers"] == ["bookwalker"]
+            assert br["warnings"] == []
+            assert len(br["results"]) >= 1
+            assert br["results"][0]["provider"] == "bookwalker"
+            assert br["results"][0]["external_id"] == "23D2B0KW0X50"
+
+            ser_res = await client.post(
+                "/admin/api/mapping/manual-search",
+                json={"target_type": "series", "query": "Nia Liston"},
+            )
+            assert ser_res.status_code == 200
+            sr = ser_res.json()
+            assert sr["providers"] == ["bookwalker", "mangabaka"]
+            assert sr["warnings"] == []
+            provs_found = {r["provider"] for r in sr["results"]}
+            assert provs_found == {"bookwalker", "mangabaka"}
+    finally:
+        metadata_mapping_service.bookwalker_manager = orig_bw_mgr
+        metadata_mapping_service.bookwalker_provider.dump_manager = orig_bw_prov_mgr
+        metadata_mapping_service.mangabaka_manager = orig_mb_mgr
+        metadata_mapping_service.mangabaka_provider.dump_manager = orig_mb_prov_mgr

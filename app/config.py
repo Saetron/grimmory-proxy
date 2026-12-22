@@ -44,6 +44,7 @@ CONFIG_FIELDS: List[str] = [
     "metadata_taxonomy_case_modes",
     "metadata_merge_case_duplicates",
     "mangabaka_db_path",
+    "bookwalker_db_path",
     "koakuma_url",
     "koakuma_api_key",
     "mapping_auto_apply_manual_url",
@@ -257,6 +258,10 @@ class Settings(BaseSettings):
     mangabaka_db_path: str = Field(
         default="./data/mangabaka.sqlite",
         description="Path to local MangaBaka v2 SQLite dump",
+    )
+    bookwalker_db_path: str = Field(
+        default="./data/bkwk-db.sqlite",
+        description="Path to local BOOK☆WALKER daily SQLite dump",
     )
     koakuma_url: str = Field(
         default="https://koakuma.moe",

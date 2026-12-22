@@ -1,17 +1,25 @@
 import asyncio
+import hashlib
 import html as html_lib
 import json
 import logging
+import os
 import re
+import sqlite3
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import httpx
 
+from app.config import settings
 from app.services.metadata_providers.base import (
     BaseMetadataProvider,
     MetadataCandidate,
+    clean_search_title,
+    compute_title_similarity,
     extract_volume_number,
     strip_html_text,
 )
@@ -22,7 +30,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger("grimmory_proxy.providers.bookwalker")
 
 BOOKWALKER_BASE_URL = "https://bookwalker.com"
+BOOKWALKER_DB_DUMP_URL = "https://static.bookwalker.com/data/bkwk-db.sqlite.zst"
 _ALLOWED_BOOKWALKER_HOSTS = frozenset({"bookwalker.com", "www.bookwalker.com"})
+_BW_TYPE_GENRE_MAP = {1: "Manga", 2: "Light Novel", 3: "Manga"}
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 _BW_PATH_RE = re.compile(r"^/(volume|chapter|series)/([A-Z0-9]+)(?:/([^?#\s]+))?", re.IGNORECASE)
 _LD_JSON_RE = re.compile(r"<script[^>]*type=[\"']application/ld\+json[\"'][^>]*>(.*?)</script>", re.DOTALL | re.IGNORECASE)
@@ -51,6 +62,63 @@ def _normalize_isbn(raw: Any) -> str:
     if len(cleaned) in (10, 13):
         return cleaned
     return ""
+
+
+def _normalize_valid_isbn(raw: Any) -> str:
+    cleaned = _normalize_isbn(raw)
+    if len(cleaned) == 13 and cleaned.startswith(("978", "979")) and cleaned.isdigit():
+        return cleaned
+    if len(cleaned) == 10 and cleaned[:9].isdigit() and (cleaned[9].isdigit() or cleaned[9] == "X"):
+        return cleaned
+    return ""
+
+
+def _slugify(text: str) -> str:
+    return _SLUG_RE.sub("-", str(text or "").lower()).strip("-")
+
+
+def _build_bw_url(kind: str, code: str, title: str = "") -> str:
+    clean_code = str(code or "").strip().removeprefix("CNT_")
+    slug = _slugify(title)
+    if slug:
+        return f"{BOOKWALKER_BASE_URL}/{kind}/{clean_code}/{slug}"
+    return f"{BOOKWALKER_BASE_URL}/{kind}/{clean_code}"
+
+
+def _parse_json_str_list(raw: Any) -> List[str]:
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        return []
+    if not isinstance(data, list):
+        return []
+    return [str(x).strip() for x in data if str(x or "").strip()]
+
+
+def _decompress_zst_file(src_path: Path, dst_path: Path) -> None:
+    try:
+        import zstandard
+
+        dctx = zstandard.ZstdDecompressor()
+        with src_path.open("rb") as fi, dst_path.open("wb") as fo:
+            dctx.copy_stream(fi, fo)
+        return
+    except ImportError:
+        pass
+
+    try:
+        from compression import zstd
+
+        with zstd.open(src_path, "rb") as fi, dst_path.open("wb") as fo:
+            while buf := fi.read(1024 * 1024):
+                fo.write(buf)
+        return
+    except ImportError as exc:
+        raise RuntimeError(
+            "No zstd decompressor available. Install the 'zstandard' package to extract BookWalker DB dumps."
+        ) from exc
 
 
 def _clean_multiline_text(text: str) -> str:
@@ -150,8 +218,250 @@ def _dedupe_ci(items: List[str]) -> List[str]:
     return out
 
 
+class BookWalkerDumpManager:
+    """Manages downloading, ETag-checking, zstd-extracting, indexing, and tracking the local BookWalker SQLite dump."""
+
+    def __init__(
+        self,
+        db_path: Optional[str] = None,
+        dump_url: str = BOOKWALKER_DB_DUMP_URL,
+    ):
+        self.db_path = db_path or settings.bookwalker_db_path
+        self.dump_url = dump_url
+        self._task: Optional[asyncio.Task] = None
+        self.status: Dict[str, Any] = {
+            "is_downloading": False,
+            "stage": "idle",
+            "progress_pct": 0.0,
+            "downloaded_bytes": 0,
+            "total_bytes": 0,
+            "dump_date": None,
+            "series_count": 0,
+            "products_count": 0,
+            "error_message": None,
+        }
+
+    def resolve_db_path(self) -> Path:
+        return Path(self.db_path or settings.bookwalker_db_path)
+
+    def is_available(self) -> bool:
+        p = self.resolve_db_path()
+        return p.exists() and p.is_file()
+
+    def _sidecar_path(self) -> Path:
+        p = self.resolve_db_path()
+        return Path(f"{p}.meta.json")
+
+    def get_status(self) -> Dict[str, Any]:
+        db_file = self.resolve_db_path()
+        sidecar = self._sidecar_path()
+        installed = db_file.exists() and db_file.is_file()
+        file_size = db_file.stat().st_size if installed else 0
+
+        meta: Dict[str, Any] = {}
+        if sidecar.exists():
+            try:
+                meta = json.loads(sidecar.read_text(encoding="utf-8"))
+            except Exception:
+                meta = {}
+
+        is_running = bool(self._task is not None and not self._task.done())
+        return {
+            **self.status,
+            "is_downloading": is_running or bool(self.status.get("is_downloading")),
+            "installed": installed,
+            "db_path": str(db_file),
+            "file_size_bytes": file_size,
+            "dump_date": self.status.get("dump_date") or meta.get("dump_date"),
+            "series_count": int(self.status.get("series_count") or meta.get("series_count") or 0),
+            "products_count": int(self.status.get("products_count") or meta.get("products_count") or 0),
+            "etag": meta.get("etag"),
+            "last_modified": meta.get("last_modified"),
+            "sha256": meta.get("sha256"),
+            "updated_at": meta.get("updated_at"),
+        }
+
+    async def download_and_install(self, force: bool = False) -> Dict[str, Any]:
+        db_file = self.resolve_db_path()
+        db_file.parent.mkdir(parents=True, exist_ok=True)
+        sidecar = self._sidecar_path()
+
+        self.status.update({
+            "is_downloading": True,
+            "stage": "checking",
+            "progress_pct": 0.0,
+            "downloaded_bytes": 0,
+            "total_bytes": 0,
+            "error_message": None,
+        })
+
+        tmp_zst = Path(f"{db_file}.download.zst")
+        tmp_sqlite = Path(f"{db_file}.extract.tmp")
+
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0), follow_redirects=True) as client:
+                remote_etag = ""
+                remote_last_mod = ""
+                total_bytes = 0
+
+                if not force and db_file.exists() and sidecar.exists():
+                    try:
+                        prev_meta = json.loads(sidecar.read_text(encoding="utf-8"))
+                        head_resp = await client.head(self.dump_url)
+                        if head_resp.status_code < 400:
+                            remote_etag = (head_resp.headers.get("etag") or "").strip()
+                            remote_last_mod = (head_resp.headers.get("last-modified") or "").strip()
+                            prev_etag = (prev_meta.get("etag") or "").strip()
+                            prev_lm = (prev_meta.get("last_modified") or "").strip()
+                            etag_match = bool(remote_etag and prev_etag and remote_etag == prev_etag)
+                            lm_match = bool(not remote_etag and remote_last_mod and prev_lm and remote_last_mod == prev_lm)
+                            if etag_match or lm_match:
+                                self.status.update({
+                                    "is_downloading": False,
+                                    "stage": "ready",
+                                    "progress_pct": 100.0,
+                                    "dump_date": prev_meta.get("dump_date"),
+                                    "series_count": int(prev_meta.get("series_count") or 0),
+                                    "products_count": int(prev_meta.get("products_count") or 0),
+                                })
+                                return self.get_status()
+                    except Exception as head_err:
+                        logger.debug(f"BookWalker HEAD check skipped: {head_err}")
+
+                self.status["stage"] = "downloading"
+                hasher = hashlib.sha256()
+                downloaded = 0
+                async with client.stream("GET", self.dump_url) as stream:
+                    stream.raise_for_status()
+                    remote_etag = (stream.headers.get("etag") or remote_etag).strip()
+                    remote_last_mod = (stream.headers.get("last-modified") or remote_last_mod).strip()
+                    hdr_len = int(stream.headers.get("content-length") or 0)
+                    if hdr_len > 0:
+                        total_bytes = hdr_len
+                        self.status["total_bytes"] = total_bytes
+
+                    with tmp_zst.open("wb") as out_f:
+                        async for chunk in stream.aiter_bytes(chunk_size=1024 * 256):
+                            out_f.write(chunk)
+                            hasher.update(chunk)
+                            downloaded += len(chunk)
+                            self.status["downloaded_bytes"] = downloaded
+                            if total_bytes > 0:
+                                self.status["progress_pct"] = round(min(90.0, (downloaded / total_bytes) * 90.0), 1)
+
+            actual_sha = hasher.hexdigest().lower()
+            self.status.update({"stage": "extracting", "progress_pct": 92.0})
+            dump_date, series_count, products_count = await asyncio.to_thread(
+                self._extract_and_index_sqlite, tmp_zst, tmp_sqlite, remote_last_mod
+            )
+            os.replace(tmp_sqlite, db_file)
+
+            meta_out = {
+                "dump_date": dump_date,
+                "etag": remote_etag or None,
+                "last_modified": remote_last_mod or None,
+                "sha256": actual_sha,
+                "series_count": series_count,
+                "products_count": products_count,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            sidecar.write_text(json.dumps(meta_out, indent=2), encoding="utf-8")
+
+            self.status.update({
+                "is_downloading": False,
+                "stage": "ready",
+                "progress_pct": 100.0,
+                "dump_date": dump_date,
+                "series_count": series_count,
+                "products_count": products_count,
+            })
+            logger.info(
+                f"Installed BookWalker SQLite dump ({dump_date}, {series_count} series, "
+                f"{products_count} products) at {db_file}"
+            )
+            return self.get_status()
+        except asyncio.CancelledError:
+            self.status.update({"is_downloading": False, "stage": "idle", "error_message": "Cancelled"})
+            raise
+        except Exception as exc:
+            logger.error(f"BookWalker dump download failed: {exc}", exc_info=True)
+            self.status.update({"is_downloading": False, "stage": "error", "error_message": str(exc)})
+            raise
+        finally:
+            for artifact in (tmp_zst, tmp_sqlite):
+                try:
+                    if artifact.exists():
+                        artifact.unlink()
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _extract_and_index_sqlite(
+        zst_path: Path,
+        out_sqlite_path: Path,
+        last_modified_header: str = "",
+    ) -> Tuple[str, int, int]:
+        _decompress_zst_file(zst_path, out_sqlite_path)
+
+        conn = sqlite3.connect(str(out_sqlite_path))
+        try:
+            index_statements = (
+                "CREATE INDEX IF NOT EXISTS idx_bw_series_title_nocase ON series(title COLLATE NOCASE)",
+                "CREATE INDEX IF NOT EXISTS idx_bw_series_display_title_nocase ON series(display_title COLLATE NOCASE)",
+                "CREATE INDEX IF NOT EXISTS idx_bw_products_display_title_nocase ON products(display_title COLLATE NOCASE)",
+                "CREATE INDEX IF NOT EXISTS idx_bw_products_title_nocase ON products(title COLLATE NOCASE)",
+                "CREATE INDEX IF NOT EXISTS idx_bw_products_series_order ON products(series_id, level, display_order)",
+                "CREATE INDEX IF NOT EXISTS idx_bw_product_tags_product ON product_tags(product_id)",
+                "CREATE INDEX IF NOT EXISTS idx_bw_series_tags_series ON series_tags(series_id)",
+                "CREATE INDEX IF NOT EXISTS idx_bw_product_contributors_product ON product_contributors(product_id)",
+            )
+            for stmt in index_statements:
+                try:
+                    conn.execute(stmt)
+                except sqlite3.Error as idx_err:
+                    logger.debug(f"BookWalker index creation note: {idx_err}")
+            conn.commit()
+
+            dump_date = ""
+            try:
+                row = conn.execute("SELECT value FROM export_metadata WHERE key = 'generated_at'").fetchone()
+                if row and row[0]:
+                    dump_date = str(row[0]).strip()[:10]
+            except sqlite3.Error:
+                pass
+            if not dump_date and last_modified_header:
+                dump_date = last_modified_header[:16]
+            if not dump_date:
+                dump_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+            s_row = conn.execute("SELECT COUNT(*) FROM series").fetchone()
+            p_row = conn.execute("SELECT COUNT(*) FROM products").fetchone()
+            series_count = int(s_row[0]) if s_row and s_row[0] else 0
+            products_count = int(p_row[0]) if p_row and p_row[0] else 0
+            return dump_date, series_count, products_count
+        finally:
+            conn.close()
+
+    def start_download(self, force: bool = False) -> Dict[str, Any]:
+        if self._task is not None and not self._task.done():
+            return {"status": "already_running", **self.get_status()}
+
+        async def _runner():
+            try:
+                await self.download_and_install(force=force)
+            except Exception:
+                pass
+
+        self._task = asyncio.create_task(_runner())
+        return {"status": "started", **self.get_status()}
+
+    def cancel_download(self) -> None:
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+
+
 class BookWalkerProvider(BaseMetadataProvider):
-    """Metadata provider for BookWalker Global (`bookwalker.com`) volume and series pages."""
+    """Metadata provider for BookWalker Global (`bookwalker.com`) backed by the local SQLite dump with HTTP fallback."""
 
     name = "bookwalker"
     label = "BookWalker"
@@ -160,14 +470,28 @@ class BookWalkerProvider(BaseMetadataProvider):
         self,
         http_client: Optional[httpx.AsyncClient] = None,
         mangabaka_provider: Optional["MangaBakaProvider"] = None,
+        dump_manager: Optional[BookWalkerDumpManager] = None,
         min_request_interval: float = 0.5,
     ):
         self._client = http_client
         self._owns_client = http_client is None
         self._mangabaka = mangabaka_provider
+        self.dump_manager = dump_manager
         self._min_interval = min_request_interval
         self._last_req_ts = 0.0
         self._rate_lock: Optional[asyncio.Lock] = None
+
+    def is_local_db_available(self) -> bool:
+        return bool(self.dump_manager is not None and self.dump_manager.is_available())
+
+    def _connect_ro(self) -> sqlite3.Connection:
+        assert self.dump_manager is not None
+        p = self.dump_manager.resolve_db_path()
+        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA cache_size = -2000")
+        conn.execute("PRAGMA mmap_size = 0")
+        return conn
 
     def _get_lock(self) -> asyncio.Lock:
         if self._rate_lock is None:
@@ -522,8 +846,550 @@ class BookWalkerProvider(BaseMetadataProvider):
             extra={"volume_urls": volume_urls, "entries": entries},
         )
 
+    @staticmethod
+    def _load_tags_for_series(conn: sqlite3.Connection, series_id: str) -> Tuple[List[str], List[str], Optional[str]]:
+        rows = conn.execute(
+            """
+            SELECT t.name, t.namespace
+            FROM series_tags st
+            JOIN tags t ON t.id = st.tag_id
+            WHERE st.series_id = ?
+            ORDER BY t.namespace ASC, t.priority DESC, t.name ASC
+            """,
+            (series_id,),
+        ).fetchall()
+        genres: List[str] = []
+        tags: List[str] = []
+        content_rating: Optional[str] = None
+        for r in rows:
+            ns = int(r["namespace"] or 0)
+            name = str(r["name"] or "").strip()
+            if not name:
+                continue
+            if ns == 1:
+                genres.append(name)
+            elif ns == 2:
+                tags.append(name)
+            elif ns == 3 and name.lower() == "adult":
+                content_rating = "ADULT"
+        return _dedupe_ci(genres), _dedupe_ci(tags), content_rating
+
+    @staticmethod
+    def _load_tags_for_product(conn: sqlite3.Connection, product_id: str) -> Tuple[List[str], List[str], Optional[str]]:
+        rows = conn.execute(
+            """
+            SELECT t.name, t.namespace
+            FROM product_tags pt
+            JOIN tags t ON t.id = pt.tag_id
+            WHERE pt.product_id = ?
+            ORDER BY t.namespace ASC, t.priority DESC, t.name ASC
+            """,
+            (product_id,),
+        ).fetchall()
+        genres: List[str] = []
+        tags: List[str] = []
+        content_rating: Optional[str] = None
+        for r in rows:
+            ns = int(r["namespace"] or 0)
+            name = str(r["name"] or "").strip()
+            if not name:
+                continue
+            if ns == 1:
+                genres.append(name)
+            elif ns == 2:
+                tags.append(name)
+            elif ns == 3 and name.lower() == "adult":
+                content_rating = "ADULT"
+        return _dedupe_ci(genres), _dedupe_ci(tags), content_rating
+
+    @staticmethod
+    def _load_contributors_for_product(conn: sqlite3.Connection, product_id: str) -> List[str]:
+        rows = conn.execute(
+            """
+            SELECT pc.role, COALESCE(NULLIF(TRIM(pc.name_override), ''), c.name) AS contrib_name
+            FROM product_contributors pc
+            JOIN contributors c ON c.id = pc.contributor_id
+            WHERE pc.product_id = ?
+            ORDER BY
+                CASE WHEN pc.role = 1 THEN 0 WHEN pc.role = 2 THEN 1 ELSE 2 END,
+                contrib_name COLLATE NOCASE ASC
+            """,
+            (product_id,),
+        ).fetchall()
+        primary = [str(r["contrib_name"]).strip() for r in rows if int(r["role"] or 0) not in (0, 7) and r["contrib_name"]]
+        if primary:
+            return _dedupe_ci(primary)
+        return _dedupe_ci([str(r["contrib_name"]).strip() for r in rows if r["contrib_name"]])
+
+    @staticmethod
+    def _load_publisher_for_label(conn: sqlite3.Connection, label_id: Optional[str]) -> str:
+        if not label_id:
+            return ""
+        row = conn.execute(
+            """
+            SELECT p.display_name AS pub_name, l.name AS label_name
+            FROM labels l
+            LEFT JOIN publishers p ON p.id = l.publisher_id
+            WHERE l.id = ?
+            """,
+            (label_id,),
+        ).fetchone()
+        if not row:
+            return ""
+        return str(row["pub_name"] or row["label_name"] or "").strip()
+
+    @staticmethod
+    def _load_isbn_for_product(conn: sqlite3.Connection, product_id: str) -> str:
+        rows = conn.execute(
+            """
+            SELECT external_id, type
+            FROM product_external_ids
+            WHERE product_id = ? AND source = 'product' AND type IN (3, 7)
+            ORDER BY CASE WHEN type = 3 THEN 0 ELSE 1 END
+            """,
+            (product_id,),
+        ).fetchall()
+        for r in rows:
+            isbn = _normalize_valid_isbn(r["external_id"])
+            if isbn:
+                return isbn
+        return ""
+
+    @staticmethod
+    def _product_entry_dict(product_row: sqlite3.Row) -> Dict[str, Any]:
+        kind = "chapter" if int(product_row["level"] or 2) == 3 else "volume"
+        code = str(product_row["content_id"] or "").removeprefix("CNT_")
+        label = str(product_row["display_title"] or product_row["title"] or code).strip()
+        num = _extract_entry_number(label)
+        if num is None and product_row["display_order"] is not None:
+            try:
+                disp = float(product_row["display_order"])
+                if disp > 0:
+                    num = disp
+            except (TypeError, ValueError):
+                pass
+        return {
+            "external_id": code,
+            "kind": kind,
+            "url": _build_bw_url(kind, code, label),
+            "label": label,
+            "number": num,
+        }
+
+    def _build_product_candidate_sync(
+        self,
+        conn: sqlite3.Connection,
+        product_row: sqlite3.Row,
+        series_row: Optional[sqlite3.Row] = None,
+        confidence: float = 1.0,
+    ) -> MetadataCandidate:
+        sid = str(product_row["series_id"] or "")
+        if series_row is None and sid:
+            series_row = conn.execute("SELECT * FROM series WHERE id = ?", (sid,)).fetchone()
+
+        kind = "chapter" if int(product_row["level"] or 2) == 3 else "volume"
+        code = str(product_row["content_id"] or "").removeprefix("CNT_")
+        title = str(product_row["display_title"] or product_row["title"] or "").strip()
+        series_name = str(series_row["display_title"] or series_row["title"] or "").strip() if series_row else None
+        url = _build_bw_url(kind, code, title)
+
+        p_genres, p_tags, p_cr = self._load_tags_for_product(conn, str(product_row["id"]))
+        s_genres: List[str] = []
+        s_tags: List[str] = []
+        s_cr: Optional[str] = None
+        if series_row is not None:
+            s_genres, s_tags, s_cr = self._load_tags_for_series(conn, str(series_row["id"]))
+
+        fmt_genres: List[str] = []
+        fmt = _BW_TYPE_GENRE_MAP.get(int(product_row["content_type"] or 0))
+        if not fmt and series_row is not None:
+            fmt = _BW_TYPE_GENRE_MAP.get(int(series_row["type"] or 0))
+        if fmt:
+            fmt_genres.append(fmt)
+
+        desc = _combine_descriptions(
+            str(product_row["description_short"] or ""),
+            str(product_row["description"] or ""),
+        )
+        if not desc and series_row is not None:
+            desc = _combine_descriptions(
+                str(series_row["description_short"] or ""),
+                str(series_row["description"] or ""),
+            )
+
+        authors = self._load_contributors_for_product(conn, str(product_row["id"]))
+        publisher = self._load_publisher_for_label(conn, product_row["label_id"])
+        isbn = self._load_isbn_for_product(conn, str(product_row["id"]))
+        pub_date = str(product_row["on_sale_at"] or "")[:10]
+
+        vol_num = _extract_entry_number(title)
+        if vol_num is None and product_row["display_order"] is not None:
+            try:
+                disp = float(product_row["display_order"])
+                if disp > 0:
+                    vol_num = disp
+            except (TypeError, ValueError):
+                pass
+
+        extra: Dict[str, Any] = {"item_kind": kind, "source": "local_db"}
+        if series_row is not None:
+            extra["series_url"] = _build_bw_url("series", str(series_row["id"]), series_name or "")
+
+        return MetadataCandidate(
+            provider=self.name,
+            external_id=code,
+            url=url,
+            title=title,
+            series_name=series_name,
+            volume_number=vol_num,
+            authors=authors,
+            publisher=publisher,
+            language="en",
+            description=desc,
+            tags=_dedupe_ci(p_tags + s_tags),
+            genres=_dedupe_ci(fmt_genres + p_genres + s_genres),
+            published_date=pub_date,
+            isbn=isbn,
+            content_rating=p_cr or s_cr,
+            confidence=confidence,
+            match_type="book",
+            extra=extra,
+        )
+
+    def _build_series_candidate_sync(
+        self,
+        conn: sqlite3.Connection,
+        series_row: sqlite3.Row,
+        confidence: float = 1.0,
+        include_entries: bool = False,
+    ) -> MetadataCandidate:
+        sid = str(series_row["id"])
+        code = sid.removeprefix("CNT_")
+        title = str(series_row["display_title"] or series_row["title"] or "").strip()
+        url = _build_bw_url("series", code, title)
+        desc = _combine_descriptions(
+            str(series_row["description_short"] or ""),
+            str(series_row["description"] or ""),
+        )
+
+        s_genres, s_tags, s_cr = self._load_tags_for_series(conn, sid)
+        fmt_genres: List[str] = []
+        fmt = _BW_TYPE_GENRE_MAP.get(int(series_row["type"] or 0))
+        if fmt:
+            fmt_genres.append(fmt)
+
+        child_rows = conn.execute(
+            """
+            SELECT *
+            FROM products
+            WHERE series_id = ? AND product_type != 2 AND COALESCE(add_on, 0) = 0
+            ORDER BY level ASC, display_order ASC
+            """,
+            (sid,),
+        ).fetchall()
+
+        volume_count = sum(1 for r in child_rows if int(r["level"] or 2) == 2)
+        chapter_count = sum(1 for r in child_rows if int(r["level"] or 2) == 3)
+
+        authors: List[str] = []
+        publisher = ""
+        p_genres: List[str] = []
+        p_tags: List[str] = []
+        p_cr: Optional[str] = None
+        for idx, cr in enumerate(child_rows[:3]):
+            if not authors:
+                authors = self._load_contributors_for_product(conn, str(cr["id"]))
+            if not publisher:
+                publisher = self._load_publisher_for_label(conn, cr["label_id"])
+            if idx == 0:
+                p_genres, p_tags, p_cr = self._load_tags_for_product(conn, str(cr["id"]))
+            if authors and publisher and idx >= 0:
+                break
+
+        extra: Dict[str, Any] = {
+            "volume_count": volume_count,
+            "chapter_count": chapter_count,
+            "source": "local_db",
+        }
+        if include_entries:
+            entries = sorted(
+                (self._product_entry_dict(cr) for cr in child_rows),
+                key=lambda e: (
+                    0 if e["kind"] == "volume" else 1,
+                    e["number"] if e["number"] is not None else 999999.0,
+                    e["label"].lower(),
+                ),
+            )
+            extra["entries"] = entries
+            extra["volume_urls"] = [e["url"] for e in entries]
+
+        return MetadataCandidate(
+            provider=self.name,
+            external_id=code,
+            url=url,
+            title=title,
+            series_name=title,
+            authors=authors,
+            publisher=publisher,
+            language="en",
+            description=desc,
+            tags=_dedupe_ci(s_tags + p_tags),
+            genres=_dedupe_ci(fmt_genres + s_genres + p_genres),
+            content_rating=s_cr or p_cr,
+            confidence=confidence,
+            match_type="series",
+            extra=extra,
+        )
+
+    def _fetch_series_entries_local_sync(self, code: str) -> Optional[Dict[str, Any]]:
+        conn = self._connect_ro()
+        try:
+            clean_code = code.strip().upper()
+            full_id = clean_code if clean_code.startswith("CNT_") else f"CNT_{clean_code}"
+            series_row = conn.execute("SELECT * FROM series WHERE id = ?", (full_id,)).fetchone()
+            if not series_row:
+                return None
+            ser_cand = self._build_series_candidate_sync(conn, series_row, confidence=1.0, include_entries=True)
+            return {
+                "series_candidate": ser_cand,
+                "entries": list((ser_cand.extra or {}).get("entries") or []),
+            }
+        finally:
+            conn.close()
+
+    def _fetch_by_code_local_sync(
+        self,
+        kind: str,
+        code: str,
+        target_type: str = "series",
+        volume_number: Optional[float] = None,
+    ) -> Optional[MetadataCandidate]:
+        conn = self._connect_ro()
+        try:
+            clean_code = code.strip().upper()
+            full_id = clean_code if clean_code.startswith("CNT_") else f"CNT_{clean_code}"
+            if kind in ("volume", "chapter"):
+                prod_row = conn.execute("SELECT * FROM products WHERE content_id = ?", (full_id,)).fetchone()
+                if not prod_row:
+                    return None
+                return self._build_product_candidate_sync(conn, prod_row, confidence=1.0)
+
+            series_row = conn.execute("SELECT * FROM series WHERE id = ?", (full_id,)).fetchone()
+            if not series_row:
+                return None
+
+            if target_type == "book" and volume_number is not None:
+                child_rows = conn.execute(
+                    """
+                    SELECT *
+                    FROM products
+                    WHERE series_id = ? AND product_type != 2 AND COALESCE(add_on, 0) = 0
+                    ORDER BY level ASC, display_order ASC
+                    """,
+                    (full_id,),
+                ).fetchall()
+                for cr in child_rows:
+                    entry = self._product_entry_dict(cr)
+                    if entry["number"] is not None and abs(float(entry["number"]) - float(volume_number)) < 0.01:
+                        return self._build_product_candidate_sync(conn, cr, series_row=series_row, confidence=1.0)
+
+            return self._build_series_candidate_sync(conn, series_row, confidence=1.0, include_entries=True)
+        finally:
+            conn.close()
+
+    def _search_local_sync(
+        self,
+        query: str,
+        target_type: str = "series",
+        volume_number: Optional[float] = None,
+        limit: int = 10,
+    ) -> List[MetadataCandidate]:
+        raw_q = str(query or "").strip()
+        cleaned = clean_search_title(raw_q)
+        if not cleaned:
+            return []
+        max_results = max(1, limit)
+
+        conn = self._connect_ro()
+        try:
+            if target_type == "series":
+                series_rows_by_id: Dict[str, sqlite3.Row] = {}
+
+                def _collect_series(sql: str, params: Tuple[Any, ...]) -> None:
+                    for r in conn.execute(sql, params).fetchall():
+                        sid = str(r["id"])
+                        if sid not in series_rows_by_id:
+                            series_rows_by_id[sid] = r
+
+                _collect_series(
+                    "SELECT * FROM series WHERE type != 4 AND (title = ? COLLATE NOCASE OR display_title = ? COLLATE NOCASE) LIMIT 30",
+                    (cleaned, cleaned),
+                )
+                if len(series_rows_by_id) < 30:
+                    _collect_series(
+                        "SELECT * FROM series WHERE type != 4 AND (title LIKE ? OR display_title LIKE ?) LIMIT 40",
+                        (f"{cleaned}%", f"{cleaned}%"),
+                    )
+                if len(series_rows_by_id) < 30:
+                    _collect_series(
+                        "SELECT * FROM series WHERE type != 4 AND (title LIKE ? OR display_title LIKE ? OR alt_titles LIKE ?) LIMIT 50",
+                        (f"%{cleaned}%", f"%{cleaned}%", f"%{cleaned}%"),
+                    )
+                if not series_rows_by_id:
+                    tokens = sorted(
+                        {tok for tok in re.split(r"[^\w]+", cleaned) if len(tok) >= 3},
+                        key=len,
+                        reverse=True,
+                    )[:3]
+                    if tokens:
+                        where = " AND ".join("(title LIKE ? OR display_title LIKE ? OR alt_titles LIKE ?)" for _ in tokens)
+                        params = tuple(f"%{t}%" for t in tokens for _ in range(3))
+                        _collect_series(f"SELECT * FROM series WHERE type != 4 AND {where} LIMIT 40", params)
+
+                scored_series: List[Tuple[float, sqlite3.Row]] = []
+                for sr in series_rows_by_id.values():
+                    titles = [
+                        str(sr["title"] or ""),
+                        str(sr["display_title"] or ""),
+                        *_parse_json_str_list(sr["alt_titles"]),
+                    ]
+                    sim = compute_title_similarity(cleaned, titles)
+                    if sim >= 0.30:
+                        scored_series.append((sim, sr))
+                scored_series.sort(key=lambda pair: (-pair[0], str(pair[1]["display_title"] or pair[1]["title"] or "").lower()))
+
+                return [
+                    self._build_series_candidate_sync(conn, sr, confidence=sim, include_entries=False)
+                    for sim, sr in scored_series[:max_results]
+                ]
+
+            # target_type == "book": search products directly + via top matching series
+            inferred_vol = volume_number if volume_number is not None else extract_volume_number(raw_q)
+            prod_rows_by_id: Dict[str, sqlite3.Row] = {}
+            series_cache: Dict[str, sqlite3.Row] = {}
+
+            def _collect_prods(sql: str, params: Tuple[Any, ...]) -> None:
+                for r in conn.execute(sql, params).fetchall():
+                    pid = str(r["id"])
+                    if pid not in prod_rows_by_id:
+                        prod_rows_by_id[pid] = r
+
+            base_where = "product_type != 2 AND content_type != 4 AND COALESCE(add_on, 0) = 0"
+            _collect_prods(
+                f"SELECT * FROM products WHERE {base_where} AND (display_title = ? COLLATE NOCASE OR title = ? COLLATE NOCASE) LIMIT 30",
+                (raw_q, raw_q),
+            )
+            if len(prod_rows_by_id) < 35:
+                _collect_prods(
+                    f"SELECT * FROM products WHERE {base_where} AND (display_title LIKE ? OR title LIKE ?) LIMIT 40",
+                    (f"{cleaned}%", f"{cleaned}%"),
+                )
+            if len(prod_rows_by_id) < 35:
+                _collect_prods(
+                    f"SELECT * FROM products WHERE {base_where} AND (display_title LIKE ? OR title LIKE ?) LIMIT 50",
+                    (f"%{cleaned}%", f"%{cleaned}%"),
+                )
+
+            # Also pull child products from top matching series (handles alt titles / clean series names)
+            matched_series = conn.execute(
+                """
+                SELECT * FROM series
+                WHERE type != 4 AND (title LIKE ? OR display_title LIKE ? OR alt_titles LIKE ?)
+                LIMIT 10
+                """,
+                (f"%{cleaned}%", f"%{cleaned}%", f"%{cleaned}%"),
+            ).fetchall()
+            if not matched_series and not prod_rows_by_id:
+                tokens = sorted(
+                    {tok for tok in re.split(r"[^\w]+", cleaned) if len(tok) >= 3},
+                    key=len,
+                    reverse=True,
+                )[:3]
+                if tokens:
+                    where = " AND ".join("(title LIKE ? OR display_title LIKE ? OR alt_titles LIKE ?)" for _ in tokens)
+                    params = tuple(f"%{t}%" for t in tokens for _ in range(3))
+                    matched_series = conn.execute(f"SELECT * FROM series WHERE type != 4 AND {where} LIMIT 8", params).fetchall()
+                    p_where = " AND ".join("(display_title LIKE ? OR title LIKE ?)" for _ in tokens)
+                    p_params = tuple(f"%{t}%" for t in tokens for _ in range(2))
+                    _collect_prods(f"SELECT * FROM products WHERE {base_where} AND {p_where} LIMIT 40", p_params)
+
+            for sr in matched_series:
+                sid = str(sr["id"])
+                series_cache[sid] = sr
+                children = conn.execute(
+                    f"SELECT * FROM products WHERE series_id = ? AND {base_where} ORDER BY level ASC, display_order ASC LIMIT 25",
+                    (sid,),
+                ).fetchall()
+                if inferred_vol is not None:
+                    exact_hits = []
+                    other_hits = []
+                    for cr in children:
+                        entry = self._product_entry_dict(cr)
+                        if entry["number"] is not None and abs(float(entry["number"]) - float(inferred_vol)) < 0.01:
+                            exact_hits.append(cr)
+                        else:
+                            other_hits.append(cr)
+                    for cr in (exact_hits + other_hits[:8]):
+                        prod_rows_by_id.setdefault(str(cr["id"]), cr)
+                else:
+                    for cr in children[:8]:
+                        prod_rows_by_id.setdefault(str(cr["id"]), cr)
+
+            if not prod_rows_by_id:
+                return []
+
+            missing_sids = {
+                str(pr["series_id"]) for pr in prod_rows_by_id.values()
+                if pr["series_id"] and str(pr["series_id"]) not in series_cache
+            }
+            if missing_sids:
+                placeholders = ",".join("?" for _ in missing_sids)
+                for sr in conn.execute(f"SELECT * FROM series WHERE id IN ({placeholders})", tuple(missing_sids)).fetchall():
+                    series_cache[str(sr["id"])] = sr
+
+            scored_prods: List[Tuple[float, int, float, str, sqlite3.Row, Optional[sqlite3.Row]]] = []
+            for pr in prod_rows_by_id.values():
+                sr = series_cache.get(str(pr["series_id"] or ""))
+                s_title = str(sr["display_title"] or sr["title"] or "").strip() if sr else ""
+                p_disp = str(pr["display_title"] or "").strip()
+                p_title = str(pr["title"] or "").strip()
+                alt_list = _parse_json_str_list(sr["alt_titles"]) if sr else []
+
+                score_titles = [t for t in (p_disp, f"{s_title} {p_title}".strip(), s_title, *alt_list) if t]
+                sim = compute_title_similarity(raw_q, score_titles)
+                sim_clean = compute_title_similarity(cleaned, [s_title, p_disp, *alt_list]) if s_title or p_disp else 0.0
+                base_score = max(sim, sim_clean)
+                if base_score < 0.25:
+                    continue
+
+                entry = self._product_entry_dict(pr)
+                p_num = entry["number"]
+                if inferred_vol is not None and p_num is not None:
+                    if abs(float(p_num) - float(inferred_vol)) < 0.01:
+                        base_score = min(1.0, base_score + 0.08)
+                    else:
+                        base_score = max(0.0, base_score - 0.06)
+
+                kind_rank = 0 if entry["kind"] == "volume" else 1
+                num_sort = float(p_num) if p_num is not None else 999999.0
+                scored_prods.append((round(base_score, 4), kind_rank, num_sort, p_disp.lower(), pr, sr))
+
+            scored_prods.sort(key=lambda item: (-item[0], item[1], item[2], item[3]))
+            return [
+                self._build_product_candidate_sync(conn, pr, series_row=sr, confidence=score)
+                for score, _, _, _, pr, sr in scored_prods[:max_results]
+            ]
+        finally:
+            conn.close()
+
     async def fetch_series_entries(self, series_url: str) -> Dict[str, Any]:
-        """Fetches a BookWalker series page and returns its metadata candidate plus volume/chapter entries."""
+        """Fetches a BookWalker series listing from local SQLite dump (zero HTTP) or falls back to live page scraping."""
+        info = self.parse_url_info(series_url)
+        if info and self.is_local_db_available():
+            local_res = await asyncio.to_thread(self._fetch_series_entries_local_sync, info[1])
+            if local_res is not None:
+                return local_res
+
         base_url = str(series_url or "").split("?")[0].rstrip("/")
         html_text = await self._fetch_html(base_url)
         ser_cand = self._parse_series_html(html_text, base_url)
@@ -571,7 +1437,15 @@ class BookWalkerProvider(BaseMetadataProvider):
         info = self.parse_url_info(url)
         if not info:
             return None
-        kind, _ = info
+        kind, code = info
+
+        if self.is_local_db_available():
+            local_cand = await asyncio.to_thread(
+                self._fetch_by_code_local_sync, kind, code, target_type, volume_number
+            )
+            if local_cand is not None:
+                return local_cand
+
         html_text = await self._fetch_html(url)
 
         if kind in ("volume", "chapter"):
@@ -652,9 +1526,14 @@ class BookWalkerProvider(BaseMetadataProvider):
         limit: int = 5,
     ) -> List[MetadataCandidate]:
         """
-        Discovers BookWalker URLs via the local MangaBaka links table (avoiding
-        Cloudflare-challenged browse pages) and fetches metadata directly.
+        Searches the local BookWalker SQLite dump (zero HTTPS calls) when installed;
+        otherwise discovers BookWalker URLs via the local MangaBaka links table.
         """
+        if self.is_local_db_available():
+            return await asyncio.to_thread(
+                self._search_local_sync, query, target_type, volume_number, limit
+            )
+
         if self._mangabaka is None or not self._mangabaka.is_available():
             return []
         bw_links = await self._mangabaka.find_bookwalker_links(query, limit=limit)

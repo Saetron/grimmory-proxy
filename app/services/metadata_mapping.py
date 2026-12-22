@@ -23,6 +23,7 @@ from app.services.mapper import (
 )
 from app.services.metadata_providers import (
     BaseMetadataProvider,
+    BookWalkerDumpManager,
     BookWalkerProvider,
     JNovelClubProvider,
     KoakumaProvider,
@@ -297,13 +298,18 @@ class MetadataMappingService:
         db: Database,
         metadata_rule_service: MetadataRuleService,
         mangabaka_manager: Optional[MangaBakaDumpManager] = None,
+        bookwalker_manager: Optional[BookWalkerDumpManager] = None,
     ):
         self.db = db
         self.metadata_rule_service = metadata_rule_service
         self.mangabaka_manager = mangabaka_manager or MangaBakaDumpManager()
+        self.bookwalker_manager = bookwalker_manager or BookWalkerDumpManager()
         self.mangabaka_provider = MangaBakaProvider(dump_manager=self.mangabaka_manager)
         self.jnovel_provider = JNovelClubProvider()
-        self.bookwalker_provider = BookWalkerProvider(mangabaka_provider=self.mangabaka_provider)
+        self.bookwalker_provider = BookWalkerProvider(
+            mangabaka_provider=self.mangabaka_provider,
+            dump_manager=self.bookwalker_manager,
+        )
         self.koakuma_provider = KoakumaProvider()
         self.providers: Dict[str, BaseMetadataProvider] = {
             "mangabaka": self.mangabaka_provider,
@@ -343,6 +349,7 @@ class MetadataMappingService:
     async def close(self) -> None:
         self.stop_worker()
         self.mangabaka_manager.cancel_download()
+        self.bookwalker_manager.cancel_download()
         await self.jnovel_provider.close()
         await self.bookwalker_provider.close()
         await self.koakuma_provider.close()
@@ -417,6 +424,74 @@ class MetadataMappingService:
             "mapping_writeback_enabled": bool(settings.mapping_writeback_enabled),
             "mapping_apply_rules": bool(settings.mapping_apply_rules),
             "mapping_field_modes": normalize_mapping_field_modes(settings.mapping_field_modes),
+        }
+
+    async def search_providers_direct(
+        self,
+        query: str,
+        target_type: Literal["book", "series"] = "book",
+        volume_number: Optional[float] = None,
+        providers: Optional[Sequence[str]] = None,
+        limit: int = 15,
+    ) -> Dict[str, Any]:
+        cleaned_query = str(query or "").strip()
+        if not cleaned_query:
+            raise ValueError("Search query cannot be empty")
+
+        default_provs = ["bookwalker"] if target_type == "book" else ["bookwalker", "mangabaka"]
+        if providers:
+            prov_names = [str(p).strip().lower() for p in providers if str(p).strip().lower() in self.providers]
+            if not prov_names:
+                prov_names = default_provs
+        else:
+            prov_names = default_provs
+
+        warnings: List[str] = []
+        if "bookwalker" in prov_names and not self.bookwalker_manager.is_available():
+            warnings.append(
+                "BOOK☆WALKER local database is not downloaded yet. Download it from the card above for fast offline search."
+            )
+        if "mangabaka" in prov_names and not self.mangabaka_provider.is_available():
+            warnings.append(
+                "MangaBaka local database is not downloaded yet. Download it from the card above to search MangaBaka."
+            )
+
+        candidates: List[MetadataCandidate] = []
+        for pname in prov_names:
+            prov = self.providers.get(pname)
+            if not prov:
+                continue
+            try:
+                found = await prov.search(
+                    cleaned_query,
+                    target_type=target_type,
+                    volume_number=volume_number,
+                    limit=limit,
+                )
+                candidates.extend(found)
+            except Exception as exc:
+                warnings.append(f"{pname}: {exc}")
+                logger.warning(f"Direct manual search failed for provider '{pname}' query='{cleaned_query}': {exc}")
+
+        candidates.sort(key=lambda c: (-c.confidence, c.title.lower()))
+        deduped: List[Dict[str, Any]] = []
+        seen_keys = set()
+        cap = max(1, min(limit * max(1, len(prov_names)), 40))
+        for c in candidates:
+            key = (c.provider, c.external_id)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            deduped.append(c.to_dict())
+            if len(deduped) >= cap:
+                break
+
+        return {
+            "query": cleaned_query,
+            "target_type": target_type,
+            "providers": prov_names,
+            "results": deduped,
+            "warnings": warnings,
         }
 
     async def manual_match_by_url(
