@@ -1601,6 +1601,16 @@ class MetadataMappingService:
             },
         )
         series_url = str(item.get("selected_url") or "")
+        if item.get("selected_provider") == "bookwalker":
+            try:
+                await self.db.upsert_book_provider_mappings([
+                    (int(m["book_id"]), "bookwalker", str(m["url"]).strip().split("?")[0].rstrip("/"))
+                    for m in mappings
+                    if m.get("url") and m.get("book_id") is not None
+                    and (self.bookwalker_provider.parse_url_info(str(m["url"])) or ("",))[0] in ("volume", "chapter")
+                ])
+            except Exception as map_err:
+                logger.debug(f"Could not persist book mappings: {map_err}")
         if item.get("selected_provider") == "bookwalker" and "/series/" in series_url.lower():
             try:
                 mapped_urls = [str(m.get("url")).strip() for m in mappings if m.get("url")]
@@ -1644,6 +1654,13 @@ class MetadataMappingService:
         if not entries:
             await self.db.sync_missing_books_for_series(sid, library_id, series_name, "bookwalker", series_url, [])
             return {"series_id": sid, "missing_count": 0}
+
+        try:
+            stored_urls = await self.db.get_book_provider_mapping_urls(sid, "bookwalker")
+        except Exception:
+            stored_urls = []
+        if stored_urls:
+            mapped_urls = list(mapped_urls or []) + stored_urls
 
         explicit_codes: set[str] = set()
         explicit_urls: set[str] = set()

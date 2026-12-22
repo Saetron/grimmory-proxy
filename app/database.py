@@ -377,6 +377,14 @@ CREATE TABLE IF NOT EXISTS missing_series_books (
 );
 CREATE INDEX IF NOT EXISTS idx_missing_series_books_active ON missing_series_books(dismissed, series_name, kind, number);
 CREATE INDEX IF NOT EXISTS idx_missing_series_books_series ON missing_series_books(series_id, provider);
+
+CREATE TABLE IF NOT EXISTS book_provider_mappings (
+    book_id INTEGER NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'bookwalker',
+    url TEXT NOT NULL,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (book_id, provider)
+);
 """
 
 
@@ -5456,6 +5464,34 @@ class Database:
 
         await self._execute_write_with_retry(_op, "set_missing_books_dismissed_bulk")
         return updated
+
+    async def upsert_book_provider_mappings(self, rows: List[Tuple[int, str, str]]) -> None:
+        """Persist manual per-book provider volume/chapter mappings: (book_id, provider, url)."""
+        if not rows:
+            return
+
+        async def _op(db):
+            await db.executemany(
+                """
+                INSERT INTO book_provider_mappings (book_id, provider, url) VALUES (?, ?, ?)
+                ON CONFLICT(book_id, provider) DO UPDATE SET url = excluded.url, updated_at = CURRENT_TIMESTAMP
+                """,
+                rows,
+            )
+
+        await self._execute_write_with_retry(_op, "upsert_book_provider_mappings")
+
+    async def get_book_provider_mapping_urls(self, series_id: str, provider: str = "bookwalker") -> List[str]:
+        async with self.get_db() as db:
+            cur = await db.execute(
+                """
+                SELECT m.url FROM book_provider_mappings m
+                JOIN books b ON b.id = m.book_id
+                WHERE b.series_id = ? AND b.deleted = 0 AND m.provider = ?
+                """,
+                (str(series_id), provider),
+            )
+            return [r[0] for r in await cur.fetchall()]
 
     async def get_mapped_bookwalker_series(self) -> List[Dict[str, Any]]:
         async with self.get_db() as db:

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.14.7] - 2026-12-22
 
+### Fixed
+- **Missing Books ignored manual volume mappings**: per-book BookWalker volume/chapter mappings chosen in the manual search modal are now persisted (`book_provider_mappings` table) and used by `refresh_missing_books_for_series()` (including full refreshes), so oddly named books mapped by hand are no longer listed as missing.
+
 ### Added
 - **Koakuma Option in Manual Match Search Modal (`/mapping`)**:
   - Added **Koakuma (live)** as an opt-in (unchecked by default) source checkbox in `#manual-search-modal` for both books and series (`app/static/mapping.js`), keeping local DB searches instant while allowing users to query Koakuma live on demand.
