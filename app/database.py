@@ -4541,8 +4541,11 @@ class Database:
         clauses: List[str] = []
         params: List[Any] = []
         if status:
-            clauses.append("status = ?")
-            params.append(status)
+            if status == "pending_fetch":
+                clauses.append("status IN ('pending_fetch', 'fetching')")
+            else:
+                clauses.append("status = ?")
+                params.append(status)
         if target_type:
             clauses.append("target_type = ?")
             params.append(target_type)
@@ -4663,7 +4666,9 @@ class Database:
 
         async def _op(db):
             nonlocal cleared
-            if status:
+            if status == "pending_fetch":
+                cur = await db.execute("DELETE FROM metadata_mapping_queue WHERE status IN ('pending_fetch', 'fetching')")
+            elif status:
                 cur = await db.execute("DELETE FROM metadata_mapping_queue WHERE status = ?", (status,))
             else:
                 cur = await db.execute("DELETE FROM metadata_mapping_queue")
@@ -4671,6 +4676,45 @@ class Database:
 
         await self._execute_write_with_retry(_op, "clear_mapping_queue")
         return cleared
+
+    async def get_mapping_queue_items_by_status(self, status: Optional[str] = None) -> List[Dict[str, Any]]:
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            if status == "pending_fetch":
+                cur = await db.execute(
+                    "SELECT * FROM metadata_mapping_queue WHERE status IN ('pending_fetch', 'fetching') ORDER BY id ASC"
+                )
+            elif status:
+                cur = await db.execute(
+                    "SELECT * FROM metadata_mapping_queue WHERE status = ? ORDER BY id ASC",
+                    (status,),
+                )
+            else:
+                cur = await db.execute("SELECT * FROM metadata_mapping_queue ORDER BY id ASC")
+            rows = await cur.fetchall()
+            return [self._row_to_mapping_item(r) for r in rows]
+
+    async def requeue_mapping_items(self, queue_ids: List[int]) -> int:
+        clean_ids = [int(qid) for qid in queue_ids if qid is not None]
+        if not clean_ids:
+            return 0
+        updated = 0
+
+        async def _op(db):
+            nonlocal updated
+            placeholders = ",".join("?" for _ in clean_ids)
+            cur = await db.execute(
+                f"""
+                UPDATE metadata_mapping_queue
+                SET status = 'pending_fetch', error_message = NULL, updated_at = CURRENT_TIMESTAMP
+                WHERE id IN ({placeholders})
+                """,
+                clean_ids,
+            )
+            updated = cur.rowcount or 0
+
+        await self._execute_write_with_retry(_op, "requeue_mapping_items")
+        return updated
 
     async def reset_stale_fetching_mapping_items(self) -> int:
         reset_cnt = 0

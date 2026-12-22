@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.14.5] - 2026-12-22
 
 ### Added
+- **Per-Queue Bulk Actions (`Reapply All` & `Remove All`) on `/mapping`**:
+  - Added **Reapply All** and **Remove All** buttons to every metadata mapping queue tab (`Ready for Review`, `Queued`, `No Match`, `Applied`, `Rejected`, `Errors`, `All`) backed by `POST /admin/api/mapping/queue/reapply` and enhanced `POST /admin/api/mapping/queue/clear` (`app/database.py`, `app/services/metadata_mapping.py`, `app/routers/admin_mapping.py`, `app/templates/mapping.html`, `app/static/mapping.js`).
+  - `Reapply All` re-applies items with matched candidates using current default policies and rules (or re-queues unmatched items for fetching); `Remove All` cleanly stops the worker when clearing queued items and matches both `pending_fetch` and `fetching` rows so the list always matches the badge count.
 - **Automatic Taxonomy Casing & Case-Only Duplicate Merging**:
   - Added `METADATA_TAXONOMY_CASE_MODES` (`none`, `lowercase`, `capitalize`, `title`, `uppercase` per field across `tag`, `genre`, `mood`, `publisher`, `language`, `author`) and `METADATA_MERGE_CASE_DUPLICATES` (`app/config.py`, `app/routers/admin_metadata.py`, `/metadata`, `/settings#metadata-rules-settings`).
   - Integrated post-rule casing transformation and two-pass case-only duplicate merging across `MetadataRuleService` previews/runs/scheduled runs (`app/services/metadata_rules.py`), `SyncService` (`app/services/sync.py`), and `MetadataMappingService` (`app/services/metadata_mapping.py`), including detection and Grimmory writeback of same-book raw case duplicates (e.g. `["Drama", "drama"]`).

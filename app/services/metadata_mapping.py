@@ -1148,3 +1148,82 @@ class MetadataMappingService:
             "fetch_errors": fetch_errors,
             "matched_rule_ids": all_matched_rule_ids,
         }
+
+    async def reapply_queue(
+        self,
+        status: Optional[str] = None,
+        merge_mode: Optional[str] = None,
+        field_modes: Optional[Dict[str, str]] = None,
+        apply_rules: Optional[bool] = None,
+        writeback: Optional[bool] = None,
+        token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        prefs = self.get_mapping_preferences()
+        eff_merge = merge_mode if merge_mode in ("fill_missing", "merge", "overwrite") else "fill_missing"
+        eff_modes = (
+            normalize_mapping_field_modes(field_modes)
+            if field_modes is not None
+            else dict(prefs["mapping_field_modes"])
+        )
+        eff_rules = bool(prefs["mapping_apply_rules"]) if apply_rules is None else bool(apply_rules)
+        eff_wb = bool(prefs["mapping_writeback_enabled"]) if writeback is None else bool(writeback)
+
+        norm_status = (status or "").strip() or None
+        items = await self.db.get_mapping_queue_items_by_status(norm_status)
+
+        applied_items = 0
+        affected_books = 0
+        written_back_books = 0
+        error_count = 0
+        errors: List[str] = []
+        to_requeue: List[int] = []
+
+        for idx, item in enumerate(items, start=1):
+            qid = int(item["id"])
+            proposed = item.get("proposed_metadata")
+            has_candidate = isinstance(proposed, dict) and bool(proposed)
+            if has_candidate and norm_status != "pending_fetch":
+                try:
+                    res = await self.approve_item(
+                        qid,
+                        merge_mode=eff_merge,
+                        field_modes=eff_modes,
+                        apply_rules=eff_rules,
+                        writeback=eff_wb,
+                        token=token,
+                    )
+                    if res:
+                        applied_items += 1
+                        affected_books += int(res.get("affected_books") or 0)
+                        written_back_books += int(res.get("written_back_books") or 0)
+                        res_errs = int(res.get("error_count") or 0)
+                        if res_errs:
+                            error_count += res_errs
+                            if len(errors) < 10:
+                                errors.append(f"{item.get('target_name') or qid}: {res_errs} writeback error(s)")
+                except Exception as exc:
+                    error_count += 1
+                    if len(errors) < 10:
+                        errors.append(f"{item.get('target_name') or qid}: {exc}")
+                    logger.warning(f"Bulk reapply failed for queue item {qid}: {exc}")
+            else:
+                to_requeue.append(qid)
+            if idx % 20 == 0:
+                await asyncio.sleep(0)
+
+        requeued_items = 0
+        if to_requeue:
+            requeued_items = await self.db.requeue_mapping_items(to_requeue)
+            self.start_worker()
+
+        return {
+            "status_filter": norm_status or "all",
+            "total_matched": len(items),
+            "applied_items": applied_items,
+            "requeued_items": requeued_items,
+            "affected_books": affected_books,
+            "written_back_books": written_back_books,
+            "error_count": error_count,
+            "errors": errors,
+            "worker": self.get_worker_status(),
+        }

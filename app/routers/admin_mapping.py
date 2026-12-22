@@ -51,6 +51,14 @@ class ClearQueueRequest(BaseModel):
     status: Optional[str] = None
 
 
+class ReapplyQueueRequest(BaseModel):
+    status: Optional[str] = None
+    merge_mode: Optional[Literal["fill_missing", "merge", "overwrite"]] = None
+    field_modes: Optional[Dict[str, str]] = None
+    apply_rules: Optional[bool] = None
+    writeback: Optional[bool] = None
+
+
 class ManualMatchRequest(BaseModel):
     target_type: Literal["book", "series"] = "book"
     target_id: str
@@ -356,9 +364,32 @@ def get_admin_mapping_router(
     ) -> Dict[str, Any]:
         await require_admin_session(request)
         status_filter = body.status if body else None
+        if status_filter in (None, "", "pending_fetch"):
+            mapping_service.stop_worker()
         removed = await db.clear_mapping_queue(status=status_filter or None)
         counts = await db.get_mapping_queue_counts()
-        return {"removed": removed, "counts": counts}
+        return {"removed": removed, "counts": counts, "worker": mapping_service.get_worker_status()}
+
+    @router.post("/admin/api/mapping/queue/reapply")
+    async def reapply_mapping_queue(
+        request: Request,
+        body: Optional[ReapplyQueueRequest] = None,
+    ) -> Dict[str, Any]:
+        user = await require_admin_session(request)
+        req = body or ReapplyQueueRequest()
+        try:
+            res = await mapping_service.reapply_queue(
+                status=req.status or None,
+                merge_mode=req.merge_mode,
+                field_modes=req.field_modes,
+                apply_rules=req.apply_rules,
+                writeback=req.writeback,
+                token=getattr(user, "token", None),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        counts = await db.get_mapping_queue_counts()
+        return {**res, "counts": counts}
 
     @router.get("/admin/api/mapping/catalog")
     async def list_catalog_for_manual_match(

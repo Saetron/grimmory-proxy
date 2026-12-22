@@ -8105,6 +8105,56 @@
         }
       }
     },
+    "/admin/api/mapping/queue/reapply": {
+      "post": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Reapply Mapping Queue",
+        "operationId": "reapply_mapping_queue_admin_api_mapping_queue_reapply_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ReapplyQueueRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Reapply Mapping Queue Admin Api Mapping Queue Reapply Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/api/mapping/catalog": {
       "get": {
         "tags": [
@@ -10450,6 +10500,75 @@
         },
         "type": "object",
         "title": "ReadProgressUpdateDto"
+      },
+      "ReapplyQueueRequest": {
+        "properties": {
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          },
+          "merge_mode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "fill_missing",
+                  "merge",
+                  "overwrite"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Merge Mode"
+          },
+          "field_modes": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Field Modes"
+          },
+          "apply_rules": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Apply Rules"
+          },
+          "writeback": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Writeback"
+          }
+        },
+        "type": "object",
+        "title": "ReapplyQueueRequest"
       },
       "SelectCandidateRequest": {
         "properties": {

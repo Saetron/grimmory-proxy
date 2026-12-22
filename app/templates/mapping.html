@@ -233,9 +233,13 @@
   <div class="mapping-workspace">
     <!-- Left Column: Queue List -->
     <div class="panel-card" style="margin-bottom: 0; display: flex; flex-direction: column;">
-      <div class="panel-header" style="margin-bottom: 0.75rem;">
+      <div class="panel-header" style="margin-bottom: 0.65rem;">
         <div class="panel-title">Queue Items</div>
         <span id="queue-total-label" style="font-size: 0.78rem; color: var(--color-text-muted);">0 items</span>
+      </div>
+      <div id="queue-bulk-actions" style="display: flex; gap: 0.45rem; flex-wrap: wrap; margin-bottom: 0.7rem;">
+        <button type="button" id="btn-queue-reapply-all" class="btn btn-secondary btn-sm" style="flex: 1; min-width: 110px;">Reapply All</button>
+        <button type="button" id="btn-queue-remove-all" class="btn btn-danger-ghost btn-sm" style="flex: 1; min-width: 110px;">Remove All</button>
       </div>
       <div id="mapping-queue-list" class="mapping-queue-list"></div>
       <div id="queue-pagination" style="display: flex; justify-content: space-between; align-items: center; margin-top: 0.75rem; font-size: 0.8rem;">

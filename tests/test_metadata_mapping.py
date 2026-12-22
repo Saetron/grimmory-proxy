@@ -1522,3 +1522,142 @@ async def test_bookwalker_chapters_descriptions_isbn_policies_and_series_modal(t
                 await wdb.execute("DELETE FROM series WHERE id IN ('950-epub', '951-epub')")
                 await wdb.execute("DELETE FROM libraries WHERE id = 95")
                 await wdb.commit()
+
+
+@pytest.mark.asyncio
+async def test_mapping_queue_bulk_reapply_and_remove_all(tmp_path, monkeypatch):
+    # 1. Verify UI buttons present with zero inline onclick=
+    html_text = Path("app/templates/mapping.html").read_text(encoding="utf-8")
+    js_text = Path("app/static/mapping.js").read_text(encoding="utf-8")
+    assert "btn-queue-reapply-all" in html_text
+    assert "btn-queue-remove-all" in html_text
+    assert "onclick=" not in html_text.lower()
+    assert "onclick=" not in js_text.lower()
+
+    await app_db.connect()
+    AuthService.cache_session(_admin_session())
+    admin_headers = {"Authorization": "Bearer tok_mapping_admin"}
+
+    orig_cfg_path = settings.config_path
+    orig_wb = settings.mapping_writeback_enabled
+    orig_rules = settings.mapping_apply_rules
+    orig_modes = dict(settings.mapping_field_modes or {})
+    monkeypatch.setattr(settings, "config_path", str(tmp_path / "bulk_cfg.json"))
+
+    captured_wb = {}
+
+    async def _mock_update_meta(book_id, metadata, clear_flags=None, replace_mode="REPLACE_WHEN_PROVIDED", token=None):
+        captured_wb[int(book_id)] = metadata
+        return {"ok": True}
+
+    monkeypatch.setattr(grimmory_client, "update_book_metadata", _mock_update_meta)
+    monkeypatch.setattr(metadata_mapping_service, "start_worker", lambda: {"status": "mocked", "is_running": False})
+
+    await app_db.upsert_libraries([{"id": 96, "name": "BulkQueueLib", "paths": [{"path": "/bulk"}]}])
+    await app_db.upsert_series_batch([
+        {"id": "960-epub", "library_id": 96, "name": "Bulk Series", "slug": "bulk-series", "books_count": 3, "raw_json": json.dumps({"id": "960-epub", "name": "Bulk Series"})},
+    ])
+    await app_db.upsert_books_batch([
+        {"id": 9601, "series_id": "960-epub", "library_id": 96, "name": "Bulk Book 1", "number": 1.0, "raw_json": json.dumps({"id": 9601, "metadata": {"title": "Bulk Book 1"}})},
+        {"id": 9602, "series_id": "960-epub", "library_id": 96, "name": "Bulk Book 2", "number": 2.0, "raw_json": json.dumps({"id": 9602, "metadata": {"title": "Bulk Book 2"}})},
+        {"id": 9603, "series_id": "960-epub", "library_id": 96, "name": "Bulk Book 3", "number": 3.0, "raw_json": json.dumps({"id": 9603, "metadata": {"title": "Bulk Book 3"}})},
+    ])
+
+    created_qids = []
+    try:
+        q_applied = await app_db.upsert_manual_mapping_item({
+            "target_type": "book", "target_id": "9601", "target_name": "Bulk Book 1", "library_id": 96,
+            "series_name": "Bulk Series", "volume_number": 1.0, "providers": ["bookwalker"],
+        })
+        created_qids.append(q_applied["id"])
+        await app_db.update_mapping_queue_item(q_applied["id"], {
+            "status": "applied",
+            "selected_provider": "bookwalker",
+            "selected_url": "https://bookwalker.com/volume/B1/bulk-1",
+            "proposed_metadata": {"tags": ["Fantasy"], "isbn": "9798891402799"},
+        })
+
+        q_nomatch = await app_db.upsert_manual_mapping_item({
+            "target_type": "book", "target_id": "9602", "target_name": "Bulk Book 2", "library_id": 96,
+            "series_name": "Bulk Series", "volume_number": 2.0, "providers": ["bookwalker"],
+        })
+        created_qids.append(q_nomatch["id"])
+        await app_db.update_mapping_queue_item(q_nomatch["id"], {"status": "no_match", "proposed_metadata": None})
+
+        q_rejected = await app_db.upsert_manual_mapping_item({
+            "target_type": "book", "target_id": "9603", "target_name": "Bulk Book 3", "library_id": 96,
+            "series_name": "Bulk Series", "volume_number": 3.0, "providers": ["bookwalker"],
+        })
+        created_qids.append(q_rejected["id"])
+        await app_db.update_mapping_queue_item(q_rejected["id"], {"status": "rejected", "proposed_metadata": None})
+
+        settings.save_config_file({
+            "mapping_writeback_enabled": True,
+            "mapping_apply_rules": True,
+            "mapping_field_modes": {"isbn": "overwrite", "tags": "merge"},
+        })
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # 2. Reapply All on 'applied' re-applies candidate with updated ISBN overwrite policy
+            re_app = await client.post(
+                "/admin/api/mapping/queue/reapply",
+                json={"status": "applied"},
+                headers=admin_headers,
+            )
+            assert re_app.status_code == 200
+            re_data = re_app.json()
+            assert re_data["applied_items"] == 1
+            assert re_data["requeued_items"] == 0
+            assert re_data["affected_books"] == 1
+            assert captured_wb[9601]["isbn13"] == "9798891402799"
+            assert "Fantasy" in captured_wb[9601]["tags"]
+
+            # 3. Reapply All on 'no_match' re-queues items back to 'pending_fetch'
+            re_nm = await client.post(
+                "/admin/api/mapping/queue/reapply",
+                json={"status": "no_match"},
+                headers=admin_headers,
+            )
+            assert re_nm.status_code == 200
+            assert re_nm.json()["requeued_items"] == 1
+            nm_after = await app_db.get_mapping_queue_item(q_nomatch["id"])
+            assert nm_after["status"] == "pending_fetch"
+
+            # 4. Queued tab list includes both 'pending_fetch' and 'fetching'
+            await app_db.update_mapping_queue_item(q_nomatch["id"], {"status": "fetching"})
+            q_list = await client.get("/admin/api/mapping/queue?status=pending_fetch", headers=admin_headers)
+            assert q_list.status_code == 200
+            assert any(i["id"] == q_nomatch["id"] for i in q_list.json()["items"])
+
+            # 5. Remove All on 'rejected' removes only rejected item
+            clr_rej = await client.post(
+                "/admin/api/mapping/queue/clear",
+                json={"status": "rejected"},
+                headers=admin_headers,
+            )
+            assert clr_rej.status_code == 200
+            assert clr_rej.json()["removed"] == 1
+            assert await app_db.get_mapping_queue_item(q_rejected["id"]) is None
+            assert await app_db.get_mapping_queue_item(q_applied["id"]) is not None
+
+            # 6. Remove All on 'pending_fetch' also clears 'fetching' items
+            clr_pf = await client.post(
+                "/admin/api/mapping/queue/clear",
+                json={"status": "pending_fetch"},
+                headers=admin_headers,
+            )
+            assert clr_pf.status_code == 200
+            assert clr_pf.json()["removed"] >= 1
+            assert await app_db.get_mapping_queue_item(q_nomatch["id"]) is None
+    finally:
+        settings.config_path = orig_cfg_path
+        settings.mapping_writeback_enabled = orig_wb
+        settings.mapping_apply_rules = orig_rules
+        settings.mapping_field_modes = orig_modes
+        for qid in created_qids:
+            await app_db.delete_mapping_queue_item(qid)
+        async with app_db.write_db() as wdb:
+            await wdb.execute("DELETE FROM books WHERE id IN (9601, 9602, 9603)")
+            await wdb.execute("DELETE FROM series WHERE id = '960-epub'")
+            await wdb.execute("DELETE FROM libraries WHERE id = 96")
+            await wdb.commit()

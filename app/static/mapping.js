@@ -263,10 +263,21 @@
     const pageInfoEl = document.getElementById("queue-page-info");
     const prevBtn = document.getElementById("btn-page-prev");
     const nextBtn = document.getElementById("btn-page-next");
+    const reapplyAllBtn = document.getElementById("btn-queue-reapply-all");
+    const removeAllBtn = document.getElementById("btn-queue-remove-all");
     if (!listEl) return;
 
     clearNode(listEl);
     if (totalEl) totalEl.textContent = `${state.total} item${state.total === 1 ? "" : "s"}`;
+    const activeTabLabel = state.statusFilter ? (STATUS_LABELS[state.statusFilter] || state.statusFilter) : "All";
+    if (reapplyAllBtn) {
+      reapplyAllBtn.disabled = state.total <= 0;
+      reapplyAllBtn.title = `Reapply all items in "${activeTabLabel}" queue (re-queues items without matches)`;
+    }
+    if (removeAllBtn) {
+      removeAllBtn.disabled = state.total <= 0;
+      removeAllBtn.title = `Remove all items in "${activeTabLabel}" queue`;
+    }
     const totalPages = Math.max(1, Math.ceil(state.total / state.size));
     if (pageInfoEl) pageInfoEl.textContent = `Page ${state.page + 1} of ${totalPages}`;
     if (prevBtn) prevBtn.disabled = state.page <= 0;
@@ -873,6 +884,74 @@
         await loadQueue(true);
       } catch (err) {
         showBanner(err.message, true);
+      }
+    });
+
+    document.getElementById("btn-queue-reapply-all")?.addEventListener("click", async () => {
+      if (state.total <= 0) return;
+      const tabLabel = state.statusFilter ? (STATUS_LABELS[state.statusFilter] || state.statusFilter) : "All";
+      if (!window.confirm(`Reapply all ${state.total} item(s) in "${tabLabel}"?\n\nItems with matched metadata will be re-applied using your saved policies & rules; items without matches will be re-queued for fetching.`)) {
+        return;
+      }
+      const btn = document.getElementById("btn-queue-reapply-all");
+      const origText = btn ? btn.textContent : "Reapply All";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Reapplying...";
+      }
+      try {
+        const res = await apiJson("/admin/api/mapping/queue/reapply", {
+          method: "POST",
+          body: { status: state.statusFilter || null },
+        });
+        updateCounts(res.counts);
+        if (res.worker) updateWorkerCard(res.worker);
+        if (res.worker?.is_running) ensurePolling(true);
+        const parts = [];
+        if (res.applied_items) {
+          parts.push(`reapplied ${res.applied_items} item(s) (${res.affected_books || 0} book(s), ${res.written_back_books || 0} written back)`);
+        }
+        if (res.requeued_items) {
+          parts.push(`re-queued ${res.requeued_items} item(s) for fetching`);
+        }
+        if (!parts.length) parts.push("no items required updates");
+        const errSuffix = res.error_count ? ` — ${res.error_count} error(s)` : "";
+        showBanner(`"${tabLabel}": ${parts.join(", ")}${errSuffix}.`, Boolean(res.error_count));
+        await loadQueue(true);
+      } catch (err) {
+        showBanner(err.message, true);
+      } finally {
+        if (btn) {
+          btn.textContent = origText;
+          btn.disabled = state.total <= 0;
+        }
+      }
+    });
+
+    document.getElementById("btn-queue-remove-all")?.addEventListener("click", async () => {
+      if (state.total <= 0) return;
+      const tabLabel = state.statusFilter ? (STATUS_LABELS[state.statusFilter] || state.statusFilter) : "All";
+      if (!window.confirm(`Remove all ${state.total} item(s) from the "${tabLabel}" queue?`)) {
+        return;
+      }
+      const btn = document.getElementById("btn-queue-remove-all");
+      if (btn) btn.disabled = true;
+      try {
+        const res = await apiJson("/admin/api/mapping/queue/clear", {
+          method: "POST",
+          body: { status: state.statusFilter || null },
+        });
+        updateCounts(res.counts);
+        if (res.worker) updateWorkerCard(res.worker);
+        state.selectedQueueId = null;
+        state.selectedItem = null;
+        state.page = 0;
+        showBanner(`Removed ${res.removed || 0} item(s) from "${tabLabel}".`);
+        await loadQueue(false);
+      } catch (err) {
+        showBanner(err.message, true);
+      } finally {
+        if (btn) btn.disabled = state.total <= 0;
       }
     });
 
