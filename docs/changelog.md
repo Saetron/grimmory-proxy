@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `GET /admin/api/mapping/queue/{queue_id}/bookwalker-series-map`, `POST /admin/api/mapping/queue/{queue_id}/bookwalker-series-apply`, and the `#bw-series-modal` confirmation dialog on `/mapping` (`app/templates/mapping.html`, `app/static/mapping.js`, `app/static/style.css`). When mapping a BOOK☆WALKER `/series/...` URL to a local series, users confirm or adjust suggested volume/chapter URLs per local book (or skip / apply series fallback) so each volume/chapter pulls its own metadata instead of overwriting every book with series text.
 
 ### Fixed
+- **Grimmory HTML Description Line Breaks**:
+  - Converted newline sequences in descriptions to `<br/><br/>` on Grimmory writeback (`format_description_for_grimmory()` in `app/services/metadata_rules.py` and `app/services/metadata_mapping.py`), including upgrading existing `\n` descriptions when reapplying queue items, while keeping plain newlines inside local diffs/rules.
 - **BOOK☆WALKER Combined Description Extraction**:
   - Fixed `BookWalkerProvider` truncating either the short teaser blurb or the expanded "Read more" description (`_extract_rsc_expanded_description`, `_combine_descriptions`): now extracts the multiline expanded description from Next.js RSC `self.__next_f.push(...)` chunks (falling back to `<meta name="description">`) and combines both the short JSON-LD teaser and expanded text separated by `\n\n` when neither contains the other.
 

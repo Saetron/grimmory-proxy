@@ -1201,6 +1201,7 @@ async def test_provider_url_validation_rejects_spoofed_hosts(tmp_path):
 async def test_bookwalker_chapters_descriptions_isbn_policies_and_series_modal(tmp_path, monkeypatch):
     from app.services.metadata_mapping import merge_candidate_into_book_raw
     from app.services.metadata_providers.bookwalker import _combine_descriptions
+    from app.services.metadata_rules import format_description_for_grimmory
 
     # 1. Verify UI has modal & ISBN preference select with zero inline onclick=
     html_text = Path("app/templates/mapping.html").read_text(encoding="utf-8")
@@ -1457,7 +1458,9 @@ async def test_bookwalker_chapters_descriptions_isbn_policies_and_series_modal(t
                 assert "isbn13" not in wb_9503[-1][1]
                 assert "KeepMe" in wb_9503[-1][1].get("tags", [])
                 assert "Comedy" in wb_9503[-1][1].get("tags", [])
-                assert wb_9503[-1][1].get("description") == combined
+                assert wb_9503[-1][1].get("description") == format_description_for_grimmory(combined)
+                assert "\n" not in wb_9503[-1][1].get("description", "")
+                assert "<br/><br/>" in wb_9503[-1][1].get("description", "")
 
                 # Series manual URL must NOT auto-spread — returns needs_bookwalker_series_mapping
                 captured_writebacks.clear()
@@ -1505,9 +1508,9 @@ async def test_bookwalker_chapters_descriptions_isbn_policies_and_series_modal(t
                 wb_map = {bid: meta for bid, meta, _ in captured_writebacks}
                 assert wb_map[9501]["isbn13"] == "9798891402799"
                 assert wb_map[9502]["isbn13"] == "9798891402805"
-                assert wb_map[9501]["description"] == combined
-                assert "Chapter 2 teaser!" in wb_map[9502]["description"]
-                assert "Things spiral out of control." in wb_map[9502]["description"]
+                assert wb_map[9501]["description"] == format_description_for_grimmory(combined)
+                assert "\n" not in wb_map[9501]["description"]
+                assert "Chapter 2 teaser!<br/><br/>Wein schemes even harder in chapter 2.<br/><br/>Things spiral out of control." in wb_map[9502]["description"]
                 assert "LocalKeep" in wb_map[9501]["tags"]
                 assert "Comedy" in wb_map[9501]["tags"]
         finally:
@@ -1558,7 +1561,7 @@ async def test_mapping_queue_bulk_reapply_and_remove_all(tmp_path, monkeypatch):
         {"id": "960-epub", "library_id": 96, "name": "Bulk Series", "slug": "bulk-series", "books_count": 3, "raw_json": json.dumps({"id": "960-epub", "name": "Bulk Series"})},
     ])
     await app_db.upsert_books_batch([
-        {"id": 9601, "series_id": "960-epub", "library_id": 96, "name": "Bulk Book 1", "number": 1.0, "raw_json": json.dumps({"id": 9601, "metadata": {"title": "Bulk Book 1"}})},
+        {"id": 9601, "series_id": "960-epub", "library_id": 96, "name": "Bulk Book 1", "number": 1.0, "raw_json": json.dumps({"id": 9601, "metadata": {"title": "Bulk Book 1", "description": "Para 1\n\nPara 2"}})},
         {"id": 9602, "series_id": "960-epub", "library_id": 96, "name": "Bulk Book 2", "number": 2.0, "raw_json": json.dumps({"id": 9602, "metadata": {"title": "Bulk Book 2"}})},
         {"id": 9603, "series_id": "960-epub", "library_id": 96, "name": "Bulk Book 3", "number": 3.0, "raw_json": json.dumps({"id": 9603, "metadata": {"title": "Bulk Book 3"}})},
     ])
@@ -1574,7 +1577,7 @@ async def test_mapping_queue_bulk_reapply_and_remove_all(tmp_path, monkeypatch):
             "status": "applied",
             "selected_provider": "bookwalker",
             "selected_url": "https://bookwalker.com/volume/B1/bulk-1",
-            "proposed_metadata": {"tags": ["Fantasy"], "isbn": "9798891402799"},
+            "proposed_metadata": {"tags": ["Fantasy"], "isbn": "9798891402799", "description": "Para 1\n\nPara 2"},
         })
 
         q_nomatch = await app_db.upsert_manual_mapping_item({
@@ -1611,6 +1614,7 @@ async def test_mapping_queue_bulk_reapply_and_remove_all(tmp_path, monkeypatch):
             assert re_data["affected_books"] == 1
             assert captured_wb[9601]["isbn13"] == "9798891402799"
             assert "Fantasy" in captured_wb[9601]["tags"]
+            assert captured_wb[9601]["description"] == "Para 1<br/><br/>Para 2"
 
             # 3. Reapply All on 'no_match' re-queues items back to 'pending_fetch'
             re_nm = await client.post(

@@ -68,6 +68,24 @@ DEFAULT_PROVIDERS = ("mangabaka", "jnovel", "bookwalker")
 ALL_PROVIDERS = ("mangabaka", "jnovel", "bookwalker", "koakuma")
 
 
+def _description_force_fields(
+    final_snap: Dict[str, Any],
+    merge_mode: str = "fill_missing",
+    selected_fields: Optional[Iterable[str]] = None,
+    field_modes: Optional[Dict[str, str]] = None,
+) -> set:
+    if selected_fields is not None and "description" not in set(selected_fields):
+        return set()
+    if isinstance(field_modes, dict):
+        desc_mode = str(field_modes.get("description") or "").strip().lower()
+        if desc_mode == "ignore":
+            return set()
+    desc_val = str(final_snap.get("description") or "")
+    if "\n" in desc_val or "\r" in desc_val:
+        return {"description"}
+    return set()
+
+
 def _normalize_isbn(raw: Any) -> str:
     cleaned = "".join(ch for ch in str(raw or "") if ch.isdigit() or ch in ("x", "X")).upper()
     if len(cleaned) in (10, 13):
@@ -775,7 +793,10 @@ class MetadataMappingService:
             final_raw = merged_raw
 
         final_snap = _extract_book_snapshot(final_raw)
-        wb_meta, wb_clear = build_grimmory_writeback_payload(sample_raw, baseline_snap, final_snap)
+        desc_force = _description_force_fields(final_snap, merge_mode, selected_fields, field_modes)
+        wb_meta, wb_clear = build_grimmory_writeback_payload(
+            sample_raw, baseline_snap, final_snap, force_fields=desc_force
+        )
         _apply_extra_writeback_fields(wb_meta, baseline_snap, final_snap)
 
         return {
@@ -859,8 +880,9 @@ class MetadataMappingService:
                 final_raw = merged_dict
 
             final_snap = _extract_book_snapshot(final_raw)
+            desc_force = _description_force_fields(final_snap, merge_mode, selected_fields, field_modes)
             wb_meta, wb_clear = build_grimmory_writeback_payload(
-                baseline_dict, baseline_snap, final_snap
+                baseline_dict, baseline_snap, final_snap, force_fields=desc_force
             )
             _apply_extra_writeback_fields(wb_meta, baseline_snap, final_snap)
 
@@ -1098,7 +1120,10 @@ class MetadataMappingService:
                 final_raw = merged_dict
 
             final_snap = _extract_book_snapshot(final_raw)
-            wb_meta, wb_clear = build_grimmory_writeback_payload(baseline_dict, baseline_snap, final_snap)
+            desc_force = _description_force_fields(final_snap, merge_mode, selected_fields, field_modes)
+            wb_meta, wb_clear = build_grimmory_writeback_payload(
+                baseline_dict, baseline_snap, final_snap, force_fields=desc_force
+            )
             _apply_extra_writeback_fields(wb_meta, baseline_snap, final_snap)
             approved_up = merge_writeback_into_upstream(baseline_dict, wb_meta, wb_clear) if (wb_meta or wb_clear) else baseline_dict
 

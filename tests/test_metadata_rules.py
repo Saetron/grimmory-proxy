@@ -511,10 +511,17 @@ def test_description_line_removal_rewrite_and_ordering():
     assert res["after"]["age_rating"] == 18
     assert res["after"]["description"] == "An epic adventure begins.\n\nPublication: Ongoing"
     assert res["writeback_metadata"] == {
-        "description": "An epic adventure begins.\n\nPublication: Ongoing",
+        "description": "An epic adventure begins.<br/><br/>Publication: Ongoing",
         "ageRating": 18,
     }
     assert res["writeback_clear_flags"] == {}
+
+    from app.services.metadata_rules import format_description_for_grimmory
+    assert format_description_for_grimmory("Line 1\nLine 2") == "Line 1<br/><br/>Line 2"
+    assert format_description_for_grimmory("Para 1\n\nPara 2") == "Para 1<br/><br/>Para 2"
+    assert format_description_for_grimmory("Win 1\r\nWin 2") == "Win 1<br/><br/>Win 2"
+    assert format_description_for_grimmory("A<br/>\nB") == "A<br/><br/>B"
+    assert format_description_for_grimmory("Already<br/><br/>Formatted") == "Already<br/><br/>Formatted"
 
     # Reversed order (remove before set_age_rating) -> line removed, age rating not set
     res_rev = evaluate_book_rules(raw_book, library_id=1, rules=[rules_rate_then_remove[1], rules_rate_then_remove[0]])

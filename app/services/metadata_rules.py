@@ -836,6 +836,22 @@ def _apply_normalization_to_state(
             state[singular] = _dedupe_strings(new_vals)
 
 
+_DESC_NEWLINE_BREAK_RE = re.compile(
+    r"(?:<br\s*/?>[ \t]*)*(?:\r\n|\r|\n)+(?:[ \t]*<br\s*/?>)*",
+    re.IGNORECASE,
+)
+
+
+def format_description_for_grimmory(description: str) -> str:
+    """Replaces newline sequences with `<br/><br/>` for Grimmory's HTML description renderer."""
+    if not description:
+        return ""
+    text = str(description).strip()
+    if not text:
+        return ""
+    return _DESC_NEWLINE_BREAK_RE.sub("<br/><br/>", text)
+
+
 def build_grimmory_writeback_payload(
     upstream_raw: Dict[str, Any],
     before: Dict[str, Any],
@@ -883,10 +899,13 @@ def build_grimmory_writeback_payload(
             payload_meta["categories"] = []
             clear_flags["categories"] = True
 
-    if before.get("description", "") != after.get("description", ""):
-        new_desc = after.get("description", "")
-        payload_meta["description"] = new_desc
-        if not new_desc:
+    before_desc = before.get("description", "")
+    after_desc = after.get("description", "")
+    formatted_after = format_description_for_grimmory(after_desc) if after_desc else ""
+    desc_changed = (before_desc != after_desc) and (before_desc != formatted_after)
+    if desc_changed or ("description" in forced and before_desc != formatted_after):
+        payload_meta["description"] = formatted_after
+        if not formatted_after:
             clear_flags["description"] = True
 
     if before.get("publisher", "") != after.get("publisher", ""):
