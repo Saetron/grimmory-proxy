@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Provider Filter for Mapping Queue**: `GET /admin/api/mapping/queue?provider=` and a provider dropdown in the Approval Queue; bulk Reapply/Remove All are disabled while a provider filter is active.
 
 ### Changed
+- Provider mapping stats now count every book covered by a provider (books of series mapped to it, individually mapped books, and saved per-volume BookWalker mappings), de-duplicated per book, instead of only individual book queue items.
 - Manual Match Table now defaults to the **Series** view.
 - **Per-Provider Overwrite Policies (`/mapping` and Settings tab)**: new `mapping_provider_field_modes` setting (`{provider: {field: mode}}`) lets every metadata provider override the global Fill / Merge / Overwrite / Ignore policy per field. Unset fields fall back to the global defaults. Enforced centrally in `merge_candidate_into_book_raw()` by the candidate's provider, configurable in a new provider×field grid in the mapping defaults panel.
 - **Koakuma Option in Manual Match Search Modal (`/mapping`)**:

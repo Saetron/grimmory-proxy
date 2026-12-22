@@ -4678,7 +4678,38 @@ class Database:
                     {"series": 0, "books": 0, "pending_series": 0, "pending_books": 0},
                 )
                 key = ("" if st == "applied" else "pending_") + ("series" if ttype == "series" else "books")
-                entry[key] += int(cnt or 0)
+                if key in ("series", "pending_series", "pending_books"):
+                    entry[key] += int(cnt or 0)
+            # Books covered by a provider: books of series mapped to it, individually mapped
+            # books, and per-volume BookWalker mappings (distinct per book).
+            cur = await db.execute(
+                """
+                SELECT provider, COUNT(DISTINCT book_id) FROM (
+                    SELECT q.selected_provider AS provider, b.id AS book_id
+                    FROM metadata_mapping_queue q
+                    JOIN books b ON b.series_id = q.target_id AND b.deleted = 0
+                    WHERE q.target_type = 'series' AND q.status = 'applied'
+                      AND q.selected_provider IS NOT NULL AND q.selected_provider != ''
+                    UNION ALL
+                    SELECT q.selected_provider, b.id
+                    FROM metadata_mapping_queue q
+                    JOIN books b ON CAST(b.id AS TEXT) = CAST(q.target_id AS TEXT) AND b.deleted = 0
+                    WHERE q.target_type = 'book' AND q.status = 'applied'
+                      AND q.selected_provider IS NOT NULL AND q.selected_provider != ''
+                    UNION ALL
+                    SELECT m.provider, b.id
+                    FROM book_provider_mappings m
+                    JOIN books b ON b.id = m.book_id AND b.deleted = 0
+                )
+                GROUP BY provider
+                """
+            )
+            for prov, cnt in await cur.fetchall():
+                entry = providers.setdefault(
+                    str(prov),
+                    {"series": 0, "books": 0, "pending_series": 0, "pending_books": 0},
+                )
+                entry["books"] = int(cnt or 0)
         rows = [
             {"provider": p, **v, "total": v["series"] + v["books"]}
             for p, v in providers.items()
