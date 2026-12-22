@@ -1,5 +1,4 @@
 import asyncio
-import copy
 import json
 import logging
 import random
@@ -718,6 +717,47 @@ def _select_canonical_case_map(
     return result
 
 
+def accumulate_case_counts(
+    counts: Dict[str, Dict[str, Dict[str, int]]],
+    snap: Dict[str, Any],
+    case_modes: Dict[str, str],
+) -> None:
+    """Accumulates dominant casing counts from a single book snapshot into `counts`."""
+    if not isinstance(snap, dict):
+        return
+    for singular, snap_key in _CASE_FIELD_MAP:
+        if case_modes.get(singular, "none") != "none":
+            continue
+        field_buckets = counts.setdefault(snap_key, {})
+        if snap_key in ("publisher", "language"):
+            val = str(snap.get(snap_key) or "").strip()
+            if val:
+                low = val.lower()
+                vmap = field_buckets.setdefault(low, {})
+                vmap[val] = vmap.get(val, 0) + 1
+        elif snap_key == "authors":
+            for auth in snap.get("authors") or ():
+                val = str(auth.get("name") or "").strip() if isinstance(auth, dict) else str(auth or "").strip()
+                if val:
+                    low = val.lower()
+                    vmap = field_buckets.setdefault(low, {})
+                    vmap[val] = vmap.get(val, 0) + 1
+        else:
+            for raw_v in snap.get(snap_key) or ():
+                val = str(raw_v or "").strip()
+                if val:
+                    low = val.lower()
+                    vmap = field_buckets.setdefault(low, {})
+                    vmap[val] = vmap.get(val, 0) + 1
+
+
+def finalize_case_canonical_map(
+    counts: Dict[str, Dict[str, Dict[str, int]]],
+) -> Dict[str, Dict[str, str]]:
+    """Finalizes streaming casing counts into a canonical lowercase->dominant map."""
+    return _select_canonical_case_map(counts)
+
+
 def build_case_canonical_map(
     snapshots: Iterable[Dict[str, Any]],
     case_modes: Optional[Dict[str, str]] = None,
@@ -731,32 +771,7 @@ def build_case_canonical_map(
     )
     counts: Dict[str, Dict[str, Dict[str, int]]] = {}
     for snap in snapshots:
-        if not isinstance(snap, dict):
-            continue
-        for singular, snap_key in _CASE_FIELD_MAP:
-            if eff_modes.get(singular, "none") != "none":
-                continue
-            field_buckets = counts.setdefault(snap_key, {})
-            if snap_key in ("publisher", "language"):
-                val = str(snap.get(snap_key) or "").strip()
-                if val:
-                    low = val.lower()
-                    vmap = field_buckets.setdefault(low, {})
-                    vmap[val] = vmap.get(val, 0) + 1
-            elif snap_key == "authors":
-                for auth in snap.get("authors") or ():
-                    val = str(auth.get("name") or "").strip() if isinstance(auth, dict) else str(auth or "").strip()
-                    if val:
-                        low = val.lower()
-                        vmap = field_buckets.setdefault(low, {})
-                        vmap[val] = vmap.get(val, 0) + 1
-            else:
-                for raw_v in snap.get(snap_key) or ():
-                    val = str(raw_v or "").strip()
-                    if val:
-                        low = val.lower()
-                        vmap = field_buckets.setdefault(low, {})
-                        vmap[val] = vmap.get(val, 0) + 1
+        accumulate_case_counts(counts, snap, eff_modes)
     return _select_canonical_case_map(counts)
 
 
@@ -945,11 +960,10 @@ def merge_writeback_into_upstream(
     writeback_clear_flags: Optional[Dict[str, bool]] = None,
 ) -> Dict[str, Any]:
     """Returns a copy of `upstream_dict` updated with fields pushed back to Grimmory."""
-    updated_up = copy.deepcopy(upstream_dict)
-    up_meta = updated_up.get("metadata")
-    if not isinstance(up_meta, dict):
-        up_meta = {}
-        updated_up["metadata"] = up_meta
+    updated_up = dict(upstream_dict) if isinstance(upstream_dict, dict) else {}
+    orig_meta = updated_up.get("metadata")
+    up_meta = dict(orig_meta) if isinstance(orig_meta, dict) else {}
+    updated_up["metadata"] = up_meta
     for k, v in writeback_metadata.items():
         up_meta[k] = v
         if k in ("tags", "authors", "moods"):
@@ -1351,12 +1365,11 @@ def _canonicalize_book_raw(
     before: Dict[str, Any],
     after: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Returns a deep-copied raw book dict with canonicalized rule-evaluated metadata."""
-    transformed = copy.deepcopy(raw_book) if isinstance(raw_book, dict) else {}
-    meta = transformed.get("metadata")
-    if not isinstance(meta, dict):
-        meta = {}
-        transformed["metadata"] = meta
+    """Returns a shallow-copied raw book dict with canonicalized rule-evaluated metadata."""
+    transformed = dict(raw_book) if isinstance(raw_book, dict) else {}
+    orig_meta = transformed.get("metadata")
+    meta = dict(orig_meta) if isinstance(orig_meta, dict) else {}
+    transformed["metadata"] = meta
 
     meta["authors"] = list(after["authors"])
     meta["tags"] = list(after["tags"])
@@ -1721,6 +1734,110 @@ def apply_case_canonical_map_to_result(
     }
 
 
+class _SeriesRuleAggregator:
+    """Compact per-series accumulator that avoids retaining full book dicts in RAM."""
+
+    __slots__ = (
+        "authors",
+        "authors_seen",
+        "tags",
+        "tags_seen",
+        "genres",
+        "genres_seen",
+        "moods",
+        "moods_seen",
+        "publisher",
+        "language",
+        "summary",
+        "max_age",
+        "max_content",
+    )
+
+    def __init__(self) -> None:
+        self.authors: List[Dict[str, str]] = []
+        self.authors_seen: Set[Tuple[str, str]] = set()
+        self.tags: List[str] = []
+        self.tags_seen: Set[str] = set()
+        self.genres: List[str] = []
+        self.genres_seen: Set[str] = set()
+        self.moods: List[str] = []
+        self.moods_seen: Set[str] = set()
+        self.publisher = ""
+        self.language = ""
+        self.summary = ""
+        self.max_age: Optional[int] = None
+        self.max_content: Optional[str] = None
+
+    def add_snapshot(self, snap: Dict[str, Any]) -> None:
+        for a in snap.get("authors") or ():
+            name = str(a.get("name") or "").strip() if isinstance(a, dict) else str(a or "").strip()
+            role = (str(a.get("role") or "writer").strip().lower() if isinstance(a, dict) else "writer") or "writer"
+            if name:
+                key = (name.lower(), role)
+                if key not in self.authors_seen:
+                    self.authors_seen.add(key)
+                    self.authors.append({"name": name, "role": role})
+        for t in snap.get("tags") or ():
+            val = str(t or "").strip()
+            if val:
+                low = val.lower()
+                if low not in self.tags_seen:
+                    self.tags_seen.add(low)
+                    self.tags.append(val)
+        for g in snap.get("genres") or ():
+            val = str(g or "").strip()
+            if val:
+                low = val.lower()
+                if low not in self.genres_seen:
+                    self.genres_seen.add(low)
+                    self.genres.append(val)
+        for m in snap.get("moods") or ():
+            val = str(m or "").strip()
+            if val:
+                low = val.lower()
+                if low not in self.moods_seen:
+                    self.moods_seen.add(low)
+                    self.moods.append(val)
+        if not self.publisher:
+            pub = str(snap.get("publisher") or "").strip()
+            if pub:
+                self.publisher = pub
+        if not self.language:
+            lang = str(snap.get("language") or "").strip()
+            if lang:
+                self.language = lang
+        if not self.summary:
+            desc = str(snap.get("description") or "").strip()
+            if desc:
+                self.summary = desc
+        b_age = snap.get("age_rating")
+        if b_age is not None:
+            self.max_age = b_age if self.max_age is None else max(self.max_age, b_age)
+        self.max_content = pick_higher_content_rating(self.max_content, snap.get("content_rating"))
+
+    def build_payload(self, series_raw_str: Optional[str]) -> Tuple[str, Optional[int]]:
+        s_raw = parse_raw_json(series_raw_str)
+        s_raw["authors"] = self.authors
+        s_raw["tags"] = self.tags
+        s_raw["genres"] = self.genres
+        s_raw["moods"] = self.moods
+        s_raw["publisher"] = self.publisher
+        if self.language:
+            s_raw["language"] = self.language
+        elif not s_raw.get("language"):
+            s_raw["language"] = "en"
+        s_raw["summary"] = self.summary
+        if self.max_age is not None:
+            s_raw["ageRating"] = self.max_age
+        else:
+            s_raw.pop("ageRating", None)
+        if self.max_content is not None:
+            s_raw["contentRating"] = self.max_content
+        else:
+            s_raw.pop("contentRating", None)
+        return json.dumps(s_raw), self.max_age
+
+
 def _reaggregate_series_payload(
     series_raw_str: Optional[str],
     book_payloads: List[Dict[str, Any]],
@@ -1882,64 +1999,77 @@ class MetadataRuleService:
         rules_override: Optional[List[Dict[str, Any]]] = None,
         limit_samples: int = 50,
     ) -> Dict[str, Any]:
+        from app.services.memory import release_memory
+
         rules = rules_override if rules_override is not None else await self.db.get_metadata_rules(enabled_only=True)
         compiled = compile_rules(rules)
-        books = await self.db.get_all_active_books_for_rules()
-
         needs_catalog_authors = rules_need_catalog_authors(compiled)
-        parsed_books = [
-            (
-                row,
-                int(row.get("library_id") or 1),
-                parse_raw_json(row.get("upstream_raw_json")) or parse_raw_json(row.get("raw_json")),
-            )
-            for row in books
-        ]
-        catalog_authors_by_lib = (
-            build_catalog_author_variants_by_lib((lib_id, src) for _, lib_id, src in parsed_books)
-            if needs_catalog_authors
-            else None
-        )
-
         case_modes = normalize_taxonomy_case_modes(settings.metadata_taxonomy_case_modes)
         merge_case_dups = bool(settings.metadata_merge_case_duplicates)
 
-        pass1: List[Tuple[Dict[str, Any], int, Dict[str, Any], Dict[str, Any]]] = []
-        for idx, (row, lib_id, source_raw) in enumerate(parsed_books, start=1):
+        catalog_authors_by_lib: Optional[Dict[Optional[int], Set[str]]] = None
+        if needs_catalog_authors:
+            catalog_authors_by_lib = {}
+            global_set: Set[str] = set()
+            idx = 0
+            async for row in self.db.iter_active_books_for_rules(batch_size=500):
+                idx += 1
+                lib_id = int(row.get("library_id") or 1)
+                src = parse_raw_json(row.get("upstream_raw_json")) or parse_raw_json(row.get("raw_json"))
+                lib_set = catalog_authors_by_lib.setdefault(lib_id, set())
+                for auth in extract_authors_data(src):
+                    variants = _normalize_author_variants(auth["name"])
+                    lib_set.update(variants)
+                    global_set.update(variants)
+                if idx % 200 == 0:
+                    await asyncio.sleep(0)
+            catalog_authors_by_lib[None] = global_set
+
+        # Pass 1 (streaming): compute only dominant casing map when merge_case_dups is enabled
+        case_cmap: Optional[Dict[str, Dict[str, str]]] = None
+        if merge_case_dups:
+            counts: Dict[str, Dict[str, Dict[str, int]]] = {}
+            idx = 0
+            async for row in self.db.iter_active_books_for_rules(batch_size=500):
+                idx += 1
+                lib_id = int(row.get("library_id") or 1)
+                src = parse_raw_json(row.get("upstream_raw_json")) or parse_raw_json(row.get("raw_json"))
+                res = evaluate_book_rules(
+                    src,
+                    lib_id,
+                    rules,
+                    catalog_authors_by_lib=catalog_authors_by_lib,
+                    compiled_rules=compiled,
+                    case_modes=case_modes,
+                    merge_case_duplicates=True,
+                )
+                accumulate_case_counts(counts, res["after"], case_modes)
+                if idx % 200 == 0:
+                    await asyncio.sleep(0)
+            built = finalize_case_canonical_map(counts)
+            case_cmap = built if built else None
+
+        total_books = 0
+        affected_books = 0
+        writeback_eligible = 0
+        changes_by_rule: Dict[int, int] = {}
+        sample_diffs: List[Dict[str, Any]] = []
+        max_samples = max(1, limit_samples)
+
+        async for row in self.db.iter_active_books_for_rules(batch_size=500):
+            total_books += 1
+            lib_id = int(row.get("library_id") or 1)
+            src = parse_raw_json(row.get("upstream_raw_json")) or parse_raw_json(row.get("raw_json"))
             res = evaluate_book_rules(
-                source_raw,
+                src,
                 lib_id,
                 rules,
                 catalog_authors_by_lib=catalog_authors_by_lib,
                 compiled_rules=compiled,
                 case_modes=case_modes,
+                case_canonical_map=case_cmap,
                 merge_case_duplicates=merge_case_dups,
             )
-            pass1.append((row, lib_id, source_raw, res))
-            if idx % 200 == 0:
-                await asyncio.sleep(0)
-
-        if merge_case_dups:
-            case_cmap = build_case_canonical_map((r["after"] for _, _, _, r in pass1), case_modes=case_modes)
-            if case_cmap:
-                pass1 = [
-                    (
-                        row,
-                        lib_id,
-                        source_raw,
-                        apply_case_canonical_map_to_result(
-                            res, source_raw, case_cmap, case_modes=case_modes, merge_case_duplicates=True
-                        ),
-                    )
-                    for row, lib_id, source_raw, res in pass1
-                ]
-
-        affected_books = 0
-        writeback_eligible = 0
-        changes_by_rule: Dict[int, int] = {}
-        sample_diffs: List[Dict[str, Any]] = []
-
-        for row, lib_id, _, res in pass1:
             for rid in res["matched_rule_ids"]:
                 changes_by_rule[rid] = changes_by_rule.get(rid, 0) + 1
 
@@ -1947,7 +2077,7 @@ class MetadataRuleService:
                 affected_books += 1
                 if res["writeback_metadata"] or res["writeback_clear_flags"]:
                     writeback_eligible += 1
-                if len(sample_diffs) < max(1, limit_samples):
+                if len(sample_diffs) < max_samples:
                     wb_fields = sorted(set(res["writeback_metadata"].keys()) | set(res["writeback_clear_flags"].keys()))
                     after_preview = (
                         {**res["after"], "description": res["writeback_metadata"]["description"]}
@@ -1963,9 +2093,12 @@ class MetadataRuleService:
                         "after": after_preview,
                         "writeback_fields": wb_fields,
                     })
+            if total_books % 200 == 0:
+                await asyncio.sleep(0)
 
+        release_memory(clear_caches=False)
         return {
-            "total_books": len(books),
+            "total_books": total_books,
             "affected_books": affected_books,
             "writeback_eligible_books": writeback_eligible,
             "changes_by_rule": {str(k): v for k, v in changes_by_rule.items()},
@@ -2067,37 +2200,77 @@ class MetadataRuleService:
             )
 
             try:
+                from app.services.memory import release_memory
+
                 rules = await self.db.get_metadata_rules(enabled_only=True)
                 compiled = compile_rules(rules)
-                books = await self.db.get_all_active_books_for_rules()
-                self.status["total_books"] = len(books)
-
-                parsed_rows = [
-                    (
-                        row,
-                        int(row.get("library_id") or 1),
-                        str(row["series_id"]),
-                        (upstream_str := row.get("upstream_raw_json") or row.get("raw_json") or "{}"),
-                        parse_raw_json(upstream_str),
-                    )
-                    for row in books
-                ]
-
                 needs_catalog_authors = rules_need_catalog_authors(compiled)
-                catalog_authors_by_lib = (
-                    build_catalog_author_variants_by_lib((lib_id, up_dict) for _, lib_id, _, _, up_dict in parsed_rows)
-                    if needs_catalog_authors
-                    else None
-                )
-
                 case_modes = normalize_taxonomy_case_modes(settings.metadata_taxonomy_case_modes)
                 merge_case_dups = bool(settings.metadata_merge_case_duplicates)
 
-                pass1: List[Tuple[Dict[str, Any], int, str, str, Dict[str, Any], Dict[str, Any]]] = []
-                for idx, (row, lib_id, sid, upstream_str, upstream_dict) in enumerate(parsed_rows, start=1):
+                series_raw_map = await self.db.get_series_raw_map()
+
+                catalog_authors_by_lib: Optional[Dict[Optional[int], Set[str]]] = None
+                if needs_catalog_authors:
+                    catalog_authors_by_lib = {}
+                    global_set: Set[str] = set()
+                    idx = 0
+                    async for row in self.db.iter_active_books_for_rules(batch_size=500):
+                        idx += 1
+                        lib_id = int(row.get("library_id") or 1)
+                        up_dict = parse_raw_json(row.get("upstream_raw_json") or row.get("raw_json") or "{}")
+                        lib_set = catalog_authors_by_lib.setdefault(lib_id, set())
+                        for auth in extract_authors_data(up_dict):
+                            variants = _normalize_author_variants(auth["name"])
+                            lib_set.update(variants)
+                            global_set.update(variants)
+                        if idx % 200 == 0:
+                            await asyncio.sleep(0)
+                    catalog_authors_by_lib[None] = global_set
+
+                # Pass 1 (streaming): compute only dominant casing map when merge_case_dups is enabled
+                case_cmap: Optional[Dict[str, Dict[str, str]]] = None
+                if merge_case_dups:
+                    counts: Dict[str, Dict[str, Dict[str, int]]] = {}
+                    idx = 0
+                    async for row in self.db.iter_active_books_for_rules(batch_size=500):
+                        idx += 1
+                        lib_id = int(row.get("library_id") or 1)
+                        up_dict = parse_raw_json(row.get("upstream_raw_json") or row.get("raw_json") or "{}")
+                        res = evaluate_book_rules(
+                            up_dict,
+                            lib_id,
+                            rules,
+                            catalog_authors_by_lib=catalog_authors_by_lib,
+                            compiled_rules=compiled,
+                            case_modes=case_modes,
+                            merge_case_duplicates=True,
+                        )
+                        accumulate_case_counts(counts, res["after"], case_modes)
+                        if idx % 200 == 0:
+                            await asyncio.sleep(0)
+                    built = finalize_case_canonical_map(counts)
+                    case_cmap = built if built else None
+
+                book_updates: List[Tuple[str, str, Optional[int], int]] = []
+                series_aggs: Dict[str, _SeriesRuleAggregator] = {}
+                writeback_queue: List[Tuple[int, Dict[str, Any], Dict[str, bool], Dict[str, Any]]] = []
+                total_books = 0
+                updated_books_count = 0
+                modified_count = 0
+                flushed_book_chunks = False
+
+                async for row in self.db.iter_active_books_for_rules(batch_size=500):
+                    total_books += 1
                     bid = int(row["id"])
-                    self.status["processed_books"] = idx
-                    self.status["current_book"] = row.get("name") or f"Book {bid}"
+                    lib_id = int(row.get("library_id") or 1)
+                    sid = str(row["series_id"])
+                    upstream_str = row.get("upstream_raw_json") or row.get("raw_json") or "{}"
+                    upstream_dict = parse_raw_json(upstream_str)
+
+                    if total_books % 50 == 1:
+                        self.status["processed_books"] = total_books
+                        self.status["current_book"] = row.get("name") or f"Book {bid}"
 
                     res = evaluate_book_rules(
                         upstream_dict,
@@ -2106,43 +2279,9 @@ class MetadataRuleService:
                         catalog_authors_by_lib=catalog_authors_by_lib,
                         compiled_rules=compiled,
                         case_modes=case_modes,
+                        case_canonical_map=case_cmap,
                         merge_case_duplicates=merge_case_dups,
                     )
-                    pass1.append((row, lib_id, sid, upstream_str, upstream_dict, res))
-                    if idx % 200 == 0:
-                        await asyncio.sleep(0)
-
-                if merge_case_dups:
-                    case_cmap = build_case_canonical_map(
-                        (r["after"] for _, _, _, _, _, r in pass1), case_modes=case_modes
-                    )
-                    if case_cmap:
-                        self.status["current_book"] = "Merging case-only taxonomy duplicates..."
-                        pass1 = [
-                            (
-                                row,
-                                lib_id,
-                                sid,
-                                upstream_str,
-                                upstream_dict,
-                                apply_case_canonical_map_to_result(
-                                    res,
-                                    upstream_dict,
-                                    case_cmap,
-                                    case_modes=case_modes,
-                                    merge_case_duplicates=True,
-                                ),
-                            )
-                            for row, lib_id, sid, upstream_str, upstream_dict, res in pass1
-                        ]
-
-                book_updates: List[Tuple[str, str, Optional[int], int]] = []
-                series_books_map: Dict[str, Tuple[Optional[str], Optional[int], List[Dict[str, Any]]]] = {}
-                writeback_queue: List[Tuple[int, Dict[str, Any], Dict[str, bool], Dict[str, Any]]] = []
-                modified_count = 0
-
-                for row, lib_id, sid, upstream_str, upstream_dict, res in pass1:
-                    bid = int(row["id"])
                     if res["changed"]:
                         modified_count += 1
                     transformed = res["transformed_raw"]
@@ -2155,10 +2294,17 @@ class MetadataRuleService:
                         or row.get("upstream_raw_json") != upstream_str
                     ):
                         book_updates.append((transformed_str, upstream_str, age_rating, bid))
+                        updated_books_count += 1
+                        if len(book_updates) >= 500:
+                            await self.db.apply_book_rule_updates_batch_no_rebuild(book_updates)
+                            book_updates.clear()
+                            flushed_book_chunks = True
 
-                    if sid not in series_books_map:
-                        series_books_map[sid] = (row.get("series_raw_json"), row.get("series_age_rating"), [])
-                    series_books_map[sid][2].append(transformed)
+                    agg = series_aggs.get(sid)
+                    if agg is None:
+                        agg = _SeriesRuleAggregator()
+                        series_aggs[sid] = agg
+                    agg.add_snapshot(res["after"])
 
                     if writeback and (res["writeback_metadata"] or res["writeback_clear_flags"]):
                         updated_up = merge_writeback_into_upstream(
@@ -2170,22 +2316,29 @@ class MetadataRuleService:
                             (bid, res["writeback_metadata"], res["writeback_clear_flags"], updated_up)
                         )
 
+                    if total_books % 200 == 0:
+                        await asyncio.sleep(0)
+
+                self.status["total_books"] = total_books
+                self.status["processed_books"] = total_books
                 self.status["modified_books"] = modified_count
+
                 series_updates: List[Tuple[str, Optional[int], str]] = []
-                for sid, (s_raw_str, row_series_age, b_payloads) in series_books_map.items():
-                    new_s_raw_str, s_age = _reaggregate_series_payload(s_raw_str, b_payloads)
+                for sid, agg in series_aggs.items():
+                    s_raw_str, row_series_age = series_raw_map.get(sid, (None, None))
+                    new_s_raw_str, s_age = agg.build_payload(s_raw_str)
                     if new_s_raw_str != (s_raw_str or "") or s_age != row_series_age:
                         series_updates.append((new_s_raw_str, s_age, sid))
 
-                if book_updates or series_updates:
+                if flushed_book_chunks or book_updates or series_updates:
                     self.status["current_book"] = "Saving updated metadata & rebuilding taxonomy tables..."
                     await self.db.apply_book_rule_updates(book_updates, series_updates)
                     self._log(
-                        f"Applied rules locally across {len(books)} books "
-                        f"({modified_count} rule-modified, {len(book_updates)} book rows & {len(series_updates)} series rows updated)"
+                        f"Applied rules locally across {total_books} books "
+                        f"({modified_count} rule-modified, {updated_books_count} book rows & {len(series_updates)} series rows updated)"
                     )
                 else:
-                    self._log(f"Catalog already up to date across {len(books)} books (0 local DB updates needed)")
+                    self._log(f"Catalog already up to date across {total_books} books (0 local DB updates needed)")
 
                 written = 0
                 errors = 0
@@ -2198,6 +2351,11 @@ class MetadataRuleService:
                 elif writeback:
                     self._log("No books required upstream Grimmory writeback.")
 
+                writeback_queue.clear()
+                series_aggs.clear()
+                series_raw_map.clear()
+                release_memory(clear_caches=False)
+
                 now_iso = datetime.now(timezone.utc).isoformat()
                 self.status["last_run_at"] = now_iso
                 self.status["current_book"] = "Completed"
@@ -2205,7 +2363,7 @@ class MetadataRuleService:
                 return {
                     "status": "completed",
                     "mode": "writeback" if writeback else "local",
-                    "total_books": len(books),
+                    "total_books": total_books,
                     "modified_books": modified_count,
                     "written_back_books": written,
                     "error_count": errors,

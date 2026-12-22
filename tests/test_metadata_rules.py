@@ -2592,6 +2592,60 @@ async def test_taxonomy_auto_casing_and_case_duplicate_merging(tmp_path, monkeyp
         settings.metadata_merge_case_duplicates = orig_merge
 
 
+def test_memory_page_cache_byte_cap_eviction():
+    from app.services.image_compressor import MemoryPageCache
+
+    cache = MemoryPageCache(max_items=50, max_bytes=1024)
+    cache.set("k1", b"a" * 600, "image/webp")
+    cache.set("k2", b"b" * 600, "image/webp")
+    # k1 must be evicted so total bytes stays <= 1024
+    assert cache.get("k1") is None
+    assert cache.get("k2") is not None
+    stats = cache.get_stats()
+    assert stats["total_bytes"] == 600
+    assert stats["max_bytes"] == 1024
+
+
+def test_canonicalize_book_raw_does_not_mutate_input():
+    from app.services.metadata_rules import _canonicalize_book_raw
+
+    orig_tags = ["old-tag"]
+    raw = {
+        "id": 1,
+        "metadata": {
+            "title": "Sample",
+            "tags": orig_tags,
+            "authors": [{"name": "Alice", "role": "writer"}],
+            "genres": ["Drama"],
+            "moods": [],
+            "description": "Line 1",
+        },
+    }
+    before = {
+        "authors": [{"name": "Alice", "role": "writer"}],
+        "tags": ["old-tag"],
+        "genres": ["Drama"],
+        "moods": [],
+        "publisher": "",
+        "language": "",
+        "description": "Line 1",
+        "age_rating": None,
+        "content_rating": None,
+    }
+    after = {
+        **before,
+        "tags": ["new-tag"],
+        "description": "Line 1\n\nLine 2",
+    }
+
+    transformed = _canonicalize_book_raw(raw, before, after)
+    assert raw["metadata"]["tags"] == ["old-tag"]
+    assert raw["metadata"]["description"] == "Line 1"
+    assert transformed["metadata"]["tags"] == ["new-tag"]
+    assert transformed["metadata"]["description"] == "Line 1\n\nLine 2"
+
+
+
 
 
 

@@ -39,8 +39,9 @@ class MemoryPageCache:
     for reader page flips.
     """
 
-    def __init__(self, max_items: int = 150):
+    def __init__(self, max_items: int = 150, max_bytes: int = 64 * 1024 * 1024):
         self.max_items = max_items
+        self.max_bytes = max_bytes
         self._cache: OrderedDict[str, Tuple[bytes, str]] = OrderedDict()
         self._lock = threading.Lock()
         self._total_bytes: int = 0
@@ -67,7 +68,9 @@ class MemoryPageCache:
             self._cache.move_to_end(key)
             self._total_bytes += len(data)
 
-            while len(self._cache) > self.max_items:
+            while len(self._cache) > self.max_items or (
+                self.max_bytes > 0 and self._total_bytes > self.max_bytes and len(self._cache) > 1
+            ):
                 _, (evicted_data, _) = self._cache.popitem(last=False)
                 self._total_bytes -= len(evicted_data)
 
@@ -82,6 +85,7 @@ class MemoryPageCache:
                 "type": "memory",
                 "item_count": len(self._cache),
                 "max_items": self.max_items,
+                "max_bytes": self.max_bytes,
                 "total_bytes": self._total_bytes,
                 "hits": self._hits,
                 "misses": self._misses,

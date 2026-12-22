@@ -1,5 +1,4 @@
 import asyncio
-import copy
 import hashlib
 import json
 import logging
@@ -28,11 +27,11 @@ from app.services.mapper import (
 )
 from app.services.memory import release_memory
 from app.services.metadata_rules import (
-    apply_case_canonical_map_to_result,
-    build_case_canonical_map,
+    accumulate_case_counts,
     build_catalog_author_variants_by_lib,
     compile_rules,
     evaluate_book_rules,
+    finalize_case_canonical_map,
     has_active_taxonomy_normalization,
     merge_writeback_into_upstream,
     rules_need_catalog_authors,
@@ -71,6 +70,7 @@ def _merge_series_metadata(
     series_total_val: Optional[int],
     b_age_rating: Optional[int] = None,
     b_content_rating: Optional[str] = None,
+    seen_sets: Optional[Dict[str, Set[Any]]] = None,
 ) -> None:
     """Merge book-level metadata into an existing aggregated series raw_json dict."""
     if has_explicit_series:
@@ -79,16 +79,31 @@ def _merge_series_metadata(
     if series_total_val and (not s_raw.get("seriesTotal") or series_total_val > s_raw["seriesTotal"]):
         s_raw["seriesTotal"] = series_total_val
 
-    existing_auths = {(a["name"].lower(), a.get("role", "writer").lower()) for a in s_raw.get("authors", [])}
-    for a in b_authors:
-        key = (a["name"].lower(), a.get("role", "writer").lower())
-        if key not in existing_auths:
-            existing_auths.add(key)
-            s_raw["authors"].append(a)
-
-    _merge_ci_strings(s_raw.setdefault("genres", []), b_genres)
-    _merge_ci_strings(s_raw.setdefault("tags", []), b_tags)
-    _merge_ci_strings(s_raw.setdefault("moods", []), b_moods)
+    if seen_sets is not None:
+        existing_auths = seen_sets["authors"]
+        for a in b_authors:
+            key = (a["name"].lower(), a.get("role", "writer").lower())
+            if key not in existing_auths:
+                existing_auths.add(key)
+                s_raw["authors"].append(a)
+        for field_name, additions in (("genres", b_genres), ("tags", b_tags), ("moods", b_moods)):
+            target = s_raw.setdefault(field_name, [])
+            seen = seen_sets[field_name]
+            for item in additions:
+                low = item.lower()
+                if low not in seen:
+                    seen.add(low)
+                    target.append(item)
+    else:
+        existing_auths = {(a["name"].lower(), a.get("role", "writer").lower()) for a in s_raw.get("authors", [])}
+        for a in b_authors:
+            key = (a["name"].lower(), a.get("role", "writer").lower())
+            if key not in existing_auths:
+                existing_auths.add(key)
+                s_raw["authors"].append(a)
+        _merge_ci_strings(s_raw.setdefault("genres", []), b_genres)
+        _merge_ci_strings(s_raw.setdefault("tags", []), b_tags)
+        _merge_ci_strings(s_raw.setdefault("moods", []), b_moods)
 
     if not s_raw.get("publisher") and b_publisher:
         s_raw["publisher"] = b_publisher
@@ -232,46 +247,42 @@ class SyncService:
             self._log(f"Synchronized {len(libraries)} libraries from Grimmory")
             logger.info(f"Synchronized {len(libraries)} libraries from Grimmory")
 
-            # 2. Fetch all books (concurrently per library for authoritative libraryId, with fallback to get_all_books)
+            # 2. Fetch all books sequentially per library to cap peak RAM (filtering audiobooks immediately)
             self.status.current_phase = "fetching_books"
             all_books_map: Dict[int, Dict[str, Any]] = {}
+            excluded_count = 0
+            include_audio = bool(settings.sync_include_audiobooks)
             lib_ids = [lib.get("id") for lib in libraries if lib.get("id") is not None]
-            if lib_ids:
-                sem = asyncio.Semaphore(4)
-
-                async def _fetch_lib(lid: int):
-                    async with sem:
-                        return await grimmory_client.get_library_books(lid)
-
-                lib_results = await asyncio.gather(
-                    *[_fetch_lib(lid) for lid in lib_ids],
-                    return_exceptions=True,
-                )
-                for lid, res in zip(lib_ids, lib_results):
-                    if isinstance(res, Exception):
-                        logger.debug(f"get_library_books({lid}): {res}")
+            for lid in lib_ids:
+                try:
+                    lib_books = await grimmory_client.get_library_books(lid)
+                except Exception as exc:
+                    logger.debug(f"get_library_books({lid}): {exc}")
+                    continue
+                for b in lib_books:
+                    if not include_audio and _is_audiobook(b):
+                        excluded_count += 1
                         continue
-                    for b in res:
-                        b["libraryId"] = lid
-                        all_books_map[b["id"]] = b
+                    b["libraryId"] = lid
+                    all_books_map[b["id"]] = b
+                del lib_books
 
             if not all_books_map:
-                books_raw = await grimmory_client.get_all_books()
-                for b in books_raw:
+                fetched_all = await grimmory_client.get_all_books()
+                for b in fetched_all:
+                    if not include_audio and _is_audiobook(b):
+                        excluded_count += 1
+                        continue
                     all_books_map[b["id"]] = b
+                del fetched_all
 
-            books_raw = list(all_books_map.values())
+            books_raw: List[Any] = list(all_books_map.values())
             all_books_map.clear()
             self._log(f"Fetched {len(books_raw)} total books from Grimmory")
             logger.info(f"Fetched {len(books_raw)} total books from Grimmory")
-
-            if not settings.sync_include_audiobooks:
-                filtered_books = [b for b in books_raw if not _is_audiobook(b)]
-                excluded_count = len(books_raw) - len(filtered_books)
-                if excluded_count:
-                    self._log(f"Excluded {excluded_count} audiobooks from Komga catalog")
-                    logger.info(f"Excluded {excluded_count} audiobooks from Komga catalog")
-                books_raw = filtered_books
+            if excluded_count:
+                self._log(f"Excluded {excluded_count} audiobooks from Komga catalog")
+                logger.info(f"Excluded {excluded_count} audiobooks from Komga catalog")
 
             # Detect and handle books removed upstream on Grimmory
             current_remote_book_ids = {b["id"] for b in books_raw if not b.get("deleted")}
@@ -283,12 +294,16 @@ class SyncService:
                 self._log(f"Detected and marked {marked} removed books as deleted")
                 logger.info(f"Detected and marked {marked} removed books as deleted from database")
 
-            # 3. Group books into series and map book records
+            # 3. Evaluate metadata rules in-place without retaining a second full catalog copy
             self.status.current_phase = "processing_series_and_books"
             series_dict: Dict[str, Dict[str, Any]] = {}
+            series_seen_sets: Dict[str, Dict[str, Set[Any]]] = {}
+            pending_series_stubs: List[Dict[str, Any]] = []
             book_records: List[Dict[str, Any]] = []
-            upstream_snapshots: Dict[int, str] = {}
+            changed_upstream_snapshots: Dict[int, str] = {}
             writeback_queue: List[Tuple[int, Dict[str, Any], Dict[str, bool], Dict[str, Any]]] = []
+            new_books_missing_pages: List[int] = []
+            total_upserted_books = 0
 
             enabled_rules = (
                 await self.db.get_metadata_rules(enabled_only=True)
@@ -310,11 +325,28 @@ class SyncService:
                 case_modes = settings.metadata_taxonomy_case_modes
                 merge_case_dups = bool(settings.metadata_merge_case_duplicates)
 
-                pass1_sync: List[Tuple[int, int, Dict[str, Any], Dict[str, Any]]] = []
-                for idx, raw_b in enumerate(books_raw):
+                case_cmap: Optional[Dict[str, Dict[str, str]]] = None
+                if merge_case_dups:
+                    counts: Dict[str, Dict[str, Dict[str, int]]] = {}
+                    for raw_b in books_raw:
+                        lib_id = _extract_library_id(raw_b)
+                        rule_res = evaluate_book_rules(
+                            raw_b,
+                            lib_id,
+                            enabled_rules,
+                            catalog_authors_by_lib=catalog_authors_by_lib,
+                            compiled_rules=compiled_rules,
+                            case_modes=case_modes,
+                            merge_case_duplicates=True,
+                        )
+                        accumulate_case_counts(counts, rule_res["after"], case_modes)
+                    built = finalize_case_canonical_map(counts)
+                    case_cmap = built if built else None
+
+                for idx in range(len(books_raw)):
+                    raw_b = books_raw[idx]
                     bid = int(raw_b["id"])
                     lib_id = _extract_library_id(raw_b)
-                    upstream_snapshots[bid] = json.dumps(raw_b)
                     rule_res = evaluate_book_rules(
                         raw_b,
                         lib_id,
@@ -322,32 +354,11 @@ class SyncService:
                         catalog_authors_by_lib=catalog_authors_by_lib,
                         compiled_rules=compiled_rules,
                         case_modes=case_modes,
+                        case_canonical_map=case_cmap,
                         merge_case_duplicates=merge_case_dups,
                     )
-                    pass1_sync.append((idx, bid, raw_b, rule_res))
-
-                if merge_case_dups:
-                    case_cmap = build_case_canonical_map(
-                        (r["after"] for _, _, _, r in pass1_sync), case_modes=case_modes
-                    )
-                    if case_cmap:
-                        pass1_sync = [
-                            (
-                                idx,
-                                bid,
-                                raw_b,
-                                apply_case_canonical_map_to_result(
-                                    rule_res,
-                                    raw_b,
-                                    case_cmap,
-                                    case_modes=case_modes,
-                                    merge_case_duplicates=True,
-                                ),
-                            )
-                            for idx, bid, raw_b, rule_res in pass1_sync
-                        ]
-
-                for idx, bid, raw_b, rule_res in pass1_sync:
+                    if rule_res["changed"]:
+                        changed_upstream_snapshots[bid] = json.dumps(raw_b)
                     if settings.metadata_rules_writeback_enabled and (
                         rule_res["writeback_metadata"] or rule_res["writeback_clear_flags"]
                     ):
@@ -363,7 +374,9 @@ class SyncService:
 
             colliding_series_keys = detect_series_collisions(books_raw)
 
-            for b in books_raw:
+            for idx in range(len(books_raw)):
+                b = books_raw[idx]
+                books_raw[idx] = None
                 meta = b.get("metadata") or {}
                 pfile = b.get("primaryFile") or {}
                 lib_id = _extract_library_id(b)
@@ -378,9 +391,6 @@ class SyncService:
                 b_summary = extract_summary(b)
                 b_lang = extract_language(b) or "en"
 
-                # Series name heuristic: if book has an explicit seriesName, preserve it;
-                # otherwise for standalone books, disambiguate by appending ' - Author Name' ONLY
-                # if there is a collision with another series in the library sharing the same title.
                 raw_series_name = meta.get("seriesName")
                 has_explicit_series = bool(raw_series_name and str(raw_series_name).strip())
 
@@ -404,7 +414,6 @@ class SyncService:
                 series_slug = generate_series_slug(series_name)
                 series_id = f"{lib_id}-{series_slug}"
 
-                # Grimmory released date field
                 raw_released = (
                     meta.get("released")
                     or b.get("released")
@@ -443,7 +452,7 @@ class SyncService:
                         s_raw_init["ageRating"] = b_age_rating
                     if b_content_rating is not None:
                         s_raw_init["contentRating"] = b_content_rating
-                    series_dict[series_id] = {
+                    s_entry = {
                         "id": series_id,
                         "library_id": lib_id,
                         "name": series_name,
@@ -455,6 +464,25 @@ class SyncService:
                         "last_modified": b.get("addedOn"),
                         "raw_json": s_raw_init,
                     }
+                    series_dict[series_id] = s_entry
+                    series_seen_sets[series_id] = {
+                        "authors": {(a["name"].lower(), a.get("role", "writer").lower()) for a in b_authors},
+                        "genres": {g.lower() for g in b_genres},
+                        "tags": {t.lower() for t in b_tags},
+                        "moods": {m.lower() for m in b_moods},
+                    }
+                    pending_series_stubs.append({
+                        "id": series_id,
+                        "library_id": lib_id,
+                        "name": series_name,
+                        "slug": series_slug,
+                        "sort_title": series_name,
+                        "books_count": 0,
+                        "age_rating": b_age_rating,
+                        "created": b.get("addedOn"),
+                        "last_modified": b.get("addedOn"),
+                        "raw_json": "{}",
+                    })
                 else:
                     _merge_series_metadata(
                         series_dict[series_id]["raw_json"],
@@ -469,10 +497,17 @@ class SyncService:
                         series_total_val,
                         b_age_rating=b_age_rating,
                         b_content_rating=b_content_rating,
+                        seen_sets=series_seen_sets[series_id],
                     )
                     series_dict[series_id]["age_rating"] = series_dict[series_id]["raw_json"].get("ageRating")
 
                 series_dict[series_id]["books_count"] += 1
+
+                bid_int = int(b["id"])
+                p_count = meta.get("pageCount") or 0
+                is_del = 1 if b.get("deleted") else 0
+                if bid_int not in active_db_set and not is_del and p_count <= 0:
+                    new_books_missing_pages.append(bid_int)
 
                 book_records.append({
                     "id": b["id"],
@@ -483,19 +518,29 @@ class SyncService:
                     "book_type": pfile.get("bookType", "EPUB"),
                     "file_path": pfile.get("filePath"),
                     "file_size_kb": pfile.get("fileSizeKb", 0),
-                    "page_count": meta.get("pageCount") or 0,
-                    "deleted": 1 if b.get("deleted") else 0,
+                    "page_count": p_count,
+                    "deleted": is_del,
                     "released": released_str,
                     "created": b.get("addedOn"),
                     "last_modified": b.get("addedOn"),
                     "age_rating": b_age_rating,
-                    "upstream_raw_json": upstream_snapshots.get(int(b["id"])),
+                    "upstream_raw_json": changed_upstream_snapshots.pop(bid_int, None),
                     "raw_json": b,
                 })
 
-            # Release raw list now that book_records and series_dict are constructed
+                if len(book_records) >= 500:
+                    if pending_series_stubs:
+                        await self.db.upsert_series_batch(pending_series_stubs)
+                        pending_series_stubs.clear()
+                    await self.db.upsert_books_batch(book_records)
+                    total_upserted_books += len(book_records)
+                    book_records.clear()
+
+            # Release raw list and dedup helper sets immediately
             books_raw.clear()
-            upstream_snapshots.clear()
+            changed_upstream_snapshots.clear()
+            series_seen_sets.clear()
+            pending_series_stubs.clear()
 
             # Finalize series status (ENDED for standalone books or when books_count == seriesTotal; ONGOING otherwise)
             for s in series_dict.values():
@@ -506,22 +551,19 @@ class SyncService:
                 is_complete_series = bool(s_total and s_total > 0 and b_count == s_total)
                 s_raw["status"] = "ENDED" if (is_standalone or is_complete_series) else "ONGOING"
 
-            # Upsert series
+            # Upsert finalized series before flushing final book chunk (FK safety)
             series_count = len(series_dict)
             await self.db.upsert_series_batch(list(series_dict.values()))
             series_dict.clear()
             self._log(f"Upserted {series_count} series into database")
             logger.info(f"Upserted {series_count} series into database")
 
-            new_books_missing_pages = [
-                r["id"] for r in book_records
-                if r["id"] not in active_db_set and not r.get("deleted") and (r.get("page_count") or 0) <= 0
-            ]
-
-            # Upsert books
-            await self.db.upsert_books_batch(book_records)
-            self._log(f"Upserted {len(book_records)} books into database")
-            logger.info(f"Upserted {len(book_records)} books into database")
+            if book_records:
+                await self.db.upsert_books_batch(book_records)
+                total_upserted_books += len(book_records)
+                book_records.clear()
+            self._log(f"Upserted {total_upserted_books} books into database")
+            logger.info(f"Upserted {total_upserted_books} books into database")
 
             # Prune any empty series
             await self.db.cleanup_empty_series()

@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+- **Python Memory & Allocator Optimization**:
+  - Lowered default `SQLITE_CACHE_SIZE` from `-8000` (8 MB) to `-2000` (2 MB) and `SQLITE_MMAP_SIZE` from `67108864` (64 MB) to `0` so short-lived `aiosqlite` connections do not pin mmap pages in container RSS (`app/config.py`, `Dockerfile`).
+  - Added Linux glibc tuning env defaults (`MALLOC_ARENA_MAX=2`, `MALLOC_TRIM_THRESHOLD_=131072`, `MALLOC_MMAP_THRESHOLD_=131072`) in `Dockerfile`, cached `libc.so.6` with full `gc.collect(2)` and optional `clear_caches` in `app/services/memory.py`, and executed `PRAGMA shrink_memory` inside `Database.checkpoint()` (`app/database.py`).
+  - Added a 64 MB byte cap (`max_bytes`) alongside `max_items` in `MemoryPageCache` so large comic pages cannot balloon RAM (`app/services/image_compressor.py`).
+  - Replaced `copy.deepcopy()` calls in `_canonicalize_book_raw()` and `merge_writeback_into_upstream()` with fast two-level shallow copies (`app/services/metadata_rules.py`).
+  - Added streaming `Database.iter_active_books_for_rules()`, `Database.get_series_raw_map()`, `Database.apply_book_rule_updates_batch_no_rebuild()`, `_SeriesRuleAggregator`, and streaming case-count accumulation to eliminate full-catalog duplication during `MetadataRuleService.preview_rules()` and `apply_all_rules()` (`app/database.py`, `app/services/metadata_rules.py`).
+  - Converted `SyncService.sync_all_metadata()` to fetch libraries sequentially (filtering audiobooks immediately), evaluate rules in-place (only snapshotting `upstream_raw_json` for changed books), deduplicate series metadata in O(1) using per-series sets, and flush books in 500-row chunks (`app/services/sync.py`).
+  - Converted `UserSyncService` fallback library fetching to sequential calls, cleared fetched book lists immediately after slimming, and delayed startup user read-sync until initial catalog sync completes (`app/services/user_sync.py`).
+
 ## [1.14.5] - 2026-12-22
 
 ### Added

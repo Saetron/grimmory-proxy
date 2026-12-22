@@ -484,6 +484,7 @@ class Database:
         try:
             async with self.write_db() as db:
                 await db.execute(f"PRAGMA wal_checkpoint({mode})")
+                await db.execute("PRAGMA shrink_memory")
         except Exception as e:
             logger.debug(f"WAL checkpoint ({mode}) exception: {e}")
 
@@ -4314,6 +4315,58 @@ class Database:
             )
             rows = await cursor.fetchall()
             return [dict(r) for r in rows]
+
+    async def iter_active_books_for_rules(self, batch_size: int = 500):
+        """
+        Yields active book dicts in bounded batches without joining series.raw_json
+        onto every book row (significantly reducing peak memory on large libraries).
+        """
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                """
+                SELECT id, series_id, library_id, name, raw_json, upstream_raw_json, age_rating
+                FROM books
+                WHERE deleted = 0
+                ORDER BY series_id ASC, number ASC, id ASC
+                """
+            )
+            try:
+                while True:
+                    rows = await cursor.fetchmany(batch_size)
+                    if not rows:
+                        break
+                    for r in rows:
+                        yield dict(r)
+            finally:
+                await cursor.close()
+
+    async def get_series_raw_map(self) -> Dict[str, Tuple[Optional[str], Optional[int]]]:
+        """Returns {series_id: (raw_json, age_rating)} once per series."""
+        async with self.get_db() as db:
+            cursor = await db.execute("SELECT id, raw_json, age_rating FROM series")
+            rows = await cursor.fetchall()
+            return {str(r[0]): (r[1], r[2]) for r in rows}
+
+    async def apply_book_rule_updates_batch_no_rebuild(
+        self,
+        book_updates: List[Tuple[str, str, Optional[int], int]],
+    ) -> None:
+        """Flushes a chunk of book rule updates without rebuilding taxonomy tables yet."""
+        if not book_updates:
+            return
+
+        async def _op(db):
+            await db.executemany(
+                """
+                UPDATE books
+                SET raw_json = ?, upstream_raw_json = ?, age_rating = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                book_updates,
+            )
+
+        await self._execute_write_with_retry(_op, "apply_book_rule_updates_batch")
 
     async def apply_book_rule_updates(
         self,

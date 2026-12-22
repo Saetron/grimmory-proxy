@@ -254,6 +254,15 @@ class UserSyncService:
         except Exception:
             pass
         await asyncio.sleep(15)
+        # Wait for initial catalog sync to finish so both huge /api/v1/books payloads don't collide in RAM
+        try:
+            from app.main import sync_service
+            waited = 0
+            while sync_service.status.is_running and waited < 120:
+                await asyncio.sleep(2)
+                waited += 2
+        except Exception:
+            pass
 
         while True:
             try:
@@ -372,13 +381,15 @@ class UserSyncService:
                 all_books = await grimmory_client.get_all_books(token=user.token)
                 for b in all_books:
                     _merge_slim_book(all_books_map, b)
+                all_books.clear()
+                del all_books
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError) as e:
                 logger.debug(f"Grimmory unreachable for all books: {e}")
                 return 0
             except Exception as e:
                 logger.debug(f"Could not fetch all books with user token: {e}")
 
-        # 2. Fallback for restricted users or if get_all_books returned empty/failed
+        # 2. Fallback for restricted users or if get_all_books returned empty/failed (sequential to cap peak RAM)
         if not is_unrestricted or not all_books_map:
             try:
                 db_libraries = await self.database.get_libraries()
@@ -386,25 +397,18 @@ class UserSyncService:
                 if not user.is_admin and user.assigned_library_ids:
                     target_libs = [lib for lib in db_libraries if lib["id"] in user.assigned_library_ids]
 
-                sem = asyncio.Semaphore(4)
-
-                async def _fetch_lib(lib_id: int):
-                    async with sem:
-                        return await grimmory_client.get_library_books(lib_id, token=user.token)
-
-                results = await asyncio.gather(
-                    *[_fetch_lib(lib["id"]) for lib in target_libs],
-                    return_exceptions=True,
-                )
-                for lib, res in zip(target_libs, results):
-                    if isinstance(res, (httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError)):
-                        logger.debug(f"Grimmory unreachable for library {lib['id']}: {res}")
+                for lib in target_libs:
+                    try:
+                        res = await grimmory_client.get_library_books(lib["id"], token=user.token)
+                    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError) as e:
+                        logger.debug(f"Grimmory unreachable for library {lib['id']}: {e}")
                         return 0
-                    if isinstance(res, Exception):
-                        logger.debug(f"Could not fetch books for library {lib['id']} with user token: {res}")
+                    except Exception as e:
+                        logger.debug(f"Could not fetch books for library {lib['id']} with user token: {e}")
                         continue
                     for b in res:
                         _merge_slim_book(all_books_map, b)
+                    del res
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError):
                 return 0
             except Exception as e:
