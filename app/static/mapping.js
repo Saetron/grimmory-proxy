@@ -17,6 +17,7 @@
     rejected: "Rejected",
     error: "Error",
   };
+  const LIST_FIELDS = new Set(["authors", "tags", "genres", "moods"]);
   const DIFF_FIELDS = [
     { key: "authors", label: "Authors" },
     { key: "genres", label: "Genres" },
@@ -27,6 +28,7 @@
     { key: "age_rating", label: "Age Rating" },
     { key: "content_rating", label: "Content Rating" },
     { key: "published_date", label: "Published Date" },
+    { key: "isbn", label: "ISBN" },
     { key: "description", label: "Description" },
   ];
 
@@ -48,6 +50,10 @@
     manualLoading: false,
     manualItems: [],
     manualSearchTimer: null,
+    preferences: initialState.mapping_preferences || {},
+    bwModalItem: null,
+    bwModalWriteback: true,
+    bwModalFromManualRow: null,
   };
 
   function el(tag, className, text) {
@@ -195,8 +201,39 @@
     }
   }
 
-  function getSelectedFields() {
-    return Array.from(document.querySelectorAll(".insp-field-cb:checked")).map((cb) => cb.value);
+  function getInspectorFieldModes() {
+    const modes = {};
+    document.querySelectorAll(".insp-field-mode-select").forEach((sel) => {
+      if (sel.dataset.field) modes[sel.dataset.field] = sel.value;
+    });
+    return modes;
+  }
+
+  function applyPresetToInspector(preset) {
+    const saved = state.preferences?.mapping_field_modes || {};
+    document.querySelectorAll(".insp-field-mode-select").forEach((sel) => {
+      const f = sel.dataset.field;
+      if (!f) return;
+      if (preset === "defaults") {
+        sel.value = saved[f] || (LIST_FIELDS.has(f) ? "merge" : "fill_missing");
+      } else if (preset === "merge") {
+        sel.value = LIST_FIELDS.has(f) ? "merge" : "fill_missing";
+      } else if (preset === "fill_missing") {
+        sel.value = "fill_missing";
+      } else if (preset === "overwrite") {
+        sel.value = "overwrite";
+      }
+    });
+  }
+
+  function isBookWalkerSeriesItem(item) {
+    return Boolean(
+      item &&
+      item.target_type === "series" &&
+      item.selected_provider === "bookwalker" &&
+      typeof item.selected_url === "string" &&
+      item.selected_url.toLowerCase().includes("/series/")
+    );
   }
 
   function formatFieldValue(val) {
@@ -360,13 +397,14 @@
       return;
     }
 
-    const mergeMode = document.getElementById("insp-merge-mode")?.value || "fill_missing";
+    const preset = document.getElementById("insp-merge-mode")?.value || "defaults";
+    const mergeMode = preset === "defaults" ? "fill_missing" : preset;
     const applyRules = Boolean(document.getElementById("insp-apply-rules")?.checked);
-    const fields = getSelectedFields();
+    const fieldModes = getInspectorFieldModes();
     const params = new URLSearchParams({
       merge_mode: mergeMode,
       apply_rules: String(applyRules),
-      fields: fields.join(","),
+      field_modes: JSON.stringify(fieldModes),
     });
 
     try {
@@ -539,18 +577,17 @@
     }
   }
 
-  async function handleApprove(writeback) {
-    const item = state.selectedItem;
-    if (!item) return;
-    const mergeMode = document.getElementById("insp-merge-mode")?.value || "fill_missing";
+  async function applySeriesFallbackDirectly(item, writeback) {
+    const preset = document.getElementById("insp-merge-mode")?.value || "defaults";
+    const mergeMode = preset === "defaults" ? "fill_missing" : preset;
     const applyRules = Boolean(document.getElementById("insp-apply-rules")?.checked);
-    const selectedFields = getSelectedFields();
+    const fieldModes = getInspectorFieldModes();
     try {
       const res = await apiJson(`/admin/api/mapping/queue/${item.id}/approve`, {
         method: "POST",
         body: {
           merge_mode: mergeMode,
-          selected_fields: selectedFields,
+          field_modes: fieldModes,
           apply_rules: applyRules,
           writeback,
         },
@@ -567,6 +604,185 @@
       }
     } catch (err) {
       showBanner(err.message, true);
+    }
+  }
+
+  async function handleApprove(writeback) {
+    const item = state.selectedItem;
+    if (!item) return;
+    if (isBookWalkerSeriesItem(item)) {
+      await openBookWalkerSeriesModal(item, writeback, null);
+      return;
+    }
+    await applySeriesFallbackDirectly(item, writeback);
+  }
+
+  function closeBookWalkerSeriesModal() {
+    const modal = document.getElementById("bw-series-modal");
+    if (modal) modal.style.display = "none";
+    state.bwModalItem = null;
+    state.bwModalFromManualRow = null;
+  }
+
+  function setBwModalStatus(msg, isError = false) {
+    const box = document.getElementById("bw-modal-status");
+    if (!box) return;
+    if (!msg) {
+      box.style.display = "none";
+      return;
+    }
+    box.textContent = msg;
+    box.className = isError ? "alert alert-danger" : "alert alert-success";
+    box.style.display = "block";
+  }
+
+  async function openBookWalkerSeriesModal(item, writeback, manualRowCtx) {
+    state.bwModalItem = item;
+    state.bwModalWriteback = Boolean(writeback);
+    state.bwModalFromManualRow = manualRowCtx || null;
+
+    const modal = document.getElementById("bw-series-modal");
+    const tbody = document.getElementById("bw-modal-tbody");
+    const titleEl = document.getElementById("bw-modal-title");
+    const confirmBtn = document.getElementById("btn-bw-modal-confirm");
+    if (!modal || !tbody) return;
+
+    if (titleEl) titleEl.textContent = `Map BookWalker Volumes / Chapters — ${item.target_name || item.series_name || ""}`;
+    clearNode(tbody);
+    setBwModalStatus("Loading volumes and chapters from BookWalker...");
+    if (confirmBtn) confirmBtn.disabled = true;
+    modal.style.display = "flex";
+
+    try {
+      const plan = await apiJson(`/admin/api/mapping/queue/${item.id}/bookwalker-series-map`);
+      const books = plan.books || [];
+      const entries = plan.entries || [];
+      clearNode(tbody);
+
+      if (!books.length) {
+        setBwModalStatus("No active local books found in this series.", true);
+        return;
+      }
+
+      books.forEach((b) => {
+        const tr = el("tr");
+        const tdBook = el("td");
+        tdBook.style.padding = "0.5rem 0.65rem";
+        tdBook.style.borderTop = "1px solid var(--color-border)";
+        tdBook.style.verticalAlign = "middle";
+        const strong = el("strong", null, b.name || `Book #${b.book_id}`);
+        strong.style.color = "var(--color-text-strong)";
+        tdBook.appendChild(strong);
+        if (b.extracted_number !== null && b.extracted_number !== undefined) {
+          const hint = el("div", null, `Detected #${b.extracted_number}`);
+          hint.style.fontSize = "0.72rem";
+          hint.style.color = "var(--color-text-muted)";
+          tdBook.appendChild(hint);
+        }
+
+        const tdSel = el("td");
+        tdSel.style.padding = "0.5rem 0.65rem";
+        tdSel.style.borderTop = "1px solid var(--color-border)";
+        const sel = document.createElement("select");
+        sel.className = "form-control bw-entry-select";
+        sel.dataset.bookId = String(b.book_id);
+        sel.style.fontSize = "0.8rem";
+
+        const optSkip = document.createElement("option");
+        optSkip.value = "__skip__";
+        optSkip.textContent = "— Skip this book —";
+        sel.appendChild(optSkip);
+
+        const optFallback = document.createElement("option");
+        optFallback.value = "__series__";
+        optFallback.textContent = "— Use series overview fallback —";
+        sel.appendChild(optFallback);
+
+        entries.forEach((entry) => {
+          const opt = document.createElement("option");
+          opt.value = entry.url;
+          const kindTag = entry.kind === "chapter" ? "Ch" : "Vol";
+          opt.textContent = `[${kindTag}] ${entry.label}`;
+          if (b.suggested_url && b.suggested_url === entry.url) {
+            opt.selected = true;
+          }
+          sel.appendChild(opt);
+        });
+
+        tdSel.appendChild(sel);
+        tr.append(tdBook, tdSel);
+        tbody.appendChild(tr);
+      });
+
+      if (entries.length) {
+        setBwModalStatus(`Found ${entries.length} BookWalker volume/chapter item(s). Review the suggested matches and confirm.`, false);
+      } else {
+        setBwModalStatus("No individual volume or chapter links were listed on this BookWalker series page. You can apply series metadata fallback or cancel.", true);
+      }
+      if (confirmBtn) confirmBtn.disabled = false;
+    } catch (err) {
+      setBwModalStatus(`Failed to fetch BookWalker series listing: ${err.message}`, true);
+    }
+  }
+
+  async function confirmBookWalkerSeriesMapping() {
+    const item = state.bwModalItem;
+    if (!item) return;
+    const confirmBtn = document.getElementById("btn-bw-modal-confirm");
+    if (confirmBtn) confirmBtn.disabled = true;
+
+    const mappings = [];
+    document.querySelectorAll(".bw-entry-select").forEach((sel) => {
+      const bid = Number(sel.dataset.bookId);
+      const val = sel.value;
+      if (val === "__skip__") {
+        mappings.push({ book_id: bid, url: null, use_series_fallback: false });
+      } else if (val === "__series__") {
+        mappings.push({ book_id: bid, url: null, use_series_fallback: true });
+      } else {
+        mappings.push({ book_id: bid, url: val, use_series_fallback: false });
+      }
+    });
+
+    const applyRules = Boolean(document.getElementById("insp-apply-rules")?.checked ?? state.preferences?.mapping_apply_rules ?? true);
+    const fieldModes = state.mode === "manual"
+      ? (state.preferences?.mapping_field_modes || {})
+      : getInspectorFieldModes();
+
+    setBwModalStatus("Fetching individual volume/chapter pages and applying metadata...", false);
+    try {
+      const res = await apiJson(`/admin/api/mapping/queue/${item.id}/bookwalker-series-apply`, {
+        method: "POST",
+        body: {
+          mappings,
+          field_modes: fieldModes,
+          apply_rules: applyRules,
+          writeback: state.bwModalWriteback,
+        },
+      });
+      updateCounts(res.counts);
+      const msg = `Mapped ${res.affected_books || 0} book(s) (${res.skipped_books || 0} skipped, ${res.written_back_books || 0} written back to Grimmory${res.error_count ? `, ${res.error_count} error(s)` : ""}).`;
+      showBanner(msg, Boolean(res.error_count));
+
+      const manualCtx = state.bwModalFromManualRow;
+      if (manualCtx && manualCtx.row && res.item) {
+        manualCtx.row.queue_id = res.item.id;
+        manualCtx.row.queue_status = res.item.status;
+        manualCtx.row.error_message = res.item.error_message;
+        renderManualRowStatus(manualCtx.row, manualCtx.statusWrap);
+      }
+
+      closeBookWalkerSeriesModal();
+      if (state.mode === "queue") {
+        if (state.statusFilter === "pending_review" || state.statusFilter === "no_match") {
+          advanceToNextAfterMutation(item.id);
+        } else {
+          await loadQueue(true);
+        }
+      }
+    } catch (err) {
+      setBwModalStatus(err.message, true);
+      if (confirmBtn) confirmBtn.disabled = false;
     }
   }
 
@@ -712,10 +928,51 @@
       }
     });
 
-    document.getElementById("insp-merge-mode")?.addEventListener("change", refreshPreviewDiff);
+    document.getElementById("insp-merge-mode")?.addEventListener("change", (ev) => {
+      applyPresetToInspector(ev.target.value);
+      refreshPreviewDiff();
+    });
     document.getElementById("insp-apply-rules")?.addEventListener("change", refreshPreviewDiff);
-    document.querySelectorAll(".insp-field-cb").forEach((cb) => {
-      cb.addEventListener("change", refreshPreviewDiff);
+    document.querySelectorAll(".insp-field-mode-select").forEach((sel) => {
+      sel.addEventListener("change", refreshPreviewDiff);
+    });
+
+    document.getElementById("btn-save-mapping-prefs")?.addEventListener("click", async () => {
+      const fieldModes = {};
+      document.querySelectorAll(".pref-field-mode-select").forEach((sel) => {
+        if (sel.dataset.field) fieldModes[sel.dataset.field] = sel.value;
+      });
+      try {
+        const res = await apiJson("/admin/api/mapping/preferences", {
+          method: "POST",
+          body: {
+            mapping_auto_apply_manual_url: Boolean(document.getElementById("pref-auto-apply")?.checked),
+            mapping_writeback_enabled: Boolean(document.getElementById("pref-writeback")?.checked),
+            mapping_apply_rules: Boolean(document.getElementById("pref-apply-rules")?.checked),
+            mapping_field_modes: fieldModes,
+          },
+        });
+        state.preferences = res.mapping_preferences || state.preferences;
+        const manualAuto = document.getElementById("manual-auto-apply");
+        if (manualAuto) manualAuto.checked = Boolean(state.preferences.mapping_auto_apply_manual_url);
+        const inspRules = document.getElementById("insp-apply-rules");
+        if (inspRules) inspRules.checked = Boolean(state.preferences.mapping_apply_rules);
+        applyPresetToInspector("defaults");
+        showBanner("Saved default mapping & overwrite policies.");
+        await refreshPreviewDiff();
+      } catch (err) {
+        showBanner(err.message, true);
+      }
+    });
+
+    document.getElementById("btn-bw-modal-close")?.addEventListener("click", closeBookWalkerSeriesModal);
+    document.getElementById("btn-bw-modal-cancel")?.addEventListener("click", closeBookWalkerSeriesModal);
+    document.getElementById("btn-bw-modal-confirm")?.addEventListener("click", confirmBookWalkerSeriesMapping);
+    document.getElementById("btn-bw-modal-series-only")?.addEventListener("click", async () => {
+      const item = state.bwModalItem;
+      const wb = state.bwModalWriteback;
+      closeBookWalkerSeriesModal();
+      if (item) await applySeriesFallbackDirectly(item, wb);
     });
 
     document.getElementById("btn-approve-writeback")?.addEventListener("click", () => handleApprove(true));
@@ -846,12 +1103,14 @@
     statusWrap.appendChild(el("span", "chip-pill chip-pill-primary", "Fetching..."));
 
     try {
+      const autoApply = Boolean(document.getElementById("manual-auto-apply")?.checked);
       const res = await apiJson("/admin/api/mapping/manual-match", {
         method: "POST",
         body: {
           target_type: row.target_type,
           target_id: row.target_id,
           url: cleaned,
+          auto_apply: autoApply,
         },
       });
       updateCounts(res.counts);
@@ -865,7 +1124,20 @@
       if (input && qItem.selected_url) input.value = qItem.selected_url;
 
       renderManualRowStatus(row, statusWrap);
-      if (qItem.status === "pending_review") {
+      if (res.needs_bookwalker_series_mapping) {
+        await openBookWalkerSeriesModal(
+          qItem,
+          Boolean(state.preferences?.mapping_writeback_enabled ?? true),
+          { row, statusWrap }
+        );
+      } else if (res.auto_applied && res.approval) {
+        const wbTxt = state.preferences?.mapping_writeback_enabled
+          ? `, ${res.approval.written_back_books || 0} written back`
+          : " (local only)";
+        const tagsHint = qItem.proposed_metadata?.extra?.tags_hint;
+        const baseMsg = `Auto-applied "${row.title}" (${res.approval.affected_books || 0} book(s)${wbTxt}).`;
+        showBanner(tagsHint ? `${baseMsg} ${tagsHint}` : baseMsg);
+      } else if (qItem.status === "pending_review") {
         const tagsHint = qItem.proposed_metadata?.extra?.tags_hint;
         const baseMsg = `Fetched "${row.title}" from ${PROVIDER_LABELS[qItem.selected_provider] || qItem.selected_provider}.`;
         showBanner(tagsHint ? `${baseMsg} ${tagsHint}` : baseMsg);

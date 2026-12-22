@@ -28,6 +28,8 @@
 | `METADATA_RULES_ENABLED` | `true` | Apply configured metadata rules automatically during catalog sync. |
 | `METADATA_RULES_WRITEBACK_ENABLED` | `false` | When enabled, write rule-modified authors, tags, genres (categories), moods, publishers, languages, descriptions, and age/content ratings back to Grimmory. |
 | `METADATA_RULES_INTERVAL_MINUTES` | `0` | Interval in minutes for automatic periodic execution of enabled metadata rules (`0` to disable). |
+| `METADATA_TAXONOMY_CASE_MODES` | *(JSON object)* | Per-field automatic casing normalization (`none`, `lowercase`, `capitalize`, `title`, or `uppercase`) for `tag`, `genre`, `mood`, `publisher`, `language`, and `author`. |
+| `METADATA_MERGE_CASE_DUPLICATES` | `false` | Automatically merge identical taxonomy terms (tags, genres, moods, publishers, languages, and authors) differing only by capitalization using the dominant casing (or explicit casing mode above). |
 | `NOVEL_CHARS_PER_PAGE` | `1024` | Number of uncompressed characters per page for novels (Calibre ADE standard: 1024). |
 | `IMAGE_COMPRESSION_ENABLED` | `false` | Whether to transcode and compress reader page images on the fly. |
 | `IMAGE_COMPRESSION_FORMAT` | `webp` | Target format for compressed reader pages (`webp`, `jpeg`, or `original`). |
@@ -46,6 +48,10 @@
 | `MANGABAKA_DB_PATH` | `./data/mangabaka.sqlite` | Path to the downloaded local MangaBaka v2 SQLite database used for offline series metadata lookups. |
 | `KOAKUMA_URL` | `https://koakuma.moe` | Base URL of the Koakuma instance (without trailing slash) used by the Koakuma metadata provider. |
 | `KOAKUMA_API_KEY` | *(empty)* | Optional Koakuma personal API key (`read` scope) sent as `Authorization: Bearer ...`; on Koakuma, also set **Settings &rsaquo; Display &rsaquo; Tags per gallery** away from **Followed only** / **None** so API responses include gallery tags. |
+| `MAPPING_AUTO_APPLY_MANUAL_URL` | `true` | Automatically apply pulled metadata (using `MAPPING_FIELD_MODES`) when manually dropping or pasting a non-series provider URL. |
+| `MAPPING_WRITEBACK_ENABLED` | `true` | Write approved/auto-applied mapping updates back to Grimmory (`false` keeps changes proxy-side only). |
+| `MAPPING_APPLY_RULES` | `true` | Evaluate active Metadata Rules when applying external mapping matches. |
+| `MAPPING_FIELD_MODES` | *(JSON object)* | Per-field merge/overwrite policy map (`merge`, `fill_missing`, `overwrite`, or `ignore`) for `authors`, `tags`, `genres`, `moods`, `publisher`, `language`, `description`, `age_rating`, `content_rating`, `published_date`, and `isbn`. |
 | `CONFIG_PATH` | `/app/data/config.json` | Path to persistent configuration file. |
 | `THUMBNAILS_DIR` | `/app/data/thumbnails` | Path to disk cache for cover thumbnails. |
 | `PORT` | `8080` | Port the proxy listens on inside the container. |

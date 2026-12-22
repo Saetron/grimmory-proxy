@@ -23,6 +23,8 @@ class MetadataConfigRequest(BaseModel):
     metadata_rules_enabled: Optional[bool] = None
     metadata_rules_writeback_enabled: Optional[bool] = None
     metadata_rules_interval_minutes: Optional[int] = None
+    metadata_taxonomy_case_modes: Optional[Dict[str, str]] = None
+    metadata_merge_case_duplicates: Optional[bool] = None
 
 
 class MetadataRuleReorderRequest(BaseModel):
@@ -103,6 +105,8 @@ def get_admin_metadata_router(
                     "metadata_rules_enabled": settings.metadata_rules_enabled,
                     "metadata_rules_writeback_enabled": settings.metadata_rules_writeback_enabled,
                     "metadata_rules_interval_minutes": settings.metadata_rules_interval_minutes,
+                    "metadata_taxonomy_case_modes": settings.metadata_taxonomy_case_modes,
+                    "metadata_merge_case_duplicates": settings.metadata_merge_case_duplicates,
                 },
                 "app_version": settings.app_version,
                 "grimmory_url": settings.grimmory_url,
@@ -120,6 +124,8 @@ def get_admin_metadata_router(
                 "metadata_rules_enabled": settings.metadata_rules_enabled,
                 "metadata_rules_writeback_enabled": settings.metadata_rules_writeback_enabled,
                 "metadata_rules_interval_minutes": settings.metadata_rules_interval_minutes,
+                "metadata_taxonomy_case_modes": settings.metadata_taxonomy_case_modes,
+                "metadata_merge_case_duplicates": settings.metadata_merge_case_duplicates,
             },
             "job_status": metadata_rule_service.get_status(),
         }
@@ -142,6 +148,10 @@ def get_admin_metadata_router(
                     detail="metadata_rules_interval_minutes must be >= 0",
                 )
             updates["metadata_rules_interval_minutes"] = int(payload.metadata_rules_interval_minutes)
+        if payload.metadata_taxonomy_case_modes is not None:
+            updates["metadata_taxonomy_case_modes"] = payload.metadata_taxonomy_case_modes
+        if payload.metadata_merge_case_duplicates is not None:
+            updates["metadata_merge_case_duplicates"] = bool(payload.metadata_merge_case_duplicates)
         if updates:
             settings.save_config_file(updates)
             if "metadata_rules_interval_minutes" in updates:
@@ -153,6 +163,8 @@ def get_admin_metadata_router(
                 "metadata_rules_enabled": settings.metadata_rules_enabled,
                 "metadata_rules_writeback_enabled": settings.metadata_rules_writeback_enabled,
                 "metadata_rules_interval_minutes": settings.metadata_rules_interval_minutes,
+                "metadata_taxonomy_case_modes": settings.metadata_taxonomy_case_modes,
+                "metadata_merge_case_duplicates": settings.metadata_merge_case_duplicates,
             },
             "job_status": metadata_rule_service.get_status(),
         }

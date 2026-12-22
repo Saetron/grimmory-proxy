@@ -11,7 +11,12 @@ from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 import httpx
 
 from app.clients.grimmory import grimmory_client
-from app.config import settings
+from app.config import (
+    DEFAULT_TAXONOMY_CASE_MODES,
+    VALID_TAXONOMY_CASE_MODES,
+    normalize_taxonomy_case_modes,
+    settings,
+)
 from app.database import Database
 from app.services.mapper import (
     CONTENT_RATING_RANK,
@@ -562,10 +567,280 @@ def _dedupe_authors(items: List[Dict[str, str]]) -> List[Dict[str, str]]:
     return result
 
 
+_CASE_FIELD_MAP: Tuple[Tuple[str, str], ...] = (
+    ("tag", "tags"),
+    ("genre", "genres"),
+    ("mood", "moods"),
+    ("publisher", "publisher"),
+    ("language", "language"),
+    ("author", "authors"),
+)
+_CAPITALIZE_FIRST_RE = re.compile(r"([A-Za-zÀ-ÖØ-öø-ÿ])")
+_TITLE_WORD_RE = re.compile(r"(^|[\s\-/(\[])([A-Za-zÀ-ÖØ-öø-ÿ])")
+
+
+def transform_taxonomy_case(value: str, mode: str) -> str:
+    """Applies automatic casing normalization to a taxonomy string."""
+    if not value:
+        return value
+    m = str(mode or "none").strip().lower()
+    if m == "lowercase":
+        return value.lower()
+    if m == "uppercase":
+        return value.upper()
+    if m == "capitalize":
+        return _CAPITALIZE_FIRST_RE.sub(lambda match: match.group(1).upper(), value.lower(), count=1)
+    if m == "title":
+        return _TITLE_WORD_RE.sub(lambda match: match.group(1) + match.group(2).upper(), value.lower())
+    return value
+
+
+def has_active_taxonomy_normalization(
+    case_modes: Optional[Dict[str, str]] = None,
+    merge_case_duplicates: Optional[bool] = None,
+) -> bool:
+    """Returns True if any automatic casing mode or case-duplicate merging is enabled."""
+    eff_modes = normalize_taxonomy_case_modes(
+        settings.metadata_taxonomy_case_modes if case_modes is None else case_modes
+    )
+    eff_merge = (
+        bool(settings.metadata_merge_case_duplicates)
+        if merge_case_duplicates is None
+        else bool(merge_case_duplicates)
+    )
+    return eff_merge or any(v != "none" for v in eff_modes.values())
+
+
+def _raw_field_has_case_dups(raw_book: Dict[str, Any], field_names: Tuple[str, ...]) -> bool:
+    if not isinstance(raw_book, dict):
+        return False
+    meta = raw_book.get("metadata") if isinstance(raw_book.get("metadata"), dict) else {}
+    seen_lower: Set[str] = set()
+    for key in field_names:
+        for container in (meta, raw_book):
+            source = container.get(key)
+            candidates: List[Any] = []
+            if isinstance(source, list):
+                candidates = source
+            elif isinstance(source, str) and source.strip():
+                candidates = [p.strip() for p in re.split(r"[,;]", source) if p.strip()]
+            for item in candidates:
+                val = ""
+                if isinstance(item, str):
+                    val = item.strip()
+                elif isinstance(item, dict) and item.get("name"):
+                    val = str(item["name"]).strip()
+                if not val:
+                    continue
+                low = val.lower()
+                if low in seen_lower:
+                    return True
+                seen_lower.add(low)
+    return False
+
+
+def _has_raw_list_case_duplicates(raw_book: Dict[str, Any]) -> Set[str]:
+    """Detects raw upstream list fields containing multiple entries colliding case-insensitively."""
+    dup_fields: Set[str] = set()
+    if _raw_field_has_case_dups(raw_book, ("tags", "tag", "keywords")):
+        dup_fields.add("tags")
+    if _raw_field_has_case_dups(raw_book, ("genres", "categories", "category", "genre")):
+        dup_fields.add("genres")
+    if _raw_field_has_case_dups(raw_book, ("moods", "mood")):
+        dup_fields.add("moods")
+    # Authors preserve role tuples (same name with writer vs artist is valid)
+    if isinstance(raw_book, dict):
+        meta = raw_book.get("metadata") if isinstance(raw_book.get("metadata"), dict) else {}
+        seen_auth: Set[Tuple[str, str]] = set()
+        found_auth_dup = False
+        for key in ("authors", "author"):
+            for container in (meta, raw_book):
+                source = container.get(key)
+                candidates: List[Any] = []
+                if isinstance(source, list):
+                    candidates = source
+                elif isinstance(source, str) and source.strip():
+                    candidates = [p.strip() for p in source.split(",") if p.strip()]
+                elif isinstance(source, dict):
+                    candidates = [source]
+                for item in candidates:
+                    name = ""
+                    role = "writer"
+                    if isinstance(item, str):
+                        name = item.strip()
+                    elif isinstance(item, dict):
+                        name = str(item.get("name") or "").strip()
+                        role = str(item.get("role") or "writer").strip() or "writer"
+                    if not name:
+                        continue
+                    akey = (name.lower(), role.lower())
+                    if akey in seen_auth:
+                        found_auth_dup = True
+                        break
+                    seen_auth.add(akey)
+                if found_auth_dup:
+                    break
+            if found_auth_dup:
+                break
+        if found_auth_dup:
+            dup_fields.add("authors")
+    return dup_fields
+
+
+def _canonical_case_rank(variant: str, count: int, snap_key: str) -> Tuple[int, int, str]:
+    is_mixed = any(c.isupper() for c in variant) and any(c.islower() for c in variant)
+    is_lower = variant == variant.lower()
+    if snap_key == "language":
+        # Prefer standard lowercase language codes (e.g. 'en') on ties
+        style_rank = 0 if is_lower else (1 if is_mixed else 2)
+    else:
+        # Prefer mixed-case (e.g. 'Fantasy') > lowercase > ALL-CAPS on ties
+        style_rank = 0 if is_mixed else (1 if is_lower else 2)
+    return (-count, style_rank, variant)
+
+
+def _select_canonical_case_map(
+    counts: Dict[str, Dict[str, Dict[str, int]]],
+) -> Dict[str, Dict[str, str]]:
+    result: Dict[str, Dict[str, str]] = {}
+    for snap_key, by_lower in counts.items():
+        field_map: Dict[str, str] = {}
+        for low_key, variant_counts in by_lower.items():
+            if len(variant_counts) < 2:
+                continue
+            best_variant = min(
+                variant_counts.items(),
+                key=lambda kv: _canonical_case_rank(kv[0], kv[1], snap_key),
+            )[0]
+            field_map[low_key] = best_variant
+        if field_map:
+            result[snap_key] = field_map
+    return result
+
+
+def build_case_canonical_map(
+    snapshots: Iterable[Dict[str, Any]],
+    case_modes: Optional[Dict[str, str]] = None,
+) -> Dict[str, Dict[str, str]]:
+    """
+    Computes the dominant canonical casing per lowercase key across book snapshots
+    for each taxonomy field whose explicit case mode is `'none'`.
+    """
+    eff_modes = normalize_taxonomy_case_modes(
+        settings.metadata_taxonomy_case_modes if case_modes is None else case_modes
+    )
+    counts: Dict[str, Dict[str, Dict[str, int]]] = {}
+    for snap in snapshots:
+        if not isinstance(snap, dict):
+            continue
+        for singular, snap_key in _CASE_FIELD_MAP:
+            if eff_modes.get(singular, "none") != "none":
+                continue
+            field_buckets = counts.setdefault(snap_key, {})
+            if snap_key in ("publisher", "language"):
+                val = str(snap.get(snap_key) or "").strip()
+                if val:
+                    low = val.lower()
+                    vmap = field_buckets.setdefault(low, {})
+                    vmap[val] = vmap.get(val, 0) + 1
+            elif snap_key == "authors":
+                for auth in snap.get("authors") or ():
+                    val = str(auth.get("name") or "").strip() if isinstance(auth, dict) else str(auth or "").strip()
+                    if val:
+                        low = val.lower()
+                        vmap = field_buckets.setdefault(low, {})
+                        vmap[val] = vmap.get(val, 0) + 1
+            else:
+                for raw_v in snap.get(snap_key) or ():
+                    val = str(raw_v or "").strip()
+                    if val:
+                        low = val.lower()
+                        vmap = field_buckets.setdefault(low, {})
+                        vmap[val] = vmap.get(val, 0) + 1
+    return _select_canonical_case_map(counts)
+
+
+def build_case_canonical_map_from_counts(
+    counts_by_kind: Dict[str, List[Dict[str, Any]]],
+    case_modes: Optional[Dict[str, str]] = None,
+) -> Dict[str, Dict[str, str]]:
+    """Builds canonical casing map from `Database.get_all_taxonomy_counts(kind)` rows."""
+    eff_modes = normalize_taxonomy_case_modes(
+        settings.metadata_taxonomy_case_modes if case_modes is None else case_modes
+    )
+    counts: Dict[str, Dict[str, Dict[str, int]]] = {}
+    for singular, snap_key in _CASE_FIELD_MAP:
+        if eff_modes.get(singular, "none") != "none":
+            continue
+        rows = counts_by_kind.get(singular) or []
+        if not rows:
+            continue
+        field_buckets = counts.setdefault(snap_key, {})
+        for row in rows:
+            name = str(row.get("name") or "").strip()
+            if not name:
+                continue
+            cnt = int(row.get("count") or 0)
+            low = name.lower()
+            vmap = field_buckets.setdefault(low, {})
+            vmap[name] = vmap.get(name, 0) + max(1, cnt)
+    return _select_canonical_case_map(counts)
+
+
+def _apply_normalization_to_state(
+    state: Dict[str, Any],
+    case_modes: Dict[str, str],
+    case_canonical_map: Optional[Dict[str, Dict[str, str]]] = None,
+) -> None:
+    """Applies per-field casing transformation and/or canonical case-duplicate mapping in place."""
+    cmap = case_canonical_map or {}
+    for singular, snap_key in _CASE_FIELD_MAP:
+        mode = case_modes.get(singular, "none")
+        field_cmap = cmap.get(snap_key) if mode == "none" else None
+        if mode == "none" and not field_cmap:
+            continue
+
+        if singular in ("publisher", "language"):
+            cur_val = state.get(singular) or ""
+            if cur_val:
+                if mode != "none":
+                    state[singular] = transform_taxonomy_case(cur_val, mode)
+                elif field_cmap:
+                    state[singular] = field_cmap.get(cur_val.lower(), cur_val)
+        elif singular == "author":
+            new_auths: List[Dict[str, str]] = []
+            for item in state.get("author") or []:
+                name = str(item.get("name") or "").strip()
+                if not name:
+                    continue
+                if mode != "none":
+                    new_name = transform_taxonomy_case(name, mode)
+                elif field_cmap:
+                    new_name = field_cmap.get(name.lower(), name)
+                else:
+                    new_name = name
+                new_auths.append({"name": new_name, "role": item.get("role", "writer")})
+            state["author"] = _dedupe_authors(new_auths)
+        else:
+            new_vals: List[str] = []
+            for raw_v in state.get(singular) or []:
+                val = str(raw_v or "").strip()
+                if not val:
+                    continue
+                if mode != "none":
+                    new_vals.append(transform_taxonomy_case(val, mode))
+                elif field_cmap:
+                    new_vals.append(field_cmap.get(val.lower(), val))
+                else:
+                    new_vals.append(val)
+            state[singular] = _dedupe_strings(new_vals)
+
+
 def build_grimmory_writeback_payload(
     upstream_raw: Dict[str, Any],
     before: Dict[str, Any],
     after: Dict[str, Any],
+    force_fields: Optional[Set[str]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, bool]]:
     """
     Computes the minimal Grimmory `PUT /api/v1/books/{id}/metadata` payload and
@@ -575,24 +850,25 @@ def build_grimmory_writeback_payload(
     """
     payload_meta: Dict[str, Any] = {}
     clear_flags: Dict[str, bool] = {}
+    forced = force_fields or set()
 
     before_auth_names = [a["name"] for a in before["authors"]]
     after_auth_names = [a["name"] for a in after["authors"]]
-    if before_auth_names != after_auth_names:
+    if before_auth_names != after_auth_names or ("authors" in forced and after_auth_names):
         if after_auth_names:
             payload_meta["authors"] = after_auth_names
         else:
             payload_meta["authors"] = []
             clear_flags["authors"] = True
 
-    if before["moods"] != after["moods"]:
+    if before["moods"] != after["moods"] or ("moods" in forced and after["moods"]):
         if after["moods"]:
             payload_meta["moods"] = list(after["moods"])
         else:
             payload_meta["moods"] = []
             clear_flags["moods"] = True
 
-    if before["tags"] != after["tags"]:
+    if before["tags"] != after["tags"] or ("tags" in forced and after["tags"]):
         if after["tags"]:
             payload_meta["tags"] = list(after["tags"])
         else:
@@ -600,7 +876,7 @@ def build_grimmory_writeback_payload(
             clear_flags["tags"] = True
 
     # Upstream Grimmory BookMetadata stores genres in `categories`
-    if before["genres"] != after["genres"]:
+    if before["genres"] != after["genres"] or ("genres" in forced and after["genres"]):
         if after["genres"]:
             payload_meta["categories"] = list(after["genres"])
         else:
@@ -682,6 +958,8 @@ def merge_writeback_into_upstream(
                 updated_up.pop(top_p, None)
         elif k == "language":
             updated_up.pop("language", None)
+        elif k in ("isbn13", "isbn10", "publishedDate"):
+            updated_up.pop(k, None)
     if writeback_clear_flags and writeback_clear_flags.get("ageRating"):
         up_meta.pop("ageRating", None)
         up_meta.pop("age_rating", None)
@@ -1115,6 +1393,9 @@ def evaluate_book_rules(
     catalog_author_variants: Optional[Set[str]] = None,
     catalog_authors_by_lib: Optional[Dict[Optional[int], Set[str]]] = None,
     compiled_rules: Optional[List[CompiledRule]] = None,
+    case_modes: Optional[Dict[str, str]] = None,
+    case_canonical_map: Optional[Dict[str, Dict[str, str]]] = None,
+    merge_case_duplicates: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Evaluates ordered metadata rules against a single book's raw metadata dictionary.
@@ -1310,6 +1591,16 @@ def evaluate_book_rules(
             if crule.stop_on_match:
                 break
 
+    eff_case_modes = normalize_taxonomy_case_modes(
+        settings.metadata_taxonomy_case_modes if case_modes is None else case_modes
+    )
+    eff_merge_dups = (
+        bool(settings.metadata_merge_case_duplicates)
+        if merge_case_duplicates is None
+        else bool(merge_case_duplicates)
+    )
+    _apply_normalization_to_state(state, eff_case_modes, case_canonical_map)
+
     before = {
         "authors": before_authors,
         "tags": before_tags,
@@ -1332,10 +1623,18 @@ def evaluate_book_rules(
         "age_rating": state["age_rating"],
         "content_rating": state["content_rating"],
     }
-    changed = before != after
+    raw_dup_fields = {
+        f
+        for f in _has_raw_list_case_duplicates(raw_book)
+        if eff_merge_dups
+        or eff_case_modes.get(
+            {"tags": "tag", "genres": "genre", "moods": "mood", "authors": "author"}.get(f, ""), "none"
+        ) != "none"
+    }
+    changed = (before != after) or bool(raw_dup_fields)
     transformed = _canonicalize_book_raw(raw_book, before, after)
     writeback_meta, writeback_clear_flags = build_grimmory_writeback_payload(
-        raw_book, before, after
+        raw_book, before, after, force_fields=raw_dup_fields
     )
 
     return {
@@ -1346,6 +1645,60 @@ def evaluate_book_rules(
         "matched_rule_ids": matched_rule_ids,
         "writeback_metadata": writeback_meta,
         "writeback_clear_flags": writeback_clear_flags,
+        "raw_dup_fields": raw_dup_fields,
+    }
+
+
+def apply_case_canonical_map_to_result(
+    res: Dict[str, Any],
+    raw_book: Dict[str, Any],
+    case_canonical_map: Dict[str, Dict[str, str]],
+    case_modes: Optional[Dict[str, str]] = None,
+    merge_case_duplicates: bool = True,
+) -> Dict[str, Any]:
+    """Pass 2 helper applying dominant catalog casing to an `evaluate_book_rules` result."""
+    if not case_canonical_map:
+        return res
+    eff_modes = normalize_taxonomy_case_modes(
+        settings.metadata_taxonomy_case_modes if case_modes is None else case_modes
+    )
+    after = res["after"]
+    state: Dict[str, Any] = {
+        "author": [dict(a) for a in after["authors"]],
+        "tag": list(after["tags"]),
+        "genre": list(after["genres"]),
+        "mood": list(after["moods"]),
+        "publisher": after["publisher"],
+        "language": after["language"],
+    }
+    _apply_normalization_to_state(state, eff_modes, case_canonical_map)
+    new_after = {
+        **after,
+        "authors": state["author"],
+        "tags": state["tag"],
+        "genres": state["genre"],
+        "moods": state["mood"],
+        "publisher": state["publisher"],
+        "language": state["language"],
+    }
+    if new_after == after:
+        return res
+
+    raw_dup_fields = res.get("raw_dup_fields")
+    if raw_dup_fields is None and merge_case_duplicates:
+        raw_dup_fields = _has_raw_list_case_duplicates(raw_book)
+    before = res["before"]
+    transformed = _canonicalize_book_raw(raw_book, before, new_after)
+    wb_meta, wb_clear = build_grimmory_writeback_payload(
+        raw_book, before, new_after, force_fields=raw_dup_fields
+    )
+    return {
+        **res,
+        "after": new_after,
+        "changed": (before != new_after) or bool(raw_dup_fields),
+        "transformed_raw": transformed,
+        "writeback_metadata": wb_meta,
+        "writeback_clear_flags": wb_clear,
     }
 
 
@@ -1487,8 +1840,8 @@ class MetadataRuleService:
                     continue
 
                 enabled_rules = await self.db.get_metadata_rules(enabled_only=True)
-                if not enabled_rules:
-                    self._log("Scheduled metadata rules interval elapsed (no enabled rules; skipping).")
+                if not enabled_rules and not has_active_taxonomy_normalization():
+                    self._log("Scheduled metadata rules interval elapsed (no enabled rules or active normalization; skipping).")
                     continue
 
                 writeback = bool(settings.metadata_rules_writeback_enabled)
@@ -1529,11 +1882,10 @@ class MetadataRuleService:
             else None
         )
 
-        affected_books = 0
-        writeback_eligible = 0
-        changes_by_rule: Dict[int, int] = {}
-        sample_diffs: List[Dict[str, Any]] = []
+        case_modes = normalize_taxonomy_case_modes(settings.metadata_taxonomy_case_modes)
+        merge_case_dups = bool(settings.metadata_merge_case_duplicates)
 
+        pass1: List[Tuple[Dict[str, Any], int, Dict[str, Any], Dict[str, Any]]] = []
         for idx, (row, lib_id, source_raw) in enumerate(parsed_books, start=1):
             res = evaluate_book_rules(
                 source_raw,
@@ -1541,8 +1893,34 @@ class MetadataRuleService:
                 rules,
                 catalog_authors_by_lib=catalog_authors_by_lib,
                 compiled_rules=compiled,
+                case_modes=case_modes,
+                merge_case_duplicates=merge_case_dups,
             )
+            pass1.append((row, lib_id, source_raw, res))
+            if idx % 200 == 0:
+                await asyncio.sleep(0)
 
+        if merge_case_dups:
+            case_cmap = build_case_canonical_map((r["after"] for _, _, _, r in pass1), case_modes=case_modes)
+            if case_cmap:
+                pass1 = [
+                    (
+                        row,
+                        lib_id,
+                        source_raw,
+                        apply_case_canonical_map_to_result(
+                            res, source_raw, case_cmap, case_modes=case_modes, merge_case_duplicates=True
+                        ),
+                    )
+                    for row, lib_id, source_raw, res in pass1
+                ]
+
+        affected_books = 0
+        writeback_eligible = 0
+        changes_by_rule: Dict[int, int] = {}
+        sample_diffs: List[Dict[str, Any]] = []
+
+        for row, lib_id, _, res in pass1:
             for rid in res["matched_rule_ids"]:
                 changes_by_rule[rid] = changes_by_rule.get(rid, 0) + 1
 
@@ -1561,8 +1939,6 @@ class MetadataRuleService:
                         "after": res["after"],
                         "writeback_fields": wb_fields,
                     })
-            if idx % 200 == 0:
-                await asyncio.sleep(0)
 
         return {
             "total_books": len(books),
@@ -1690,11 +2066,10 @@ class MetadataRuleService:
                     else None
                 )
 
-                book_updates: List[Tuple[str, str, Optional[int], int]] = []
-                series_books_map: Dict[str, Tuple[Optional[str], Optional[int], List[Dict[str, Any]]]] = {}
-                writeback_queue: List[Tuple[int, Dict[str, Any], Dict[str, bool], Dict[str, Any]]] = []
-                modified_count = 0
+                case_modes = normalize_taxonomy_case_modes(settings.metadata_taxonomy_case_modes)
+                merge_case_dups = bool(settings.metadata_merge_case_duplicates)
 
+                pass1: List[Tuple[Dict[str, Any], int, str, str, Dict[str, Any], Dict[str, Any]]] = []
                 for idx, (row, lib_id, sid, upstream_str, upstream_dict) in enumerate(parsed_rows, start=1):
                     bid = int(row["id"])
                     self.status["processed_books"] = idx
@@ -1706,8 +2081,44 @@ class MetadataRuleService:
                         rules,
                         catalog_authors_by_lib=catalog_authors_by_lib,
                         compiled_rules=compiled,
+                        case_modes=case_modes,
+                        merge_case_duplicates=merge_case_dups,
                     )
+                    pass1.append((row, lib_id, sid, upstream_str, upstream_dict, res))
+                    if idx % 200 == 0:
+                        await asyncio.sleep(0)
 
+                if merge_case_dups:
+                    case_cmap = build_case_canonical_map(
+                        (r["after"] for _, _, _, _, _, r in pass1), case_modes=case_modes
+                    )
+                    if case_cmap:
+                        self.status["current_book"] = "Merging case-only taxonomy duplicates..."
+                        pass1 = [
+                            (
+                                row,
+                                lib_id,
+                                sid,
+                                upstream_str,
+                                upstream_dict,
+                                apply_case_canonical_map_to_result(
+                                    res,
+                                    upstream_dict,
+                                    case_cmap,
+                                    case_modes=case_modes,
+                                    merge_case_duplicates=True,
+                                ),
+                            )
+                            for row, lib_id, sid, upstream_str, upstream_dict, res in pass1
+                        ]
+
+                book_updates: List[Tuple[str, str, Optional[int], int]] = []
+                series_books_map: Dict[str, Tuple[Optional[str], Optional[int], List[Dict[str, Any]]]] = {}
+                writeback_queue: List[Tuple[int, Dict[str, Any], Dict[str, bool], Dict[str, Any]]] = []
+                modified_count = 0
+
+                for row, lib_id, sid, upstream_str, upstream_dict, res in pass1:
+                    bid = int(row["id"])
                     if res["changed"]:
                         modified_count += 1
                     transformed = res["transformed_raw"]
@@ -1734,8 +2145,6 @@ class MetadataRuleService:
                         writeback_queue.append(
                             (bid, res["writeback_metadata"], res["writeback_clear_flags"], updated_up)
                         )
-                    if idx % 200 == 0:
-                        await asyncio.sleep(0)
 
                 self.status["modified_books"] = modified_count
                 series_updates: List[Tuple[str, Optional[int], str]] = []

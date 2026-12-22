@@ -2,9 +2,10 @@ import asyncio
 import copy
 import json
 import logging
+import re
 from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Tuple
 
-from app.config import settings
+from app.config import DEFAULT_MAPPING_FIELD_MODES, VALID_FIELD_MODES, normalize_mapping_field_modes, settings
 from app.database import Database
 from app.services.mapper import (
     VALID_CONTENT_RATINGS,
@@ -28,17 +29,21 @@ from app.services.metadata_providers import (
     MangaBakaDumpManager,
     MangaBakaProvider,
     MetadataCandidate,
+    compute_title_similarity,
     extract_volume_number,
 )
 from app.services.metadata_rules import (
     MetadataRuleService,
+    VALID_TAXONOMY_FIELDS,
     _dedupe_authors,
     _dedupe_strings,
     _reaggregate_series_payload,
+    build_case_canonical_map_from_counts,
     build_catalog_author_variants_by_lib,
     build_grimmory_writeback_payload,
     compile_rules,
     evaluate_book_rules,
+    has_active_taxonomy_normalization,
     merge_writeback_into_upstream,
     rules_need_catalog_authors,
 )
@@ -56,10 +61,31 @@ MAPPING_FIELDS = (
     "age_rating",
     "content_rating",
     "published_date",
+    "isbn",
 )
 
 DEFAULT_PROVIDERS = ("mangabaka", "jnovel", "bookwalker")
 ALL_PROVIDERS = ("mangabaka", "jnovel", "bookwalker", "koakuma")
+
+
+def _normalize_isbn(raw: Any) -> str:
+    cleaned = "".join(ch for ch in str(raw or "") if ch.isdigit() or ch in ("x", "X")).upper()
+    if len(cleaned) in (10, 13):
+        return cleaned
+    return ""
+
+
+def _apply_extra_writeback_fields(
+    wb_meta: Dict[str, Any],
+    baseline_snap: Dict[str, Any],
+    final_snap: Dict[str, Any],
+) -> None:
+    if final_snap["published_date"] != baseline_snap["published_date"] and final_snap["published_date"]:
+        wb_meta["publishedDate"] = final_snap["published_date"]
+    if final_snap.get("isbn") != baseline_snap.get("isbn") and final_snap.get("isbn"):
+        isbn_val = final_snap["isbn"]
+        wb_key = "isbn10" if len(isbn_val) == 10 else "isbn13"
+        wb_meta[wb_key] = isbn_val
 
 
 def _extract_book_snapshot(raw_book: Dict[str, Any]) -> Dict[str, Any]:
@@ -70,6 +96,15 @@ def _extract_book_snapshot(raw_book: Dict[str, Any]) -> Dict[str, Any]:
         or meta.get("released")
         or raw_book.get("publishedDate")
         or raw_book.get("releaseDate")
+        or ""
+    )
+    raw_isbn = (
+        meta.get("isbn13")
+        or meta.get("isbn10")
+        or meta.get("isbn")
+        or raw_book.get("isbn13")
+        or raw_book.get("isbn10")
+        or raw_book.get("isbn")
         or ""
     )
     return {
@@ -83,6 +118,7 @@ def _extract_book_snapshot(raw_book: Dict[str, Any]) -> Dict[str, Any]:
         "age_rating": extract_age_rating(raw_book),
         "content_rating": extract_content_rating(raw_book),
         "published_date": str(pub_date).strip()[:10] if pub_date else "",
+        "isbn": _normalize_isbn(raw_isbn),
     }
 
 
@@ -91,15 +127,31 @@ def merge_candidate_into_book_raw(
     candidate: Dict[str, Any],
     merge_mode: str = "fill_missing",
     selected_fields: Optional[Iterable[str]] = None,
+    field_modes: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """
     Pure helper that merges a normalized candidate payload into a book's `raw_json` dict
-    according to `merge_mode` (`fill_missing`, `merge`, or `overwrite`) and `selected_fields`.
+    according to per-field `field_modes` (or fallback `merge_mode` + `selected_fields`).
     """
     if merge_mode not in ("fill_missing", "merge", "overwrite"):
         merge_mode = "fill_missing"
 
-    allowed_fields = set(selected_fields) if selected_fields is not None else set(MAPPING_FIELDS)
+    allowed_fields = set(selected_fields) if selected_fields is not None else None
+    norm_modes: Dict[str, str] = {}
+    if isinstance(field_modes, dict):
+        for fk, fv in field_modes.items():
+            fks = str(fk).strip().lower()
+            fvs = str(fv).strip().lower()
+            if fks in MAPPING_FIELDS and fvs in VALID_FIELD_MODES:
+                norm_modes[fks] = fvs
+
+    def _mode_for(field_name: str) -> str:
+        if allowed_fields is not None and field_name not in allowed_fields:
+            return "ignore"
+        if field_name in norm_modes:
+            return norm_modes[field_name]
+        return merge_mode
+
     updated = copy.deepcopy(raw_book) if isinstance(raw_book, dict) else {}
     meta = updated.get("metadata")
     if not isinstance(meta, dict):
@@ -109,95 +161,108 @@ def merge_candidate_into_book_raw(
     cur = _extract_book_snapshot(updated)
 
     # Authors (list of dicts)
-    if "authors" in allowed_fields:
+    auth_mode = _mode_for("authors")
+    if auth_mode != "ignore":
         cand_auths = [
             {"name": str(a).strip(), "role": "writer"}
             for a in (candidate.get("authors") or [])
             if str(a or "").strip()
         ]
         if cand_auths:
-            if merge_mode == "overwrite":
+            if auth_mode == "overwrite":
                 meta["authors"] = _dedupe_authors(cand_auths)
-            elif merge_mode == "merge" or not cur["authors"]:
+            elif auth_mode == "merge" or not cur["authors"]:
                 meta["authors"] = _dedupe_authors(cur["authors"] + cand_auths)
             updated.pop("authors", None)
 
     # String list taxonomy fields
     for field_name in ("tags", "genres", "moods"):
-        if field_name not in allowed_fields:
+        f_mode = _mode_for(field_name)
+        if f_mode == "ignore":
             continue
         cand_list = _dedupe_strings([str(x) for x in (candidate.get(field_name) or [])])
         if not cand_list:
             continue
-        if merge_mode == "overwrite":
+        if f_mode == "overwrite":
             meta[field_name] = cand_list
-        elif merge_mode == "merge" or not cur[field_name]:
+        elif f_mode == "merge" or not cur[field_name]:
             meta[field_name] = _dedupe_strings(cur[field_name] + cand_list)
         if field_name == "genres":
             for stale_g in ("categories", "category", "genre"):
                 meta.pop(stale_g, None)
         updated.pop(field_name, None)
 
-    # Scalar text fields
-    if "publisher" in allowed_fields:
+    # Scalar text fields (only "overwrite" replaces an existing non-empty value)
+    pub_mode = _mode_for("publisher")
+    if pub_mode != "ignore":
         cand_pub = str(candidate.get("publisher") or "").strip()
-        if cand_pub and (merge_mode in ("overwrite", "merge") or not cur["publisher"]):
+        if cand_pub and (pub_mode == "overwrite" or not cur["publisher"]):
             meta["publisher"] = cand_pub
             meta.pop("publishers", None)
             meta.pop("imprint", None)
 
-    if "language" in allowed_fields:
+    lang_mode = _mode_for("language")
+    if lang_mode != "ignore":
         cand_lang = str(candidate.get("language") or "").strip()
-        if cand_lang and (merge_mode in ("overwrite", "merge") or not cur["language"]):
+        if cand_lang and (lang_mode == "overwrite" or not cur["language"]):
             meta["language"] = cand_lang
             updated.pop("language", None)
 
-    if "description" in allowed_fields:
+    desc_mode = _mode_for("description")
+    if desc_mode != "ignore":
         cand_desc = str(candidate.get("description") or "").strip()
-        if cand_desc and (merge_mode in ("overwrite", "merge") or not cur["description"]):
+        if cand_desc and (desc_mode == "overwrite" or not cur["description"]):
             meta["description"] = cand_desc
             meta.pop("summary", None)
             meta.pop("synopsis", None)
             for top_k in ("description", "summary", "synopsis"):
                 updated.pop(top_k, None)
 
-    if "published_date" in allowed_fields:
+    date_mode = _mode_for("published_date")
+    if date_mode != "ignore":
         cand_date = str(candidate.get("published_date") or "").strip()[:10]
-        if cand_date and (merge_mode in ("overwrite", "merge") or not cur["published_date"]):
+        if cand_date and (date_mode == "overwrite" or not cur["published_date"]):
             meta["publishedDate"] = cand_date
-            if not meta.get("releaseDate"):
+            if date_mode == "overwrite" or not meta.get("releaseDate"):
                 meta["releaseDate"] = cand_date
 
     # Ratings
-    if "age_rating" in allowed_fields and candidate.get("age_rating") is not None:
+    age_mode = _mode_for("age_rating")
+    if age_mode != "ignore" and candidate.get("age_rating") is not None:
         try:
             cand_age = int(candidate["age_rating"])
             if cand_age >= 0:
-                if merge_mode == "overwrite" or cur["age_rating"] is None:
+                if age_mode == "overwrite" or cur["age_rating"] is None:
                     meta["ageRating"] = cand_age
-                elif merge_mode == "merge":
+                elif age_mode == "merge":
                     meta["ageRating"] = max(cur["age_rating"], cand_age)
         except (ValueError, TypeError):
             pass
 
-    if "content_rating" in allowed_fields and candidate.get("content_rating"):
+    cr_mode = _mode_for("content_rating")
+    if cr_mode != "ignore" and candidate.get("content_rating"):
         cand_cr = str(candidate["content_rating"]).strip().upper()
         if cand_cr in VALID_CONTENT_RATINGS:
-            if merge_mode == "overwrite" or cur["content_rating"] is None:
+            if cr_mode == "overwrite" or cur["content_rating"] is None:
                 meta["contentRating"] = cand_cr
-            elif merge_mode == "merge":
+            elif cr_mode == "merge":
                 meta["contentRating"] = pick_higher_content_rating(cur["content_rating"], cand_cr)
 
-    # Optional ISBN enrichment when candidate has one
-    cand_isbn = str(candidate.get("isbn") or "").strip()
-    if cand_isbn and (merge_mode == "overwrite" or not (meta.get("isbn13") or meta.get("isbn10") or meta.get("isbn"))):
-        digits = "".join(ch for ch in cand_isbn if ch.isdigit())
-        if len(digits) == 13:
-            meta["isbn13"] = digits
-        elif len(digits) == 10:
-            meta["isbn10"] = digits
-        else:
-            meta["isbn"] = cand_isbn
+    # ISBN (respects ignore / fill_missing / overwrite)
+    isbn_mode = _mode_for("isbn")
+    if isbn_mode != "ignore":
+        cand_isbn = _normalize_isbn(candidate.get("isbn"))
+        if cand_isbn and (isbn_mode == "overwrite" or not cur["isbn"]):
+            if len(cand_isbn) == 13:
+                meta["isbn13"] = cand_isbn
+                if isbn_mode == "overwrite":
+                    meta.pop("isbn10", None)
+                    meta.pop("isbn", None)
+            elif len(cand_isbn) == 10:
+                meta["isbn10"] = cand_isbn
+                if isbn_mode == "overwrite":
+                    meta.pop("isbn13", None)
+                    meta.pop("isbn", None)
 
     return updated
 
@@ -326,11 +391,22 @@ class MetadataMappingService:
             "total_evaluated": len(rows),
         }
 
+    @staticmethod
+    def get_mapping_preferences() -> Dict[str, Any]:
+        return {
+            "mapping_auto_apply_manual_url": bool(settings.mapping_auto_apply_manual_url),
+            "mapping_writeback_enabled": bool(settings.mapping_writeback_enabled),
+            "mapping_apply_rules": bool(settings.mapping_apply_rules),
+            "mapping_field_modes": normalize_mapping_field_modes(settings.mapping_field_modes),
+        }
+
     async def manual_match_by_url(
         self,
         target_type: Literal["series", "book"],
         target_id: str,
         url: str,
+        auto_apply: Optional[bool] = None,
+        token: Optional[str] = None,
     ) -> Dict[str, Any]:
         cleaned_url = str(url or "").strip()
         if not cleaned_url:
@@ -374,7 +450,47 @@ class MetadataMappingService:
         fetched = await self.fetch_item(int(q_item["id"]), custom_query=cleaned_url)
         if fetched is None:
             raise ValueError("Failed to load mapping queue item")
-        return fetched
+
+        sel_url = str(fetched.get("selected_url") or "")
+        is_bw_series = bool(
+            fetched.get("target_type") == "series"
+            and fetched.get("selected_provider") == "bookwalker"
+            and fetched.get("status") == "pending_review"
+            and "/series/" in sel_url.lower()
+        )
+        if is_bw_series:
+            return {
+                "item": fetched,
+                "auto_applied": False,
+                "approval": None,
+                "needs_bookwalker_series_mapping": True,
+            }
+
+        should_auto_apply = (
+            bool(settings.mapping_auto_apply_manual_url) if auto_apply is None else bool(auto_apply)
+        )
+        if should_auto_apply and fetched.get("status") == "pending_review":
+            approval = await self.approve_item(
+                int(fetched["id"]),
+                field_modes=normalize_mapping_field_modes(settings.mapping_field_modes),
+                apply_rules=bool(settings.mapping_apply_rules),
+                writeback=bool(settings.mapping_writeback_enabled),
+                token=token,
+            )
+            if approval:
+                return {
+                    "item": approval["item"],
+                    "auto_applied": True,
+                    "approval": approval,
+                    "needs_bookwalker_series_mapping": False,
+                }
+
+        return {
+            "item": fetched,
+            "auto_applied": False,
+            "approval": None,
+            "needs_bookwalker_series_mapping": False,
+        }
 
     async def fetch_item(
         self,
@@ -573,6 +689,17 @@ class MetadataMappingService:
         book = await self.db.get_active_book_by_id_for_rules(int(item["target_id"]))
         return [book] if book else []
 
+    async def _load_catalog_case_canonical_map(self, apply_rules: bool) -> Optional[Dict[str, Dict[str, str]]]:
+        if not apply_rules or not settings.metadata_merge_case_duplicates:
+            return None
+        counts_by_kind: Dict[str, List[Dict[str, Any]]] = {}
+        for kind in VALID_TAXONOMY_FIELDS:
+            try:
+                counts_by_kind[kind] = await self.db.get_all_taxonomy_counts(kind=kind)
+            except Exception:
+                counts_by_kind[kind] = []
+        return build_case_canonical_map_from_counts(counts_by_kind)
+
     async def _compile_active_rules(
         self,
         apply_rules: bool,
@@ -596,6 +723,7 @@ class MetadataMappingService:
         queue_id: int,
         merge_mode: str = "fill_missing",
         selected_fields: Optional[Iterable[str]] = None,
+        field_modes: Optional[Dict[str, str]] = None,
         apply_rules: bool = True,
     ) -> Optional[Dict[str, Any]]:
         item = await self.db.get_mapping_queue_item(queue_id)
@@ -623,19 +751,23 @@ class MetadataMappingService:
             proposed,
             merge_mode=merge_mode,
             selected_fields=selected_fields,
+            field_modes=field_modes,
         )
 
         rules, compiled, cat_authors = await self._compile_active_rules(
             apply_rules, [(sample_row, sample_lib_id, merged_raw)]
         )
+        run_norm = apply_rules and has_active_taxonomy_normalization()
+        case_map = await self._load_catalog_case_canonical_map(apply_rules) if run_norm else None
         matched_rule_ids: List[int] = []
-        if compiled:
+        if compiled or run_norm:
             rule_res = evaluate_book_rules(
                 merged_raw,
                 sample_lib_id,
                 rules,
                 catalog_authors_by_lib=cat_authors,
                 compiled_rules=compiled,
+                case_canonical_map=case_map,
             )
             final_raw = rule_res["transformed_raw"]
             matched_rule_ids = rule_res["matched_rule_ids"]
@@ -644,8 +776,7 @@ class MetadataMappingService:
 
         final_snap = _extract_book_snapshot(final_raw)
         wb_meta, wb_clear = build_grimmory_writeback_payload(sample_raw, baseline_snap, final_snap)
-        if final_snap["published_date"] != baseline_snap["published_date"] and final_snap["published_date"]:
-            wb_meta["publishedDate"] = final_snap["published_date"]
+        _apply_extra_writeback_fields(wb_meta, baseline_snap, final_snap)
 
         return {
             "queue_id": queue_id,
@@ -663,6 +794,7 @@ class MetadataMappingService:
         queue_id: int,
         merge_mode: str = "fill_missing",
         selected_fields: Optional[Iterable[str]] = None,
+        field_modes: Optional[Dict[str, str]] = None,
         apply_rules: bool = True,
         writeback: bool = True,
         token: Optional[str] = None,
@@ -688,12 +820,15 @@ class MetadataMappingService:
                 proposed,
                 merge_mode=merge_mode,
                 selected_fields=selected_fields,
+                field_modes=field_modes,
             )
             parsed_targets.append((row, lib_id, up_dict, merged_dict))
 
         rules, compiled, cat_authors = await self._compile_active_rules(
             apply_rules, [(r, lib_id, m_d) for r, lib_id, _, m_d in parsed_targets]
         )
+        run_norm = apply_rules and has_active_taxonomy_normalization()
+        case_map = await self._load_catalog_case_canonical_map(apply_rules) if run_norm else None
 
         book_updates: List[Tuple[str, str, Optional[int], int]] = []
         series_books_map: Dict[str, Tuple[Optional[str], List[Dict[str, Any]]]] = {}
@@ -706,13 +841,14 @@ class MetadataMappingService:
             sid = str(row["series_id"])
             baseline_snap = _extract_book_snapshot(baseline_dict)
 
-            if compiled:
+            if compiled or run_norm:
                 rule_res = evaluate_book_rules(
                     merged_dict,
                     lib_id,
                     rules,
                     catalog_authors_by_lib=cat_authors,
                     compiled_rules=compiled,
+                    case_canonical_map=case_map,
                 )
                 final_raw = rule_res["transformed_raw"]
                 for rid in rule_res["matched_rule_ids"]:
@@ -726,12 +862,9 @@ class MetadataMappingService:
             wb_meta, wb_clear = build_grimmory_writeback_payload(
                 baseline_dict, baseline_snap, final_snap
             )
-            if final_snap["published_date"] != baseline_snap["published_date"] and final_snap["published_date"]:
-                wb_meta["publishedDate"] = final_snap["published_date"]
+            _apply_extra_writeback_fields(wb_meta, baseline_snap, final_snap)
 
-            # Keep upstream_raw_json updated with approved baseline before writeback
             approved_up = merge_writeback_into_upstream(baseline_dict, wb_meta, wb_clear) if (wb_meta or wb_clear) else baseline_dict
-            approved_up_str = json.dumps(approved_up)
             final_str = json.dumps(final_raw)
             age_rating = final_snap.get("age_rating")
 
@@ -742,13 +875,9 @@ class MetadataMappingService:
 
             if writeback and (wb_meta or wb_clear):
                 writeback_queue.append((bid, wb_meta, wb_clear, approved_up))
-            elif not writeback and (wb_meta or wb_clear):
-                # Proxy-side local approval retains original upstream_raw_json while updating raw_json
-                pass
 
         series_updates: List[Tuple[str, Optional[int], str]] = []
         for sid, (s_raw_str, b_payloads) in series_books_map.items():
-            # Include any sibling books in the same series if target was a single book
             if item.get("target_type") == "book":
                 all_sibs = await self.db.get_active_books_by_series_for_rules(sid)
                 updated_by_id = {u[3]: json.loads(u[0]) for u in book_updates}
@@ -786,5 +915,236 @@ class MetadataMappingService:
             "affected_books": len(book_updates),
             "written_back_books": written_back,
             "error_count": wb_errors,
+            "matched_rule_ids": all_matched_rule_ids,
+        }
+
+    async def get_bookwalker_series_mapping_plan(self, queue_id: int) -> Optional[Dict[str, Any]]:
+        item = await self.db.get_mapping_queue_item(queue_id)
+        if not item:
+            return None
+        if item.get("target_type") != "series" or item.get("selected_provider") != "bookwalker":
+            raise ValueError("Queue item is not a BookWalker series match")
+        series_url = str(item.get("selected_url") or "")
+        info = self.bookwalker_provider.parse_url_info(series_url)
+        if not info or info[0] != "series":
+            raise ValueError("Selected BookWalker URL is not a series URL")
+
+        books = await self.db.get_active_books_by_series_for_rules(str(item["target_id"]))
+        bw_data = await self.bookwalker_provider.fetch_series_entries(series_url)
+        entries = bw_data.get("entries") or []
+
+        vol_entries = [e for e in entries if e.get("kind") == "volume"]
+        ch_entries = [e for e in entries if e.get("kind") == "chapter"]
+
+        book_plans: List[Dict[str, Any]] = []
+        for b in books:
+            b_name = str(b.get("name") or "")
+            b_num = extract_volume_number(b_name, b.get("number"))
+            prefers_chapter = bool(re.search(r"(?i)\b(?:ch(?:apter)?\.?)\s*\d+|#\s*\d+", b_name))
+            preferred_pool = (
+                ch_entries if (prefers_chapter and ch_entries) or (not vol_entries and ch_entries) else vol_entries or ch_entries
+            )
+            suggested_url = ""
+            if b_num is not None:
+                for entry in preferred_pool:
+                    e_num = entry.get("number")
+                    if e_num is not None and abs(float(e_num) - float(b_num)) < 0.01:
+                        suggested_url = entry["url"]
+                        break
+            if not suggested_url and entries:
+                best_sim = 0.0
+                for entry in preferred_pool:
+                    sim = compute_title_similarity(b_name, [entry.get("label") or ""])
+                    if sim > best_sim:
+                        best_sim = sim
+                        if sim >= 0.55:
+                            suggested_url = entry["url"]
+
+            book_plans.append({
+                "book_id": int(b["id"]),
+                "name": b_name,
+                "number": b.get("number"),
+                "extracted_number": b_num,
+                "suggested_url": suggested_url,
+            })
+
+        return {
+            "queue_id": queue_id,
+            "series_id": str(item["target_id"]),
+            "series_name": str(item.get("target_name") or ""),
+            "series_url": series_url,
+            "books": book_plans,
+            "entries": entries,
+        }
+
+    async def apply_bookwalker_series_mapping(
+        self,
+        queue_id: int,
+        mappings: List[Dict[str, Any]],
+        merge_mode: str = "fill_missing",
+        field_modes: Optional[Dict[str, str]] = None,
+        selected_fields: Optional[Iterable[str]] = None,
+        apply_rules: bool = True,
+        writeback: bool = True,
+        token: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        item = await self.db.get_mapping_queue_item(queue_id)
+        if not item:
+            return None
+        if item.get("target_type") != "series":
+            raise ValueError("Queue item is not a series target")
+
+        books = await self.db.get_active_books_by_series_for_rules(str(item["target_id"]))
+        books_by_id = {int(b["id"]): b for b in books}
+        series_fallback = item.get("proposed_metadata") if isinstance(item.get("proposed_metadata"), dict) else {}
+
+        fetched_cache: Dict[str, Dict[str, Any]] = {}
+        fetch_errors: List[str] = []
+        parsed_targets: List[Tuple[Dict[str, Any], int, Dict[str, Any], Dict[str, Any]]] = []
+        skipped_books = 0
+
+        for entry in mappings:
+            try:
+                bid = int(entry.get("book_id"))
+            except (TypeError, ValueError):
+                skipped_books += 1
+                continue
+            row = books_by_id.get(bid)
+            if not row:
+                skipped_books += 1
+                continue
+
+            entry_url = str(entry.get("url") or "").strip()
+            use_fallback = bool(entry.get("use_series_fallback"))
+            cand_dict: Optional[Dict[str, Any]] = None
+
+            if entry_url:
+                info = self.bookwalker_provider.parse_url_info(entry_url)
+                if not info or info[0] not in ("volume", "chapter"):
+                    fetch_errors.append(f"Book {bid}: unsupported BookWalker URL '{entry_url}'")
+                    continue
+                if entry_url in fetched_cache:
+                    cand_dict = fetched_cache[entry_url]
+                else:
+                    try:
+                        cand_obj = await self.bookwalker_provider.fetch_by_url(entry_url)
+                        if cand_obj:
+                            cand_dict = cand_obj.to_dict()
+                            if series_fallback:
+                                if not cand_dict.get("tags") and series_fallback.get("tags"):
+                                    cand_dict["tags"] = list(series_fallback["tags"])
+                                else:
+                                    cand_dict["tags"] = _dedupe_strings(
+                                        list(cand_dict.get("tags") or []) + list(series_fallback.get("tags") or [])
+                                    )
+                                if not cand_dict.get("genres") and series_fallback.get("genres"):
+                                    cand_dict["genres"] = list(series_fallback["genres"])
+                            fetched_cache[entry_url] = cand_dict
+                        else:
+                            fetch_errors.append(f"Book {bid}: no data returned for '{entry_url}'")
+                    except Exception as exc:
+                        fetch_errors.append(f"Book {bid}: {exc}")
+            elif use_fallback and series_fallback:
+                cand_dict = series_fallback
+            else:
+                skipped_books += 1
+                continue
+
+            if not cand_dict:
+                continue
+
+            lib_id = int(row.get("library_id") or 1)
+            up_str = row.get("upstream_raw_json") or row.get("raw_json") or "{}"
+            up_dict = parse_raw_json(up_str)
+            merged_dict = merge_candidate_into_book_raw(
+                up_dict,
+                cand_dict,
+                merge_mode=merge_mode,
+                selected_fields=selected_fields,
+                field_modes=field_modes,
+            )
+            parsed_targets.append((row, lib_id, up_dict, merged_dict))
+
+        rules, compiled, cat_authors = await self._compile_active_rules(
+            apply_rules, [(r, lib_id, m_d) for r, lib_id, _, m_d in parsed_targets]
+        )
+        run_norm = apply_rules and has_active_taxonomy_normalization()
+        case_map = await self._load_catalog_case_canonical_map(apply_rules) if run_norm else None
+
+        book_updates: List[Tuple[str, str, Optional[int], int]] = []
+        writeback_queue: List[Tuple[int, Dict[str, Any], Dict[str, bool], Dict[str, Any]]] = []
+        all_matched_rule_ids: List[int] = []
+        seen_rids = set()
+        updated_by_id: Dict[int, Dict[str, Any]] = {}
+
+        for row, lib_id, baseline_dict, merged_dict in parsed_targets:
+            bid = int(row["id"])
+            baseline_snap = _extract_book_snapshot(baseline_dict)
+            if compiled or run_norm:
+                rule_res = evaluate_book_rules(
+                    merged_dict,
+                    lib_id,
+                    rules,
+                    catalog_authors_by_lib=cat_authors,
+                    compiled_rules=compiled,
+                    case_canonical_map=case_map,
+                )
+                final_raw = rule_res["transformed_raw"]
+                for rid in rule_res["matched_rule_ids"]:
+                    if rid not in seen_rids:
+                        seen_rids.add(rid)
+                        all_matched_rule_ids.append(rid)
+            else:
+                final_raw = merged_dict
+
+            final_snap = _extract_book_snapshot(final_raw)
+            wb_meta, wb_clear = build_grimmory_writeback_payload(baseline_dict, baseline_snap, final_snap)
+            _apply_extra_writeback_fields(wb_meta, baseline_snap, final_snap)
+            approved_up = merge_writeback_into_upstream(baseline_dict, wb_meta, wb_clear) if (wb_meta or wb_clear) else baseline_dict
+
+            updated_by_id[bid] = final_raw
+            book_updates.append(
+                (json.dumps(final_raw), row.get("upstream_raw_json") or row.get("raw_json") or "{}", final_snap.get("age_rating"), bid)
+            )
+            if writeback and (wb_meta or wb_clear):
+                writeback_queue.append((bid, wb_meta, wb_clear, approved_up))
+
+        sid = str(item["target_id"])
+        combined_payloads = [
+            updated_by_id.get(int(b["id"])) or parse_raw_json(b.get("raw_json"))
+            for b in books
+        ]
+        s_raw_str = books[0].get("series_raw_json") if books else "{}"
+        new_s_raw, s_age = _reaggregate_series_payload(s_raw_str, combined_payloads)
+        series_updates = [(new_s_raw, s_age, sid)] if book_updates else []
+
+        if book_updates or series_updates:
+            await self.db.apply_book_rule_updates(book_updates, series_updates)
+
+        written_back = 0
+        wb_errors = 0
+        if writeback and writeback_queue:
+            written_back, wb_errors = await self.metadata_rule_service.push_writebacks(
+                writeback_queue, token=token
+            )
+
+        total_errors = wb_errors + len(fetch_errors)
+        err_msg = f"{wb_errors} writeback error(s), {len(fetch_errors)} fetch error(s)" if total_errors else None
+        updated_item = await self.db.update_mapping_queue_item(
+            queue_id,
+            {
+                "status": "applied" if book_updates or not fetch_errors else "error",
+                "merge_mode": merge_mode,
+                "error_message": err_msg,
+            },
+        )
+        return {
+            "status": updated_item["status"] if updated_item else "applied",
+            "item": updated_item,
+            "affected_books": len(book_updates),
+            "written_back_books": written_back,
+            "skipped_books": skipped_books,
+            "error_count": total_errors,
+            "fetch_errors": fetch_errors,
             "matched_rule_ids": all_matched_rule_ids,
         }

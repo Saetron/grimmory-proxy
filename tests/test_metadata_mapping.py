@@ -1077,10 +1077,10 @@ async def test_manual_match_catalog_and_link_drop(tmp_path, monkeypatch):
                 assert cat_ser.status_code == 200
                 assert [r["target_id"] for r in cat_ser.json()["items"]] == ["940-epub"]
 
-                # 4. Drop MangaBaka URL onto book 9401
+                # 4. Drop MangaBaka URL onto book 9401 (auto_apply=False keeps pending_review for test)
                 mm1 = await client.post(
                     "/admin/api/mapping/manual-match",
-                    json={"target_type": "book", "target_id": "9401", "url": "https://mangabaka.org/series/101"},
+                    json={"target_type": "book", "target_id": "9401", "url": "https://mangabaka.org/series/101", "auto_apply": False},
                     headers=admin_headers,
                 )
                 assert mm1.status_code == 200
@@ -1092,7 +1092,7 @@ async def test_manual_match_catalog_and_link_drop(tmp_path, monkeypatch):
                 # 5. Drop Koakuma URL onto book 9403
                 mm2 = await client.post(
                     "/admin/api/mapping/manual-match",
-                    json={"target_type": "book", "target_id": "9403", "url": "https://koakuma.si/g/7"},
+                    json={"target_type": "book", "target_id": "9403", "url": "https://koakuma.si/g/7", "auto_apply": False},
                     headers=admin_headers,
                 )
                 assert mm2.status_code == 200
@@ -1117,7 +1117,7 @@ async def test_manual_match_catalog_and_link_drop(tmp_path, monkeypatch):
                 # 7. Re-dropping a different URL onto already-queued book reuses/updates queue item cleanly
                 mm_upd = await client.post(
                     "/admin/api/mapping/manual-match",
-                    json={"target_type": "book", "target_id": "9401", "url": "https://koakuma.si/g/7"},
+                    json={"target_type": "book", "target_id": "9401", "url": "https://koakuma.si/g/7", "auto_apply": False},
                     headers=admin_headers,
                 )
                 assert mm_upd.status_code == 200
@@ -1195,3 +1195,330 @@ async def test_provider_url_validation_rejects_spoofed_hosts(tmp_path):
     assert "qItem.selected_url || cleaned" not in js_text
     assert "function toSafeHttpUrl" in js_text
     assert "new URL(trimmed)" in js_text
+
+
+@pytest.mark.asyncio
+async def test_bookwalker_chapters_descriptions_isbn_policies_and_series_modal(tmp_path, monkeypatch):
+    from app.services.metadata_mapping import merge_candidate_into_book_raw
+    from app.services.metadata_providers.bookwalker import _combine_descriptions
+
+    # 1. Verify UI has modal & ISBN preference select with zero inline onclick=
+    html_text = Path("app/templates/mapping.html").read_text(encoding="utf-8")
+    js_text = Path("app/static/mapping.js").read_text(encoding="utf-8")
+    assert "bw-series-modal" in html_text
+    assert "pref-mode-{{ field }}" in html_text
+    assert "onclick=" not in html_text.lower()
+    assert "onclick=" not in js_text.lower()
+
+    # 2. Verify description combination & deduplication
+    short_blurb = "The tale of running a weak government and full of unexpected surprises!"
+    long_blurb = (
+        "Wein, a young prince, is in charge of the politics in a weak country with no resources.\n"
+        "Together with Ninym, he shows his brilliant skills.\n\n"
+        '"Sell the country and get out of here"!\n'
+        "The tale of running a weak government and full of unexpected surprises, begins here!"
+    )
+    combined = _combine_descriptions(short_blurb, long_blurb)
+    assert combined == f"{short_blurb}\n\n{long_blurb}"
+    assert _combine_descriptions("short blurb", "Intro short blurb outro") == "Intro short blurb outro"
+
+    # 3. Verify merge_candidate_into_book_raw per-field policies
+    base_book = {
+        "id": 9501,
+        "metadata": {
+            "title": "Genius Prince #1",
+            "description": "Existing description",
+            "tags": ["ExistingTag"],
+            "isbn10": "1234567890",
+        },
+    }
+    cand = {
+        "description": combined,
+        "tags": ["Fantasy", "ExistingTag"],
+        "isbn": "9798891402799",
+    }
+    ignored_isbn = merge_candidate_into_book_raw(
+        base_book,
+        cand,
+        field_modes={"isbn": "ignore", "tags": "merge", "description": "fill_missing"},
+    )
+    assert ignored_isbn["metadata"]["isbn10"] == "1234567890"
+    assert "isbn13" not in ignored_isbn["metadata"]
+    assert ignored_isbn["metadata"]["tags"] == ["ExistingTag", "Fantasy"]
+    assert ignored_isbn["metadata"]["description"] == "Existing description"
+
+    overwritten = merge_candidate_into_book_raw(
+        base_book,
+        cand,
+        field_modes={"isbn": "overwrite", "tags": "overwrite", "description": "overwrite"},
+    )
+    assert overwritten["metadata"]["isbn13"] == "9798891402799"
+    assert "isbn10" not in overwritten["metadata"]
+    assert overwritten["metadata"]["tags"] == ["Fantasy", "ExistingTag"]
+    assert overwritten["metadata"]["description"] == combined
+
+    # 4. Prepare mock BookWalker chapter & series HTML
+    def _make_chapter_html(title: str, isbn: str, short_desc: str, full_desc: str) -> str:
+        ld = json.dumps({
+            "@context": "https://schema.org",
+            "@type": ["Product", "Book"],
+            "name": title,
+            "isbn": isbn,
+            "description": short_desc,
+            "author": [{"@type": "Person", "name": "Toru Toba"}],
+            "publisher": {"@type": "Organization", "name": "SB Creative"},
+        })
+        rsc_inner = json.dumps({"children": full_desc})
+        rsc_push = json.dumps(f"1:{rsc_inner}")
+        meta_flat = full_desc.replace("\n", " ").replace('"', "&quot;")
+        return f"""
+        <html><head>
+          <title>{title} | BookWalker</title>
+          <meta name="description" content="{meta_flat}" />
+          <script type="application/ld+json">{ld}</script>
+          <script>self.__next_f.push([1,{rsc_push}])</script>
+        </head><body>
+          <div class="carousel"><a href="/series/FAKE99999999/wrong-carousel-series">Wrong</a></div>
+          <a class="_2TPMVq_listLink" href="/series/39TN8NRB18M0/the-genius-princes-guide">Series List</a>
+          <a href="/browse?filter.tags.include=10">Comedy</a>
+          <a href="/browse?filter.genre=2">Light Novel</a>
+        </body></html>
+        """
+
+    ch1_url = "https://bookwalker.com/chapter/01KZMSPPP4BG/the-genius-princes-guide-to-raising-a-nation-out-of-debt-001"
+    ch2_url = "https://bookwalker.com/chapter/02KZMSPPP4BH/the-genius-princes-guide-to-raising-a-nation-out-of-debt-002"
+    ser_url = "https://bookwalker.com/series/39TN8NRB18M0/the-genius-princes-guide"
+    ch1_html = _make_chapter_html(
+        "The Genius Prince's Guide #1",
+        "9798891402799",
+        short_blurb,
+        long_blurb,
+    )
+    ch2_html = _make_chapter_html(
+        "The Genius Prince's Guide #2",
+        "9798891402805",
+        "Chapter 2 teaser!",
+        "Wein schemes even harder in chapter 2.\n\nThings spiral out of control.",
+    )
+    series_html = """
+    <html><head>
+      <title>The Genius Prince's Guide | BookWalker</title>
+      <script type="application/ld+json">
+      {"@context":"https://schema.org","@type":"BookSeries","name":"The Genius Prince's Guide","description":"Series overview","author":[{"@type":"Person","name":"Toru Toba"}],"publisher":{"@type":"Organization","name":"SB Creative"},"genre":["Fantasy"]}
+      </script>
+    </head><body>
+      <a href="/chapter/02KZMSPPP4BH/the-genius-princes-guide-to-raising-a-nation-out-of-debt-002" data-track-category="series" data-track-tap="child" aria-label="Chapter 2">Ch 2</a>
+      <a href="/chapter/01KZMSPPP4BG/the-genius-princes-guide-to-raising-a-nation-out-of-debt-001" data-track-category="series" data-track-tap="child" aria-label="Chapter 1">Ch 1</a>
+      <a href="/volume/01VOLAAA1111/the-genius-princes-guide-vol-1" data-track-category="series" data-track-tap="child" aria-label="Volume 1">Vol 1</a>
+      <a href="/browse?filter.tags.include=22">Politics</a>
+    </body></html>
+    """
+
+    def bw_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.startswith("/chapter/01KZMSPPP4BG"):
+            return httpx.Response(200, text=ch1_html)
+        if path.startswith("/chapter/02KZMSPPP4BH"):
+            return httpx.Response(200, text=ch2_html)
+        if path.startswith("/series/39TN8NRB18M0"):
+            return httpx.Response(200, text=series_html)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(follow_redirects=True, transport=httpx.MockTransport(bw_handler)) as bw_http:
+        bw = BookWalkerProvider(http_client=bw_http, min_request_interval=0.0)
+        assert bw.parse_url_info(ch1_url) == ("chapter", "01KZMSPPP4BG")
+
+        cand1 = await bw.fetch_by_url(ch1_url)
+        assert cand1 is not None
+        assert cand1.isbn == "9798891402799"
+        assert cand1.extra.get("series_url") == ser_url
+        assert "FAKE99999999" not in str(cand1.extra.get("series_url"))
+        assert cand1.description == combined
+
+        entries_res = await bw.fetch_series_entries(ser_url)
+        entries = entries_res["entries"]
+        assert [(e["kind"], e["number"]) for e in entries] == [
+            ("volume", 1.0),
+            ("chapter", 1.0),
+            ("chapter", 2.0),
+        ]
+
+        # 5. End-to-end API flow: preferences, manual auto-apply with ISBN ignored, and series confirmation modal
+        cfg_file = tmp_path / "bw_cfg.json"
+        monkeypatch.setattr(settings, "config_path", str(cfg_file))
+        orig_auto = settings.mapping_auto_apply_manual_url
+        orig_wb = settings.mapping_writeback_enabled
+        orig_rules = settings.mapping_apply_rules
+        orig_modes = dict(settings.mapping_field_modes or {})
+
+        captured_writebacks = []
+
+        async def _mock_update_meta(book_id, metadata, clear_flags=None, replace_mode="REPLACE_WHEN_PROVIDED", token=None):
+            captured_writebacks.append((book_id, metadata, clear_flags))
+            return {"ok": True}
+
+        monkeypatch.setattr(metadata_mapping_service.bookwalker_provider, "_client", bw_http)
+        monkeypatch.setattr(metadata_mapping_service.bookwalker_provider, "_min_interval", 0.0)
+        monkeypatch.setattr(grimmory_client, "update_book_metadata", _mock_update_meta)
+
+        await app_db.connect()
+        AuthService.cache_session(_admin_session())
+        admin_headers = {"Authorization": "Bearer tok_mapping_admin"}
+
+        await app_db.upsert_libraries([{"id": 95, "name": "BWTestLib", "paths": [{"path": "/bw"}]}])
+        await app_db.upsert_series_batch([
+            {
+                "id": "950-epub",
+                "library_id": 95,
+                "name": "The Genius Prince's Guide",
+                "slug": "the-genius-princes-guide",
+                "books_count": 2,
+                "raw_json": json.dumps({"id": "950-epub", "name": "The Genius Prince's Guide"}),
+            },
+            {
+                "id": "951-epub",
+                "library_id": 95,
+                "name": "Single Chapter Test",
+                "slug": "single-chapter-test",
+                "books_count": 1,
+                "raw_json": json.dumps({"id": "951-epub", "name": "Single Chapter Test"}),
+            },
+        ])
+        await app_db.upsert_books_batch([
+            {
+                "id": 9501,
+                "series_id": "950-epub",
+                "library_id": 95,
+                "name": "The Genius Prince's Guide Chapter 1",
+                "number": 1.0,
+                "raw_json": json.dumps({"id": 9501, "metadata": {"title": "The Genius Prince's Guide Chapter 1", "tags": ["LocalKeep"]}}),
+            },
+            {
+                "id": 9502,
+                "series_id": "950-epub",
+                "library_id": 95,
+                "name": "The Genius Prince's Guide Chapter 2",
+                "number": 2.0,
+                "raw_json": json.dumps({"id": 9502, "metadata": {"title": "The Genius Prince's Guide Chapter 2"}}),
+            },
+            {
+                "id": 9503,
+                "series_id": "951-epub",
+                "library_id": 95,
+                "name": "Genius Prince #1",
+                "number": 1.0,
+                "raw_json": json.dumps({"id": 9503, "metadata": {"title": "Genius Prince #1", "tags": ["KeepMe"]}}),
+            },
+        ])
+
+        created_qids = []
+        try:
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                # Verify rendered /mapping page contains ISBN select & BookWalker series modal
+                page_res = await client.get("/mapping", headers=admin_headers)
+                assert page_res.status_code == 200
+                assert "pref-mode-isbn" in page_res.text
+                assert "bw-series-modal" in page_res.text
+
+                # Save default preferences: auto-apply ON, tags merge, isbn ignore
+                pref_res = await client.post(
+                    "/admin/api/mapping/preferences",
+                    json={
+                        "mapping_auto_apply_manual_url": True,
+                        "mapping_writeback_enabled": True,
+                        "mapping_apply_rules": True,
+                        "mapping_field_modes": {"tags": "merge", "isbn": "ignore", "description": "fill_missing"},
+                    },
+                    headers=admin_headers,
+                )
+                assert pref_res.status_code == 200
+                prefs = pref_res.json()["mapping_preferences"]
+                assert prefs["mapping_auto_apply_manual_url"] is True
+                assert prefs["mapping_field_modes"]["isbn"] == "ignore"
+                assert prefs["mapping_field_modes"]["tags"] == "merge"
+
+                status_res = await client.get("/admin/api/mapping/status", headers=admin_headers)
+                assert status_res.status_code == 200
+                assert status_res.json()["mapping_preferences"]["mapping_field_modes"]["isbn"] == "ignore"
+
+                # Single book manual URL auto-applies with tags merged & ISBN ignored
+                mm_book = await client.post(
+                    "/admin/api/mapping/manual-match",
+                    json={"target_type": "book", "target_id": "9503", "url": ch1_url, "auto_apply": True},
+                    headers=admin_headers,
+                )
+                assert mm_book.status_code == 200
+                mb_data = mm_book.json()
+                created_qids.append(mb_data["item"]["id"])
+                assert mb_data["auto_applied"] is True
+                assert mb_data["item"]["status"] == "applied"
+                wb_9503 = [w for w in captured_writebacks if w[0] == 9503]
+                assert wb_9503, "Expected Grimmory writeback for auto-applied book 9503"
+                assert "isbn13" not in wb_9503[-1][1]
+                assert "KeepMe" in wb_9503[-1][1].get("tags", [])
+                assert "Comedy" in wb_9503[-1][1].get("tags", [])
+                assert wb_9503[-1][1].get("description") == combined
+
+                # Series manual URL must NOT auto-spread — returns needs_bookwalker_series_mapping
+                captured_writebacks.clear()
+                mm_ser = await client.post(
+                    "/admin/api/mapping/manual-match",
+                    json={"target_type": "series", "target_id": "950-epub", "url": ser_url, "auto_apply": True},
+                    headers=admin_headers,
+                )
+                assert mm_ser.status_code == 200
+                ms_data = mm_ser.json()
+                ser_qid = ms_data["item"]["id"]
+                created_qids.append(ser_qid)
+                assert ms_data["needs_bookwalker_series_mapping"] is True
+                assert ms_data["auto_applied"] is False
+                assert ms_data["item"]["status"] == "pending_review"
+                assert captured_writebacks == []
+
+                # Modal plan auto-matches Chapter 1 -> 9501 and Chapter 2 -> 9502
+                plan_res = await client.get(f"/admin/api/mapping/queue/{ser_qid}/bookwalker-series-map", headers=admin_headers)
+                assert plan_res.status_code == 200
+                plan = plan_res.json()
+                by_id = {b["book_id"]: b for b in plan["books"]}
+                assert by_id[9501]["suggested_url"] == ch1_url
+                assert by_id[9502]["suggested_url"] == ch2_url
+
+                # Confirm modal apply pulls individual chapter metadata + ISBNs
+                apply_res = await client.post(
+                    f"/admin/api/mapping/queue/{ser_qid}/bookwalker-series-apply",
+                    json={
+                        "mappings": [
+                            {"book_id": 9501, "url": ch1_url},
+                            {"book_id": 9502, "url": ch2_url},
+                        ],
+                        "field_modes": {"isbn": "overwrite", "description": "overwrite", "tags": "merge"},
+                        "apply_rules": True,
+                        "writeback": True,
+                    },
+                    headers=admin_headers,
+                )
+                assert apply_res.status_code == 200
+                applied_data = apply_res.json()
+                assert applied_data["affected_books"] == 2
+                assert applied_data["item"]["status"] == "applied"
+
+                wb_map = {bid: meta for bid, meta, _ in captured_writebacks}
+                assert wb_map[9501]["isbn13"] == "9798891402799"
+                assert wb_map[9502]["isbn13"] == "9798891402805"
+                assert wb_map[9501]["description"] == combined
+                assert "Chapter 2 teaser!" in wb_map[9502]["description"]
+                assert "Things spiral out of control." in wb_map[9502]["description"]
+                assert "LocalKeep" in wb_map[9501]["tags"]
+                assert "Comedy" in wb_map[9501]["tags"]
+        finally:
+            settings.mapping_auto_apply_manual_url = orig_auto
+            settings.mapping_writeback_enabled = orig_wb
+            settings.mapping_apply_rules = orig_rules
+            settings.mapping_field_modes = orig_modes
+            for qid in created_qids:
+                await app_db.delete_mapping_queue_item(qid)
+            async with app_db.write_db() as wdb:
+                await wdb.execute("DELETE FROM books WHERE id IN (9501, 9502, 9503)")
+                await wdb.execute("DELETE FROM series WHERE id IN ('950-epub', '951-epub')")
+                await wdb.execute("DELETE FROM libraries WHERE id = 95")
+                await wdb.commit()

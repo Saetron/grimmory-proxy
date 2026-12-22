@@ -143,6 +143,55 @@
     </div>
   </div>
 
+  <!-- Default Merge / Overwrite Policies -->
+  {% set prefs = mapping_preferences or {} %}
+  {% set pref_modes = prefs.get('mapping_field_modes') or {} %}
+  {% set list_fields = ['authors', 'tags', 'genres', 'moods'] %}
+  <details class="panel-card" style="margin-bottom: 1rem;">
+    <summary style="cursor: pointer; font-weight: 700; font-size: 0.9rem; color: var(--color-text-strong); list-style: none; display: flex; justify-content: space-between; align-items: center;">
+      <span>Default Field Merge / Overwrite Policies &amp; Auto-Apply Settings</span>
+      <span class="chip-pill">ISBN, Overwrite &amp; Ignore</span>
+    </summary>
+    <div style="margin-top: 0.85rem; padding-top: 0.85rem; border-top: 1px solid var(--color-border);">
+      <div style="display: flex; gap: 1.25rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.85rem; font-size: 0.82rem;">
+        <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
+          <input type="checkbox" id="pref-auto-apply" {% if prefs.get('mapping_auto_apply_manual_url', True) %}checked{% endif %}>
+          <span>Auto-apply tags/metadata when dropping or pasting a link</span>
+        </label>
+        <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
+          <input type="checkbox" id="pref-writeback" {% if prefs.get('mapping_writeback_enabled', True) %}checked{% endif %}>
+          <span>Write back to Grimmory</span>
+        </label>
+        <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
+          <input type="checkbox" id="pref-apply-rules" {% if prefs.get('mapping_apply_rules', True) %}checked{% endif %}>
+          <span>Apply Metadata Rules</span>
+        </label>
+      </div>
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 0.6rem; margin-bottom: 0.85rem;">
+        {% for field in mapping_fields %}
+          {% set cur_mode = pref_modes.get(field, 'merge' if field in list_fields else 'fill_missing') %}
+          <div>
+            <label for="pref-mode-{{ field }}" style="display: block; font-size: 0.74rem; color: var(--color-text-muted); margin-bottom: 0.15rem;">
+              {{ 'ISBN' if field == 'isbn' else (field | replace('_', ' ') | title) }}
+            </label>
+            <select id="pref-mode-{{ field }}" class="form-control pref-field-mode-select" data-field="{{ field }}" style="font-size: 0.78rem; padding: 0.3rem 0.45rem;">
+              {% if field in list_fields %}
+                <option value="merge" {% if cur_mode == 'merge' %}selected{% endif %}>Add / Merge</option>
+              {% endif %}
+              <option value="fill_missing" {% if cur_mode == 'fill_missing' %}selected{% endif %}>Fill if empty</option>
+              <option value="overwrite" {% if cur_mode == 'overwrite' %}selected{% endif %}>Overwrite</option>
+              <option value="ignore" {% if cur_mode == 'ignore' %}selected{% endif %}>Ignore</option>
+            </select>
+          </div>
+        {% endfor %}
+      </div>
+      <div style="display: flex; gap: 0.5rem; align-items: center;">
+        <button type="button" id="btn-save-mapping-prefs" class="btn btn-primary btn-sm">Save Default Policies</button>
+        <a href="/settings#mapping-providers-settings" class="btn btn-ghost btn-sm">Open Full Settings</a>
+      </div>
+    </div>
+  </details>
+
   <!-- Mode Switcher Tabs -->
   <div class="tab-bar" id="mapping-mode-tabs" style="margin-bottom: 1rem;">
     <button type="button" class="tab-btn active" data-mode="queue">
@@ -235,28 +284,38 @@
           <div id="insp-candidates" style="display: flex; gap: 0.45rem; flex-wrap: wrap;"></div>
         </div>
 
-        <!-- Merge Mode, Rules Toggle & Field Selection -->
+        <!-- Merge Mode, Rules Toggle & Per-Field Policies -->
         <div style="padding: 0.85rem; border-radius: var(--radius-md); background: rgba(255, 255, 255, 0.02); border: 1px solid var(--color-border); margin-bottom: 1rem;">
           <div style="display: flex; gap: 1rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.65rem;">
             <div style="display: flex; align-items: center; gap: 0.45rem;">
-              <label for="insp-merge-mode" style="font-size: 0.8rem; color: var(--color-text-muted);">Merge Mode:</label>
+              <label for="insp-merge-mode" style="font-size: 0.8rem; color: var(--color-text-muted);">Preset:</label>
               <select id="insp-merge-mode" class="form-control" style="width: auto;">
+                <option value="defaults">Use Saved Defaults</option>
                 <option value="fill_missing">Fill missing fields only</option>
-                <option value="overwrite">Overwrite selected fields</option>
+                <option value="merge">Add / Merge lists &amp; fill scalars</option>
+                <option value="overwrite">Overwrite all fields</option>
               </select>
             </div>
             <label style="display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.82rem; cursor: pointer;">
-              <input type="checkbox" id="insp-apply-rules" checked>
+              <input type="checkbox" id="insp-apply-rules" {% if prefs.get('mapping_apply_rules', True) %}checked{% endif %}>
               <span>Apply active Metadata Rules before writeback</span>
             </label>
           </div>
 
-          <div style="font-size: 0.78rem; color: var(--color-text-muted); margin-bottom: 0.35rem;">Fields to Apply</div>
-          <div id="insp-fields-list" style="display: flex; gap: 0.75rem; flex-wrap: wrap; font-size: 0.8rem;">
+          <div style="font-size: 0.78rem; color: var(--color-text-muted); margin-bottom: 0.35rem;">Per-Field Action</div>
+          <div id="insp-fields-list" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.45rem; font-size: 0.78rem;">
             {% for field in mapping_fields %}
-              <label style="display: inline-flex; align-items: center; gap: 0.3rem; cursor: pointer;">
-                <input type="checkbox" class="insp-field-cb" value="{{ field }}" checked>
-                <span>{{ field | replace('_', ' ') | title }}</span>
+              {% set cur_mode = pref_modes.get(field, 'merge' if field in list_fields else 'fill_missing') %}
+              <label style="display: flex; flex-direction: column; gap: 0.15rem;">
+                <span style="color: var(--color-text-muted); font-size: 0.72rem;">{{ 'ISBN' if field == 'isbn' else (field | replace('_', ' ') | title) }}</span>
+                <select class="form-control insp-field-mode-select" data-field="{{ field }}" style="font-size: 0.76rem; padding: 0.25rem 0.4rem;">
+                  {% if field in list_fields %}
+                    <option value="merge" {% if cur_mode == 'merge' %}selected{% endif %}>Add / Merge</option>
+                  {% endif %}
+                  <option value="fill_missing" {% if cur_mode == 'fill_missing' %}selected{% endif %}>Fill if empty</option>
+                  <option value="overwrite" {% if cur_mode == 'overwrite' %}selected{% endif %}>Overwrite</option>
+                  <option value="ignore" {% if cur_mode == 'ignore' %}selected{% endif %}>Ignore</option>
+                </select>
               </label>
             {% endfor %}
           </div>
@@ -348,6 +407,10 @@
             <input type="checkbox" id="manual-auto-fetch" checked>
             <span>Auto-fetch on drop/paste</span>
           </label>
+          <label style="display: inline-flex; align-items: center; gap: 0.3rem; cursor: pointer;">
+            <input type="checkbox" id="manual-auto-apply" {% if prefs.get('mapping_auto_apply_manual_url', True) %}checked{% endif %}>
+            <span>Auto-apply (add tags/etc.)</span>
+          </label>
         </div>
         <div>
           <button type="button" id="btn-manual-refresh" class="btn btn-secondary btn-sm">Refresh</button>
@@ -375,6 +438,43 @@
       </div>
     </div>
   </div>
+
+  <!-- BookWalker Series Volume/Chapter Mapping Modal -->
+  <div id="bw-series-modal" class="bw-modal-backdrop" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="bw-modal-title">
+    <div class="bw-modal-card panel-card">
+      <div class="panel-header" style="margin-bottom: 0.65rem;">
+        <div>
+          <h3 id="bw-modal-title" class="panel-title" style="margin: 0;">Confirm BookWalker Volume / Chapter Mapping</h3>
+          <p id="bw-modal-subtitle" style="font-size: 0.8rem; color: var(--color-text-muted); margin: 0.25rem 0 0 0;">
+            Match each local book to its BookWalker volume or chapter so individual descriptions, ISBNs, and release dates are pulled instead of copying series text everywhere.
+          </p>
+        </div>
+        <button type="button" id="btn-bw-modal-close" class="btn btn-ghost btn-sm" aria-label="Close modal">Close</button>
+      </div>
+
+      <div id="bw-modal-status" class="alert" style="display: none; margin-bottom: 0.75rem;"></div>
+
+      <div class="table-responsive" style="max-height: 55vh; overflow-y: auto; border: 1px solid var(--color-border); border-radius: var(--radius-md); margin-bottom: 0.9rem;">
+        <table class="data-table" style="width: 100%; border-collapse: collapse; font-size: 0.82rem;">
+          <thead>
+            <tr>
+              <th style="text-align: left; padding: 0.5rem 0.65rem; width: 42%;">Local Book</th>
+              <th style="text-align: left; padding: 0.5rem 0.65rem;">BookWalker Volume / Chapter</th>
+            </tr>
+          </thead>
+          <tbody id="bw-modal-tbody"></tbody>
+        </table>
+      </div>
+
+      <div style="display: flex; justify-content: space-between; gap: 0.65rem; flex-wrap: wrap; align-items: center;">
+        <div style="display: flex; gap: 0.55rem; flex-wrap: wrap;">
+          <button type="button" id="btn-bw-modal-confirm" class="btn btn-primary btn-sm">Confirm &amp; Fetch Mapped Books</button>
+          <button type="button" id="btn-bw-modal-series-only" class="btn btn-secondary btn-sm">Apply Series Text Only</button>
+        </div>
+        <button type="button" id="btn-bw-modal-cancel" class="btn btn-ghost btn-sm">Cancel</button>
+      </div>
+    </div>
+  </div>
 </div>
 {% endblock %}
 
@@ -388,6 +488,7 @@ window.INITIAL_MAPPING_STATE = {
   all_providers: {{ all_providers | tojson }},
   default_providers: {{ default_providers | tojson }},
   mapping_fields: {{ mapping_fields | tojson }},
+  mapping_preferences: {{ mapping_preferences | tojson }},
 };
 </script>
 <script src="/static/mapping.js?v={{ app_version }}"></script>

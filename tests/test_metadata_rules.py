@@ -2361,6 +2361,230 @@ async def test_rules_auto_sort_import_export_and_duplicate_finder(tmp_path):
             await client.delete(f"/admin/api/metadata/rules/{r['id']}", headers=admin_headers)
 
 
+@pytest.mark.asyncio
+async def test_taxonomy_auto_casing_and_case_duplicate_merging(tmp_path, monkeypatch):
+    from app.services.metadata_rules import transform_taxonomy_case
+
+    # 1. Pure casing transform checks
+    assert transform_taxonomy_case("Sci-Fi Action", "none") == "Sci-Fi Action"
+    assert transform_taxonomy_case("Sci-Fi Action", "lowercase") == "sci-fi action"
+    assert transform_taxonomy_case("Sci-Fi Action", "uppercase") == "SCI-FI ACTION"
+    assert transform_taxonomy_case("sci-fi action", "capitalize") == "Sci-fi action"
+    assert transform_taxonomy_case("18+ nsfw tag", "capitalize") == "18+ Nsfw tag"
+    assert transform_taxonomy_case("sci-fi", "title") == "Sci-Fi"
+    assert transform_taxonomy_case("the prince's guide", "title") == "The Prince's Guide"
+    assert transform_taxonomy_case("boys' love", "title") == "Boys' Love"
+
+    # 2. Check UI templates & JS have zero inline onclick=
+    html_text = Path("app/templates/metadata.html").read_text(encoding="utf-8")
+    js_text = Path("app/static/metadata.js").read_text(encoding="utf-8")
+    assert "onclick=" not in html_text.lower()
+    assert "onclick=" not in js_text.lower()
+
+    # 3. Evaluate single book with per-field casing AFTER custom rule
+    raw_book = {
+        "id": 7701,
+        "metadata": {
+            "title": "Case Rule Book",
+            "tags": ["RAW_TAG", "MixedTag", "mixedtag"],
+            "genres": ["SCI-FI"],
+            "moods": ["CHILL"],
+            "publisher": "kodansha comics",
+            "language": "EN",
+            "authors": [{"name": "toru toba", "role": "writer"}],
+        },
+    }
+    res = evaluate_book_rules(
+        raw_book,
+        1,
+        [
+            {
+                "id": 1,
+                "enabled": True,
+                "source_field": "tag",
+                "match_type": "case_insensitive",
+                "match_pattern": "raw_tag",
+                "action": "alias",
+                "target_value": "Aliased Tag",
+            }
+        ],
+        case_modes={
+            "tag": "lowercase",
+            "genre": "title",
+            "mood": "capitalize",
+            "publisher": "title",
+            "language": "lowercase",
+            "author": "title",
+        },
+        merge_case_duplicates=True,
+    )
+    assert res["changed"] is True
+    assert res["after"]["tags"] == ["aliased tag", "mixedtag"]
+    assert res["after"]["genres"] == ["Sci-Fi"]
+    assert res["after"]["moods"] == ["Chill"]
+    assert res["after"]["publisher"] == "Kodansha Comics"
+    assert res["after"]["language"] == "en"
+    assert res["after"]["authors"] == [{"name": "Toru Toba", "role": "writer"}]
+    assert res["writeback_metadata"]["tags"] == ["aliased tag", "mixedtag"]
+    assert res["writeback_metadata"]["categories"] == ["Sci-Fi"]
+    assert res["writeback_metadata"]["moods"] == ["Chill"]
+    assert res["writeback_metadata"]["publisher"] == "Kodansha Comics"
+    assert res["writeback_metadata"]["language"] == "en"
+    assert res["writeback_metadata"]["authors"] == ["Toru Toba"]
+
+    # 4. Cross-book case-only duplicate merging & same-book raw duplicate writeback
+    test_db = Database(str(tmp_path / "case_merge.db"))
+    await test_db.connect()
+    svc = MetadataRuleService(test_db)
+
+    orig_cfg_path = settings.config_path
+    orig_enabled = settings.metadata_rules_enabled
+    orig_wb = settings.metadata_rules_writeback_enabled
+    orig_modes = dict(settings.metadata_taxonomy_case_modes or {})
+    orig_merge = settings.metadata_merge_case_duplicates
+    monkeypatch.setattr(settings, "config_path", str(tmp_path / "case_cfg.json"))
+
+    captured_wb = {}
+
+    async def _mock_update_meta(book_id, metadata, clear_flags=None, replace_mode="REPLACE_WHEN_PROVIDED", token=None):
+        captured_wb[int(book_id)] = metadata
+        return {"ok": True}
+
+    monkeypatch.setattr(grimmory_client, "update_book_metadata", _mock_update_meta)
+
+    try:
+        await test_db.upsert_libraries([{"id": 1, "name": "NormLib", "paths": [{"path": "/norm"}]}])
+        await test_db.upsert_series_batch([
+            {"id": "1-norm", "library_id": 1, "name": "Norm Series", "slug": "norm-series", "books_count": 4, "raw_json": json.dumps({"id": "1-norm", "name": "Norm Series"})},
+        ])
+        books_seed = [
+            (101, {"id": 101, "metadata": {"title": "B1", "tags": ["Fantasy", "Drama", "drama"], "genres": ["Action"], "moods": ["Cozy"], "publisher": "Yen Press", "language": "en", "authors": [{"name": "Jane Doe", "role": "writer"}]}}),
+            (102, {"id": 102, "metadata": {"title": "B2", "tags": ["Fantasy"], "genres": ["Action"], "moods": ["Cozy"], "publisher": "Yen Press", "language": "en", "authors": [{"name": "Jane Doe", "role": "writer"}]}}),
+            (103, {"id": 103, "metadata": {"title": "B3", "tags": ["fantasy"], "genres": ["action"], "moods": ["cozy"], "publisher": "yen press", "language": "EN", "authors": [{"name": "jane doe", "role": "writer"}]}}),
+            (104, {"id": 104, "metadata": {"title": "B4", "tags": ["FANTASY"], "genres": ["ACTION"], "moods": ["COZY"], "publisher": "YEN PRESS", "language": "En", "authors": [{"name": "JANE DOE", "role": "writer"}]}}),
+        ]
+        await test_db.upsert_books_batch([
+            {
+                "id": bid,
+                "series_id": "1-norm",
+                "library_id": 1,
+                "name": raw["metadata"]["title"],
+                "number": float(idx),
+                "upstream_raw_json": json.dumps(raw),
+                "raw_json": json.dumps(raw),
+            }
+            for idx, (bid, raw) in enumerate(books_seed, start=1)
+        ])
+
+        settings.save_config_file({
+            "metadata_rules_enabled": True,
+            "metadata_rules_writeback_enabled": True,
+            "metadata_taxonomy_case_modes": {k: "none" for k in ("tag", "genre", "mood", "publisher", "language", "author")},
+            "metadata_merge_case_duplicates": True,
+        })
+
+        preview = await svc.preview_rules()
+        # 101 (same-book Drama/drama), 103 (lowercase variants), 104 (UPPERCASE variants)
+        assert preview["affected_books"] == 3
+        assert preview["writeback_eligible_books"] == 3
+
+        run_res = await svc.apply_all_rules(writeback=True, token="tok")
+        assert run_res["modified_books"] == 3
+        assert run_res["written_back_books"] == 3
+        assert run_res["error_count"] == 0
+
+        # Book 101 wrote back deduped tags even though extract_tags already collapsed them on read
+        assert captured_wb[101]["tags"] == ["Fantasy", "Drama"]
+        # Books 103 & 104 unified to dominant casing ("Fantasy", "Action", "Cozy", "Yen Press", "en", "Jane Doe")
+        for bid in (103, 104):
+            assert captured_wb[bid]["tags"] == ["Fantasy"]
+            assert captured_wb[bid]["categories"] == ["Action"]
+            assert captured_wb[bid]["moods"] == ["Cozy"]
+            assert captured_wb[bid]["publisher"] == "Yen Press"
+            assert captured_wb[bid]["language"] == "en"
+            assert captured_wb[bid]["authors"] == ["Jane Doe"]
+
+        # 5. SyncService applies casing normalization even with ZERO custom metadata rules
+        sync_db = Database(str(tmp_path / "sync_norm.db"))
+        await sync_db.connect()
+        sync_svc = SyncService(sync_db, PageCalculator(sync_db))
+        sync_wb = {}
+
+        async def _mock_sync_get_libs():
+            return [{"id": 1, "name": "SyncNorm", "paths": [{"path": "/s"}]}]
+
+        async def _mock_sync_get_books(lib_id):
+            return [
+                {"id": 201, "libraryId": 1, "metadata": {"title": "S1", "tags": ["Isekai", "MAGIC"], "genres": ["FANTASY"]}, "primaryFile": {"filePath": "/s/s1.epub", "bookType": "EPUB", "pageCount": 10}},
+                {"id": 202, "libraryId": 1, "metadata": {"title": "S2", "tags": ["isekai"], "genres": ["fantasy"]}, "primaryFile": {"filePath": "/s/s2.epub", "bookType": "EPUB", "pageCount": 10}},
+            ]
+
+        async def _mock_sync_update_meta(book_id, metadata, clear_flags=None, replace_mode="REPLACE_WHEN_PROVIDED", token=None):
+            sync_wb[int(book_id)] = metadata
+            return {"ok": True}
+
+        monkeypatch.setattr(grimmory_client, "get_libraries", _mock_sync_get_libs)
+        monkeypatch.setattr(grimmory_client, "get_library_books", _mock_sync_get_books)
+        monkeypatch.setattr(grimmory_client, "update_book_metadata", _mock_sync_update_meta)
+
+        settings.save_config_file({
+            "metadata_rules_enabled": True,
+            "metadata_rules_writeback_enabled": True,
+            "metadata_taxonomy_case_modes": {"tag": "lowercase", "genre": "capitalize", "mood": "none", "publisher": "none", "language": "none", "author": "none"},
+            "metadata_merge_case_duplicates": True,
+        })
+        await sync_svc.sync_all_metadata()
+        b201 = await sync_db.get_book_by_id(201)
+        b202 = await sync_db.get_book_by_id(202)
+        assert json.loads(b201["raw_json"])["metadata"]["tags"] == ["isekai", "magic"]
+        assert json.loads(b201["raw_json"])["metadata"]["genres"] == ["Fantasy"]
+        assert json.loads(b202["raw_json"])["metadata"]["tags"] == ["isekai"]
+        assert json.loads(b202["raw_json"])["metadata"]["genres"] == ["Fantasy"]
+        assert sync_wb[201]["tags"] == ["isekai", "magic"]
+        assert sync_wb[202]["categories"] == ["Fantasy"]
+
+        # 6. Admin API round-trip & /metadata + /settings render
+        await app_db.connect()
+        AuthService.cache_session(_admin_session())
+        admin_headers = {"Authorization": "Bearer tok_meta_admin"}
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            cfg_res = await client.post(
+                "/admin/api/metadata/config",
+                json={
+                    "metadata_merge_case_duplicates": True,
+                    "metadata_taxonomy_case_modes": {"tag": "lowercase", "genre": "title"},
+                },
+                headers=admin_headers,
+            )
+            assert cfg_res.status_code == 200
+            cfg_data = cfg_res.json()["config"]
+            assert cfg_data["metadata_merge_case_duplicates"] is True
+            assert cfg_data["metadata_taxonomy_case_modes"]["tag"] == "lowercase"
+            assert cfg_data["metadata_taxonomy_case_modes"]["genre"] == "title"
+            assert cfg_data["metadata_taxonomy_case_modes"]["mood"] == "none"
+
+            sum_res = await client.get("/admin/api/metadata/summary", headers=admin_headers)
+            assert sum_res.status_code == 200
+            assert sum_res.json()["config"]["metadata_merge_case_duplicates"] is True
+
+            meta_page = await client.get("/metadata", headers=admin_headers)
+            assert meta_page.status_code == 200
+            assert "meta-merge-case-dups" in meta_page.text
+            assert "meta-case-tag" in meta_page.text
+            assert "btn-save-normalization" in meta_page.text
+
+            settings_page = await client.get("/settings", headers=admin_headers)
+            assert settings_page.status_code == 200
+            assert "metadata_merge_case_duplicates" in settings_page.text
+            assert "mcm-tag" in settings_page.text
+    finally:
+        settings.config_path = orig_cfg_path
+        settings.metadata_rules_enabled = orig_enabled
+        settings.metadata_rules_writeback_enabled = orig_wb
+        settings.metadata_taxonomy_case_modes = orig_modes
+        settings.metadata_merge_case_duplicates = orig_merge
+
+
 
 
 

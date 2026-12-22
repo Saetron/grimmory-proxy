@@ -3,7 +3,7 @@
   "info": {
     "title": "grimmory-proxy API",
     "description": "Complete Komga v1.12.0 and Admin WebUI API specification for grimmory-proxy.",
-    "version": "1.14.4"
+    "version": "1.14.5"
   },
   "paths": {
     "/actuator/info": {
@@ -7409,6 +7409,49 @@
         }
       }
     },
+    "/admin/api/mapping/preferences": {
+      "post": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Update Mapping Preferences",
+        "operationId": "update_mapping_preferences_admin_api_mapping_preferences_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MappingPreferencesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Update Mapping Preferences Admin Api Mapping Preferences Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/api/mapping/mangabaka/download": {
       "post": {
         "tags": [
@@ -7678,6 +7721,7 @@
             "schema": {
               "enum": [
                 "fill_missing",
+                "merge",
                 "overwrite"
               ],
               "type": "string",
@@ -7699,6 +7743,22 @@
                 }
               ],
               "title": "Fields"
+            }
+          },
+          {
+            "name": "field_modes",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Field Modes"
             }
           },
           {
@@ -8211,6 +8271,104 @@
           }
         }
       }
+    },
+    "/admin/api/mapping/queue/{queue_id}/bookwalker-series-map": {
+      "get": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Get Bookwalker Series Map",
+        "operationId": "get_bookwalker_series_map_admin_api_mapping_queue__queue_id__bookwalker_series_map_get",
+        "parameters": [
+          {
+            "name": "queue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Queue Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Bookwalker Series Map Admin Api Mapping Queue  Queue Id  Bookwalker Series Map Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/mapping/queue/{queue_id}/bookwalker-series-apply": {
+      "post": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Apply Bookwalker Series Map",
+        "operationId": "apply_bookwalker_series_map_admin_api_mapping_queue__queue_id__bookwalker_series_apply_post",
+        "parameters": [
+          {
+            "name": "queue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Queue Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BookWalkerSeriesApplyRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Apply Bookwalker Series Map Admin Api Mapping Queue  Queue Id  Bookwalker Series Apply Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -8290,6 +8448,7 @@
             "type": "string",
             "enum": [
               "fill_missing",
+              "merge",
               "overwrite"
             ],
             "title": "Merge Mode",
@@ -8308,6 +8467,20 @@
               }
             ],
             "title": "Selected Fields"
+          },
+          "field_modes": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Field Modes"
           },
           "apply_rules": {
             "type": "boolean",
@@ -8632,6 +8805,99 @@
         },
         "type": "object",
         "title": "BookProgressPushRequest"
+      },
+      "BookWalkerSeriesApplyRequest": {
+        "properties": {
+          "mappings": {
+            "items": {
+              "$ref": "#/components/schemas/BookWalkerSeriesEntryMapping"
+            },
+            "type": "array",
+            "title": "Mappings"
+          },
+          "merge_mode": {
+            "type": "string",
+            "enum": [
+              "fill_missing",
+              "merge",
+              "overwrite"
+            ],
+            "title": "Merge Mode",
+            "default": "fill_missing"
+          },
+          "selected_fields": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selected Fields"
+          },
+          "field_modes": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Field Modes"
+          },
+          "apply_rules": {
+            "type": "boolean",
+            "title": "Apply Rules",
+            "default": true
+          },
+          "writeback": {
+            "type": "boolean",
+            "title": "Writeback",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "mappings"
+        ],
+        "title": "BookWalkerSeriesApplyRequest"
+      },
+      "BookWalkerSeriesEntryMapping": {
+        "properties": {
+          "book_id": {
+            "type": "integer",
+            "title": "Book Id"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          },
+          "use_series_fallback": {
+            "type": "boolean",
+            "title": "Use Series Fallback",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "book_id"
+        ],
+        "title": "BookWalkerSeriesEntryMapping"
       },
       "CalcPagesRequest": {
         "properties": {
@@ -9239,6 +9505,17 @@
           "url": {
             "type": "string",
             "title": "Url"
+          },
+          "auto_apply": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auto Apply"
           }
         },
         "type": "object",
@@ -9272,6 +9549,59 @@
         },
         "type": "object",
         "title": "ManualSearchRequest"
+      },
+      "MappingPreferencesRequest": {
+        "properties": {
+          "mapping_auto_apply_manual_url": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mapping Auto Apply Manual Url"
+          },
+          "mapping_writeback_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mapping Writeback Enabled"
+          },
+          "mapping_apply_rules": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mapping Apply Rules"
+          },
+          "mapping_field_modes": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mapping Field Modes"
+          }
+        },
+        "type": "object",
+        "title": "MappingPreferencesRequest"
       },
       "MediaDto": {
         "properties": {
@@ -9348,6 +9678,31 @@
               }
             ],
             "title": "Metadata Rules Interval Minutes"
+          },
+          "metadata_taxonomy_case_modes": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Metadata Taxonomy Case Modes"
+          },
+          "metadata_merge_case_duplicates": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Metadata Merge Case Duplicates"
           }
         },
         "type": "object",

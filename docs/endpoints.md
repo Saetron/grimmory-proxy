@@ -134,7 +134,7 @@ Accessible to authenticated **Grimmory Administrators**:
 - `GET /admin/api/logs` - Fetch the last 200 lines across log streams.
 - `POST /admin/api/logs/clear` - Clear selected log buffer stream (`sync`, `read-sync`, `proxy`, `page-calc`, `metadata-rules`, or `all`).
 - `GET /admin/api/metadata/summary` - Retrieve normalized taxonomy KPIs, metadata rules configuration, and job/schedule status.
-- `POST /admin/api/metadata/config` - Update sync auto-apply, Grimmory writeback mode, and scheduled rule execution interval (`metadata_rules_interval_minutes`).
+- `POST /admin/api/metadata/config` - Update sync auto-apply, Grimmory writeback mode, scheduled rule execution interval (`metadata_rules_interval_minutes`), automatic per-field casing normalization (`metadata_taxonomy_case_modes`), and automatic case-only duplicate merging (`metadata_merge_case_duplicates`).
 - `GET /admin/api/metadata/taxonomy` - Query paginated normalized taxonomy items (`author`, `tag`, `genre`, `mood`, `publisher`, `language`).
 - `GET /admin/api/metadata/duplicates` - Scan taxonomy entries for casing, punctuation, spacing, singular/plural, and author name-order duplicates.
 - `GET /admin/api/metadata/rules`, `POST /admin/api/metadata/rules` - List or create ordered metadata rewrite, removal, conditional add/remove, description, or age/content-rating rules.
@@ -145,14 +145,17 @@ Accessible to authenticated **Grimmory Administrators**:
 - `POST /admin/api/metadata/rules/preview` - Run a dry-run preview showing affected books and field diffs.
 - `POST /admin/api/metadata/rules/apply` - Execute metadata rules locally (proxy-only) or with upstream Grimmory writeback.
 - `GET /admin/api/metadata/status` - Inspect active or last metadata rule job progress and logs.
-- `GET /admin/api/mapping/status` - Retrieve queue counts, MangaBaka local SQLite status, and mapping fetch worker status.
+- `GET /admin/api/mapping/status` - Retrieve queue counts, MangaBaka local SQLite status, mapping preferences, and mapping fetch worker status.
+- `POST /admin/api/mapping/preferences` - Update default mapping behavior (`mapping_auto_apply_manual_url`, `mapping_writeback_enabled`, `mapping_apply_rules`, and per-field `mapping_field_modes` including `isbn`: `ignore` / `fill_missing` / `overwrite`).
 - `POST /admin/api/mapping/mangabaka/download` - Trigger background download/verification/indexing of the latest MangaBaka v2 SQLite dump.
 - `POST /admin/api/mapping/enqueue` - Enqueue series or individual books (optionally filtered to items missing metadata) for external provider lookup.
 - `POST /admin/api/mapping/worker/start`, `POST /admin/api/mapping/worker/stop` - Start or stop the background mapping fetch worker.
 - `GET /admin/api/mapping/queue` - List paginated mapping queue items filtered by status, target type, or library.
-- `GET /admin/api/mapping/queue/{queue_id}/preview` - Compute live before/after diff preview across selected fields with active Metadata Rules evaluated.
+- `GET /admin/api/mapping/queue/{queue_id}/preview` - Compute live before/after diff preview across selected fields (accepting `merge_mode`, `fields`, `field_modes` JSON, and `apply_rules`) with active Metadata Rules evaluated.
 - `POST /admin/api/mapping/queue/{queue_id}/search`, `POST /admin/api/mapping/queue/{queue_id}/select` - Manually search or fetch a pasted provider URL and switch between matched candidates.
-- `POST /admin/api/mapping/queue/{queue_id}/approve`, `POST /admin/api/mapping/queue/{queue_id}/reject` - Approve (spreading series metadata across all volumes, optionally writing back to Grimmory) or reject a queued item.
+- `POST /admin/api/mapping/queue/{queue_id}/approve`, `POST /admin/api/mapping/queue/{queue_id}/reject` - Approve (accepting `merge_mode`, `selected_fields`, `field_modes`, `apply_rules`, and `writeback`; spreading series metadata across all volumes) or reject a queued item.
+- `GET /admin/api/mapping/queue/{queue_id}/bookwalker-series-map` - Fetch BOOK☆WALKER series volume/chapter entries and return suggested per-book mappings for confirmation in the modal.
+- `POST /admin/api/mapping/queue/{queue_id}/bookwalker-series-apply` - Apply confirmed per-book BOOK☆WALKER volume/chapter URLs (or series fallback) pulling each volume/chapter's own metadata according to `field_modes` and writeback/rules options.
 - `DELETE /admin/api/mapping/queue/{queue_id}`, `POST /admin/api/mapping/queue/clear` - Remove a single queue item or clear items by status.
 - `GET /admin/api/mapping/catalog` - Browse paginated books or series (`target_type`, `library_id`, `search`, `missing_only`, `unmapped_only`) with current metadata summary and queue status for the Manual Match Table.
-- `POST /admin/api/mapping/manual-match` - Upsert a queue item for a book or series and immediately fetch metadata from a dropped/pasted provider URL (`bookwalker`, `jnovel`, `mangabaka`, or `koakuma`).
+- `POST /admin/api/mapping/manual-match` - Upsert a queue item for a book or series, fetch metadata from a dropped/pasted provider URL (`bookwalker`, `jnovel`, `mangabaka`, or `koakuma`), auto-apply non-series targets when `auto_apply` is enabled, and flag BOOK☆WALKER series URLs with `needs_bookwalker_series_mapping: true`.

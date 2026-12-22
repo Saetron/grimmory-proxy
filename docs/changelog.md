@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.5] - 2026-12-22
+
+### Added
+- **Automatic Taxonomy Casing & Case-Only Duplicate Merging**:
+  - Added `METADATA_TAXONOMY_CASE_MODES` (`none`, `lowercase`, `capitalize`, `title`, `uppercase` per field across `tag`, `genre`, `mood`, `publisher`, `language`, `author`) and `METADATA_MERGE_CASE_DUPLICATES` (`app/config.py`, `app/routers/admin_metadata.py`, `/metadata`, `/settings#metadata-rules-settings`).
+  - Integrated post-rule casing transformation and two-pass case-only duplicate merging across `MetadataRuleService` previews/runs/scheduled runs (`app/services/metadata_rules.py`), `SyncService` (`app/services/sync.py`), and `MetadataMappingService` (`app/services/metadata_mapping.py`), including detection and Grimmory writeback of same-book raw case duplicates (e.g. `["Drama", "drama"]`).
+- **BOOK☆WALKER Chapter Support & ISBN Mapping**:
+  - Added `/chapter/{id}/{slug}` URL parsing and metadata extraction alongside `/volume/...` and `/series/...` in `BookWalkerProvider` (`app/services/metadata_providers/bookwalker.py`), with parent series link discovery prioritizing the real `_listLink` anchor instead of recommendation carousels.
+  - Added `isbn` extraction (ISBN-13/ISBN-10) from BOOK☆WALKER pages and integrated `isbn` across `MAPPING_FIELDS`, the `/mapping` diff preview, merge helpers, and Grimmory writeback payloads (`isbn13`/`isbn10`, popping top-level stale keys in `merge_writeback_into_upstream`).
+- **Configurable Per-Field Overwrite Policies & Manual URL Auto-Apply**:
+  - Added persistent settings `MAPPING_AUTO_APPLY_MANUAL_URL`, `MAPPING_WRITEBACK_ENABLED`, `MAPPING_APPLY_RULES`, and `MAPPING_FIELD_MODES` (`app/config.py`, `/settings#mapping-providers-settings`, `/mapping` preferences card, and `POST /admin/api/mapping/preferences`) supporting per-field policies (`ignore`, `fill_missing`, `overwrite`, plus `merge` for list/rating fields), including ignoring ISBNs.
+  - Manual URL drops/pastes on non-series targets now auto-apply immediately according to the saved defaults when enabled (`auto_apply` toggle in `/mapping` Manual Match toolbar and `POST /admin/api/mapping/manual-match`).
+- **BOOK☆WALKER Series Volume/Chapter Confirmation Modal**:
+  - Added `GET /admin/api/mapping/queue/{queue_id}/bookwalker-series-map`, `POST /admin/api/mapping/queue/{queue_id}/bookwalker-series-apply`, and the `#bw-series-modal` confirmation dialog on `/mapping` (`app/templates/mapping.html`, `app/static/mapping.js`, `app/static/style.css`). When mapping a BOOK☆WALKER `/series/...` URL to a local series, users confirm or adjust suggested volume/chapter URLs per local book (or skip / apply series fallback) so each volume/chapter pulls its own metadata instead of overwriting every book with series text.
+
+### Fixed
+- **BOOK☆WALKER Combined Description Extraction**:
+  - Fixed `BookWalkerProvider` truncating either the short teaser blurb or the expanded "Read more" description (`_extract_rsc_expanded_description`, `_combine_descriptions`): now extracts the multiline expanded description from Next.js RSC `self.__next_f.push(...)` chunks (falling back to `<meta name="description">`) and combines both the short JSON-LD teaser and expanded text separated by `\n\n` when neither contains the other.
+
+### Dependencies
+- Merged Dependabot PRs:
+  - `#90`: Updated `fastapi` requirement from `>=0.166.0` to `>=0.168.1`.
+  - `#91`: Updated `pypdf` requirement from `>=7.3.1` to `>=7.4.0`.
+  - `#92`: Updated `uvicorn[standard]` requirement from `>=0.56.0` to `>=0.58.0`.
+
 ## [1.14.4] - 2026-12-15
 
 ### Added
@@ -554,6 +579,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+[1.14.5]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.5
 [1.14.4]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.4
 [1.14.3]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.3
 [1.14.2]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.2

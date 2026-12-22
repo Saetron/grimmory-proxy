@@ -24,7 +24,7 @@ logger = logging.getLogger("grimmory_proxy.providers.bookwalker")
 BOOKWALKER_BASE_URL = "https://bookwalker.com"
 _ALLOWED_BOOKWALKER_HOSTS = frozenset({"bookwalker.com", "www.bookwalker.com"})
 
-_BW_PATH_RE = re.compile(r"^/(volume|series)/([A-Z0-9]+)(?:/([^?#\s]+))?", re.IGNORECASE)
+_BW_PATH_RE = re.compile(r"^/(volume|chapter|series)/([A-Z0-9]+)(?:/([^?#\s]+))?", re.IGNORECASE)
 _LD_JSON_RE = re.compile(r"<script[^>]*type=[\"']application/ld\+json[\"'][^>]*>(.*?)</script>", re.DOTALL | re.IGNORECASE)
 _TITLE_TAG_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.DOTALL | re.IGNORECASE)
 _META_DESC_RE = re.compile(
@@ -32,8 +32,111 @@ _META_DESC_RE = re.compile(
     re.IGNORECASE,
 )
 _BROWSE_LINK_RE = re.compile(r"href=\"(/browse\?[^\"]+)\"[^>]*>(.*?)</a>", re.DOTALL | re.IGNORECASE)
-_SERIES_LINK_RE = re.compile(r"href=\"(/series/([A-Z0-9]+)/[^\"]+)\"", re.IGNORECASE)
-_VOLUME_LINK_RE = re.compile(r"href=\"(/volume/([A-Z0-9]+)/[^\"]+)\"", re.IGNORECASE)
+_SERIES_LINK_RE = re.compile(r"href=\"(/series/([A-Z0-9]+)/[^\"?#]+)\"", re.IGNORECASE)
+_LIST_SERIES_ANCHOR_RE = re.compile(r"<a\b([^>]*_listLink[^>]*)>", re.IGNORECASE)
+_HREF_SERIES_RE = re.compile(r'href="(/series/([A-Z0-9]+)/[^"?#]+)"', re.IGNORECASE)
+_ENTRY_LINK_RE = re.compile(r'href="(/(volume|chapter)/([A-Z0-9]+)/([^"?#]+))"', re.IGNORECASE)
+_OPEN_TAG_RE = re.compile(r"<[a-z0-9]+\b[^>]*>", re.IGNORECASE)
+_ARIA_LABEL_RE = re.compile(r'aria-label="([^"]+)"', re.IGNORECASE)
+_NEXT_F_PUSH_RE = re.compile(r'self\.__next_f\.push\(\[\d+,\s*("(?:[^"\\]|\\.)*")\]\)', re.DOTALL)
+_RSC_CHILDREN_STR_RE = re.compile(r'"children"\s*:\s*("(?:[^"\\]|\\.)*")')
+_ISBN_FALLBACK_RE = re.compile(r'"isbn"\s*:\s*"([0-9Xx\-]{10,17})"')
+_WHITESPACE_RE = re.compile(r"\s+")
+_NUM_HASH_RE = re.compile(r"#\s*(\d+(?:\.\d+)?)\b")
+_NUM_SLUG_END_RE = re.compile(r"(?:^|-)(\d{1,5}(?:\.\d+)?)$")
+
+
+def _normalize_isbn(raw: Any) -> str:
+    cleaned = "".join(ch for ch in str(raw or "") if ch.isdigit() or ch in ("x", "X")).upper()
+    if len(cleaned) in (10, 13):
+        return cleaned
+    return ""
+
+
+def _clean_multiline_text(text: str) -> str:
+    if not text:
+        return ""
+    unescaped = html_lib.unescape(str(text)).replace("\r\n", "\n").replace("\r", "\n")
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in unescaped.splitlines()]
+    joined = "\n".join(lines)
+    return re.sub(r"\n{3,}", "\n\n", joined).strip()
+
+
+def _extract_rsc_expanded_description(html_text: str, meta_desc: str) -> str:
+    clean_meta = _clean_multiline_text(strip_html_text(meta_desc)) if meta_desc else ""
+    if not clean_meta:
+        return ""
+    norm_meta = _WHITESPACE_RE.sub(" ", clean_meta).strip()
+    prefix = norm_meta[:40].lower()
+    best_match = ""
+
+    for raw_outer in _NEXT_F_PUSH_RE.findall(html_text):
+        try:
+            chunk = json.loads(raw_outer)
+        except Exception:
+            continue
+        if not isinstance(chunk, str) or "children" not in chunk:
+            continue
+        for raw_inner in _RSC_CHILDREN_STR_RE.findall(chunk):
+            try:
+                val = json.loads(raw_inner)
+            except Exception:
+                continue
+            if not isinstance(val, str) or len(val) < len(prefix):
+                continue
+            norm_val = _WHITESPACE_RE.sub(" ", val).strip()
+            if norm_val.lower() == norm_meta.lower() or (len(prefix) >= 20 and norm_val.lower().startswith(prefix)):
+                candidate = _clean_multiline_text(val)
+                if "\n" in candidate:
+                    return candidate
+                if len(candidate) > len(best_match):
+                    best_match = candidate
+
+    return best_match or clean_meta
+
+
+def _combine_descriptions(short_desc: str, long_desc: str) -> str:
+    s_clean = _clean_multiline_text(strip_html_text(short_desc)) if short_desc else ""
+    l_clean = _clean_multiline_text(long_desc) if long_desc else ""
+    if not s_clean:
+        return l_clean
+    if not l_clean:
+        return s_clean
+    s_norm = _WHITESPACE_RE.sub(" ", s_clean).strip().lower()
+    l_norm = _WHITESPACE_RE.sub(" ", l_clean).strip().lower()
+    if s_norm in l_norm:
+        return l_clean
+    if l_norm in s_norm:
+        return s_clean
+    return f"{s_clean}\n\n{l_clean}"
+
+
+def _extract_entry_number(label: str, slug: str = "") -> Optional[float]:
+    m_hash = _NUM_HASH_RE.search(label or "")
+    if m_hash:
+        try:
+            return float(m_hash.group(1))
+        except ValueError:
+            pass
+    num = extract_volume_number(label or "")
+    if num is not None:
+        return num
+    m_slug = _NUM_SLUG_END_RE.search((slug or "").strip("/"))
+    if m_slug:
+        try:
+            return float(m_slug.group(1))
+        except ValueError:
+            pass
+    return None
+
+
+def _extract_parent_series_url(html_text: str) -> Optional[str]:
+    for attrs in _LIST_SERIES_ANCHOR_RE.findall(html_text):
+        m = _HREF_SERIES_RE.search(attrs)
+        if m:
+            return f"{BOOKWALKER_BASE_URL}{m.group(1)}"
+    series_matches = _SERIES_LINK_RE.findall(html_text)
+    return f"{BOOKWALKER_BASE_URL}{series_matches[0][0]}" if series_matches else None
 
 
 def _dedupe_ci(items: List[str]) -> List[str]:
@@ -179,7 +282,64 @@ class BookWalkerProvider(BaseMetadataProvider):
                 tags.append(label)
         return _dedupe_ci(authors), publisher, _dedupe_ci(tags)
 
-    def _parse_volume_html(self, html_text: str, url: str) -> Optional[MetadataCandidate]:
+    @staticmethod
+    def _extract_series_entries(html_text: str) -> List[Dict[str, Any]]:
+        entries: List[Dict[str, Any]] = []
+        seen_ids = set()
+
+        card_matches = [
+            m
+            for m in _OPEN_TAG_RE.finditer(html_text)
+            if 'data-track-category="series"' in m.group(0).lower()
+            and 'data-track-tap="child"' in m.group(0).lower()
+        ]
+        if card_matches:
+            for idx, cm in enumerate(card_matches):
+                start = cm.start()
+                end = card_matches[idx + 1].start() if idx + 1 < len(card_matches) else min(len(html_text), start + 2500)
+                chunk = html_text[start:end]
+                lm = _ENTRY_LINK_RE.search(chunk)
+                if not lm:
+                    continue
+                rel_path, kind, ext_id, slug = lm.group(1), lm.group(2).lower(), lm.group(3), lm.group(4)
+                if ext_id in seen_ids:
+                    continue
+                seen_ids.add(ext_id)
+                am = _ARIA_LABEL_RE.search(chunk)
+                label = html_lib.unescape(am.group(1)).strip() if am else ""
+                if not label or label.lower() == "cover":
+                    label = slug.replace("-", " ").title()
+                entries.append({
+                    "external_id": ext_id,
+                    "kind": kind,
+                    "url": f"{BOOKWALKER_BASE_URL}{rel_path}",
+                    "label": label,
+                    "number": _extract_entry_number(label, slug),
+                })
+        else:
+            for rel_path, kind, ext_id, slug in _ENTRY_LINK_RE.findall(html_text):
+                if ext_id in seen_ids:
+                    continue
+                seen_ids.add(ext_id)
+                label = slug.replace("-", " ").title()
+                entries.append({
+                    "external_id": ext_id,
+                    "kind": kind.lower(),
+                    "url": f"{BOOKWALKER_BASE_URL}{rel_path}",
+                    "label": label,
+                    "number": _extract_entry_number(label, slug),
+                })
+
+        entries.sort(
+            key=lambda e: (
+                0 if e["kind"] == "volume" else 1,
+                e["number"] if e["number"] is not None else 999999.0,
+                e["label"].lower(),
+            )
+        )
+        return entries
+
+    def _parse_volume_html(self, html_text: str, url: str, kind: str = "volume") -> Optional[MetadataCandidate]:
         blocks = self._extract_ld_json_blocks(html_text)
         book_ld: Optional[Dict[str, Any]] = None
         breadcrumb_ld: Optional[Dict[str, Any]] = None
@@ -192,11 +352,10 @@ class BookWalkerProvider(BaseMetadataProvider):
                 breadcrumb_ld = b
 
         facet_authors, facet_pub, facet_tags = self._extract_browse_facets(html_text)
-        series_matches = _SERIES_LINK_RE.findall(html_text)
-        series_url = f"{BOOKWALKER_BASE_URL}{series_matches[0][0]}" if series_matches else None
+        series_url = _extract_parent_series_url(html_text)
 
         title = ""
-        desc = ""
+        short_desc = ""
         language = "en"
         isbn = ""
         pub_date = ""
@@ -207,9 +366,9 @@ class BookWalkerProvider(BaseMetadataProvider):
 
         if book_ld:
             title = html_lib.unescape(str(book_ld.get("name") or "")).strip()
-            desc = strip_html_text(str(book_ld.get("description") or ""))
+            short_desc = str(book_ld.get("description") or "")
             language = str(book_ld.get("inLanguage") or "en").strip()
-            isbn = str(book_ld.get("isbn") or "").strip()
+            isbn = _normalize_isbn(book_ld.get("isbn"))
             raw_dp = str(book_ld.get("datePublished") or "")
             if raw_dp:
                 pub_date = raw_dp[:10]
@@ -224,6 +383,11 @@ class BookWalkerProvider(BaseMetadataProvider):
                 elif isinstance(a, str) and a.strip():
                     ld_authors.append(html_lib.unescape(a).strip())
 
+        if not isbn:
+            im = _ISBN_FALLBACK_RE.search(html_text)
+            if im:
+                isbn = _normalize_isbn(im.group(1))
+
         if breadcrumb_ld:
             for item in breadcrumb_ld.get("itemListElement") or []:
                 bname = str(item.get("name") or "").strip()
@@ -236,18 +400,24 @@ class BookWalkerProvider(BaseMetadataProvider):
             tm = _TITLE_TAG_RE.search(html_text)
             if tm:
                 title = html_lib.unescape(tm.group(1)).split("|")[0].strip()
-        if not desc:
-            dm = _META_DESC_RE.search(html_text)
-            if dm:
-                desc = strip_html_text(dm.group(1) or dm.group(2) or "")
+
+        dm = _META_DESC_RE.search(html_text)
+        raw_meta_desc = (dm.group(1) or dm.group(2) or "") if dm else ""
+        expanded_desc = _extract_rsc_expanded_description(html_text, raw_meta_desc)
+        desc = _combine_descriptions(short_desc, expanded_desc)
 
         if not title:
             return None
 
         url_info = self.parse_url_info(url)
         ext_id = url_info[1] if url_info else url
-        vol_num = extract_volume_number(title)
+        slug = urlparse(url).path.rstrip("/").split("/")[-1]
+        vol_num = _extract_entry_number(title, slug)
         authors = _dedupe_ci(ld_authors + facet_authors)
+
+        extra: Dict[str, Any] = {"item_kind": kind}
+        if series_url:
+            extra["series_url"] = series_url
 
         return MetadataCandidate(
             provider=self.name,
@@ -266,20 +436,50 @@ class BookWalkerProvider(BaseMetadataProvider):
             isbn=isbn,
             confidence=1.0,
             match_type="book",
-            extra={"series_url": series_url} if series_url else {},
+            extra=extra,
         )
 
     def _parse_series_html(self, html_text: str, url: str) -> Optional[MetadataCandidate]:
         blocks = self._extract_ld_json_blocks(html_text)
         series_name = ""
+        short_desc = ""
+        ld_authors: List[str] = []
+        ld_publisher = ""
+        ld_genres: List[str] = []
         for b in blocks:
-            if b.get("@type") == "BreadcrumbList":
+            b_type = b.get("@type")
+            types = b_type if isinstance(b_type, list) else [b_type]
+            if "BookSeries" in types:
+                if b.get("name") and not series_name:
+                    series_name = html_lib.unescape(str(b["name"])).strip()
+                if b.get("description") and not short_desc:
+                    short_desc = str(b["description"])
+                pub_obj = b.get("publisher")
+                if isinstance(pub_obj, dict) and pub_obj.get("name"):
+                    ld_publisher = html_lib.unescape(str(pub_obj["name"])).strip()
+                raw_auth = b.get("author")
+                auth_list = raw_auth if isinstance(raw_auth, list) else ([raw_auth] if raw_auth else [])
+                for a in auth_list:
+                    if isinstance(a, dict) and a.get("name"):
+                        ld_authors.append(html_lib.unescape(str(a["name"])).strip())
+                    elif isinstance(a, str) and a.strip():
+                        ld_authors.append(html_lib.unescape(a).strip())
+                raw_genre = b.get("genre")
+                if isinstance(raw_genre, list):
+                    ld_genres.extend(str(g).strip() for g in raw_genre if str(g or "").strip())
+            elif "BreadcrumbList" in types:
                 elems = b.get("itemListElement") or []
-                if elems:
+                if elems and not series_name:
                     last_name = html_lib.unescape(str(elems[-1].get("name") or "")).strip()
                     if last_name and last_name.lower() not in ("bookwalker", "series"):
                         series_name = last_name
-                        break
+                for item in elems:
+                    bname = str(item.get("name") or "").strip()
+                    if bname in ("Novels", "Light Novels"):
+                        ld_genres.append("Light Novel")
+                    elif bname in ("Manga", "Comics"):
+                        ld_genres.append("Manga")
+
         if not series_name:
             tm = _TITLE_TAG_RE.search(html_text)
             if tm:
@@ -288,16 +488,16 @@ class BookWalkerProvider(BaseMetadataProvider):
             return None
 
         dm = _META_DESC_RE.search(html_text)
-        desc = strip_html_text((dm.group(1) or dm.group(2)) if dm else "")
-        authors, publisher, tags = self._extract_browse_facets(html_text)
+        raw_meta_desc = (dm.group(1) or dm.group(2) or "") if dm else ""
+        expanded_desc = _extract_rsc_expanded_description(html_text, raw_meta_desc)
+        desc = _combine_descriptions(short_desc, expanded_desc)
 
-        volume_urls: List[str] = []
-        seen_vols = set()
-        for rel_path, _ in _VOLUME_LINK_RE.findall(html_text):
-            full = f"{BOOKWALKER_BASE_URL}{rel_path.split('?')[0]}"
-            if full not in seen_vols:
-                seen_vols.add(full)
-                volume_urls.append(full)
+        facet_authors, facet_pub, tags = self._extract_browse_facets(html_text)
+        authors = _dedupe_ci(ld_authors + facet_authors)
+        publisher = facet_pub or ld_publisher
+
+        entries = self._extract_series_entries(html_text)
+        volume_urls = [e["url"] for e in entries]
 
         url_info = self.parse_url_info(url)
         ext_id = url_info[1] if url_info else url
@@ -313,10 +513,51 @@ class BookWalkerProvider(BaseMetadataProvider):
             language="en",
             description=desc,
             tags=tags,
+            genres=_dedupe_ci(ld_genres),
             confidence=1.0,
             match_type="series",
-            extra={"volume_urls": volume_urls},
+            extra={"volume_urls": volume_urls, "entries": entries},
         )
+
+    async def fetch_series_entries(self, series_url: str) -> Dict[str, Any]:
+        """Fetches a BookWalker series page and returns its metadata candidate plus volume/chapter entries."""
+        base_url = str(series_url or "").split("?")[0].rstrip("/")
+        html_text = await self._fetch_html(base_url)
+        ser_cand = self._parse_series_html(html_text, base_url)
+        if not ser_cand:
+            raise ValueError("Could not parse BookWalker series page")
+
+        entries_by_id: Dict[str, Dict[str, Any]] = {
+            e["external_id"]: e for e in ((ser_cand.extra or {}).get("entries") or [])
+        }
+        kinds_found = {e["kind"] for e in entries_by_id.values()}
+
+        # Probe explicit tabs when the landing view didn't show both volumes and chapters
+        tabs_to_probe: List[str] = []
+        if "volume" not in kinds_found:
+            tabs_to_probe.append("volumes")
+        if "chapter" not in kinds_found:
+            tabs_to_probe.append("chapters")
+
+        for tab in tabs_to_probe:
+            try:
+                tab_html = await self._fetch_html(f"{base_url}?tab={tab}")
+                for entry in self._extract_series_entries(tab_html):
+                    entries_by_id.setdefault(entry["external_id"], entry)
+            except Exception as exc:
+                logger.debug(f"Could not probe BookWalker series tab '{tab}' for {base_url}: {exc}")
+
+        entries = sorted(
+            entries_by_id.values(),
+            key=lambda e: (
+                0 if e["kind"] == "volume" else 1,
+                e["number"] if e["number"] is not None else 999999.0,
+                e["label"].lower(),
+            ),
+        )
+        ser_cand.extra["entries"] = entries
+        ser_cand.extra["volume_urls"] = [e["url"] for e in entries]
+        return {"series_candidate": ser_cand, "entries": entries}
 
     async def fetch_by_url(
         self,
@@ -330,8 +571,8 @@ class BookWalkerProvider(BaseMetadataProvider):
         kind, _ = info
         html_text = await self._fetch_html(url)
 
-        if kind == "volume":
-            vol_cand = self._parse_volume_html(html_text, url)
+        if kind in ("volume", "chapter"):
+            vol_cand = self._parse_volume_html(html_text, url, kind=kind)
             if not vol_cand:
                 return None
             parent_series_url = (vol_cand.extra or {}).get("series_url")
@@ -342,11 +583,13 @@ class BookWalkerProvider(BaseMetadataProvider):
                     if ser_cand:
                         vol_cand.series_name = ser_cand.series_name or vol_cand.series_name
                         vol_cand.tags = _dedupe_ci(vol_cand.tags + ser_cand.tags)
+                        if not vol_cand.genres and ser_cand.genres:
+                            vol_cand.genres = list(ser_cand.genres)
                         if not vol_cand.publisher and ser_cand.publisher:
                             vol_cand.publisher = ser_cand.publisher
                         vol_cand.authors = _dedupe_ci(vol_cand.authors + ser_cand.authors)
                 except Exception as exc:
-                    logger.debug(f"Could not enrich BookWalker volume from series page {parent_series_url}: {exc}")
+                    logger.debug(f"Could not enrich BookWalker {kind} from series page {parent_series_url}: {exc}")
             return vol_cand
 
         ser_cand = self._parse_series_html(html_text, url)
@@ -357,29 +600,35 @@ class BookWalkerProvider(BaseMetadataProvider):
         if target_type == "book" and volume_number is not None and vol_urls:
             vol_int = int(volume_number) if float(volume_number).is_integer() else volume_number
             target_vol_url = None
-            pat = re.compile(rf"(?:volume|vol)[- ]?0*{re.escape(str(vol_int))}(?:[/?#]|$)", re.IGNORECASE)
+            pat = re.compile(rf"(?:volume|vol|chapter|ch|-)0*{re.escape(str(vol_int))}(?:[/?#]|$)", re.IGNORECASE)
             for vu in vol_urls:
                 if pat.search(vu):
                     target_vol_url = vu
                     break
             if target_vol_url:
                 try:
+                    v_info = self.parse_url_info(target_vol_url)
+                    v_kind = v_info[0] if v_info else "volume"
                     v_html = await self._fetch_html(target_vol_url)
-                    v_cand = self._parse_volume_html(v_html, target_vol_url)
+                    v_cand = self._parse_volume_html(v_html, target_vol_url, kind=v_kind)
                     if v_cand:
                         v_cand.series_name = ser_cand.series_name
                         v_cand.tags = _dedupe_ci(v_cand.tags + ser_cand.tags)
+                        if not v_cand.genres and ser_cand.genres:
+                            v_cand.genres = list(ser_cand.genres)
                         if not v_cand.publisher:
                             v_cand.publisher = ser_cand.publisher
                         v_cand.authors = _dedupe_ci(v_cand.authors + ser_cand.authors)
                         return v_cand
                 except Exception as exc:
-                    logger.debug(f"Could not fetch BookWalker volume {target_vol_url}: {exc}")
+                    logger.debug(f"Could not fetch BookWalker entry {target_vol_url}: {exc}")
         elif (not ser_cand.genres or not ser_cand.authors or not ser_cand.publisher) and vol_urls:
-            # Grab genres (Light Novel / Manga), authors, and publisher from Volume 1 when absent on series page
+            # Grab genres (Light Novel / Manga), authors, and publisher from Volume/Chapter 1 when absent on series page
             try:
+                v1_info = self.parse_url_info(vol_urls[0])
+                v1_kind = v1_info[0] if v1_info else "volume"
                 v1_html = await self._fetch_html(vol_urls[0])
-                v1_cand = self._parse_volume_html(v1_html, vol_urls[0])
+                v1_cand = self._parse_volume_html(v1_html, vol_urls[0], kind=v1_kind)
                 if v1_cand:
                     if not ser_cand.genres and v1_cand.genres:
                         ser_cand.genres = v1_cand.genres

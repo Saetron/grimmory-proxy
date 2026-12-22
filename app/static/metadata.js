@@ -728,6 +728,62 @@ function updateConfigBadges(cfg) {
     scopeBadge.textContent = `Scope: ${wb ? "Grimmory Writeback" : "Proxy-Side Only"}`;
     scopeBadge.className = wb ? "chip-pill chip-pill-danger" : "chip-pill chip-pill-primary";
   }
+  const normBadge = document.getElementById("meta-cfg-norm-badge");
+  if (normBadge) {
+    const modes = cfg.metadata_taxonomy_case_modes || {};
+    const activeModes = Object.entries(modes)
+      .filter(([, v]) => v && v !== "none")
+      .map(([k, v]) => `${k}=${v}`);
+    const mergeDups = Boolean(cfg.metadata_merge_case_duplicates);
+    const parts = [];
+    if (activeModes.length) parts.push(...activeModes);
+    if (mergeDups) parts.push("Merge Case Dups");
+    normBadge.textContent = parts.length ? `Normalization: ${parts.join(", ")}` : "Normalization: Off";
+    normBadge.className = parts.length ? "chip-pill chip-pill-success" : "chip-pill";
+  }
+  const mergeCb = document.getElementById("meta-merge-case-dups");
+  if (mergeCb && cfg.metadata_merge_case_duplicates !== undefined) {
+    mergeCb.checked = Boolean(cfg.metadata_merge_case_duplicates);
+  }
+  if (cfg.metadata_taxonomy_case_modes) {
+    document.querySelectorAll(".meta-case-mode-select").forEach((sel) => {
+      const f = sel.dataset.field;
+      if (f && cfg.metadata_taxonomy_case_modes[f]) {
+        sel.value = cfg.metadata_taxonomy_case_modes[f];
+      }
+    });
+  }
+}
+
+async function saveNormalizationSettings() {
+  const btn = document.getElementById("btn-save-normalization");
+  const mergeCb = document.getElementById("meta-merge-case-dups");
+  const caseModes = {};
+  document.querySelectorAll(".meta-case-mode-select").forEach((sel) => {
+    if (sel.dataset.field) caseModes[sel.dataset.field] = sel.value;
+  });
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch("/admin/api/metadata/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        metadata_merge_case_duplicates: mergeCb ? Boolean(mergeCb.checked) : false,
+        metadata_taxonomy_case_modes: caseModes,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Failed to save normalization settings");
+    if (data.config) {
+      window.INITIAL_META_CONFIG = data.config;
+      updateConfigBadges(data.config);
+    }
+    showMetaBanner("Normalization settings saved. Run Preview or Apply Rules to update your catalog.", "success");
+  } catch (err) {
+    showMetaBanner("Failed to save normalization settings: " + err.message, "danger");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function updateScheduleInfo(st) {
@@ -1307,6 +1363,8 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btn-preview-rules").addEventListener("click", runPreview);
   document.getElementById("btn-apply-local").addEventListener("click", () => applyRules(false));
   document.getElementById("btn-apply-writeback").addEventListener("click", () => applyRules(true));
+  const saveNormBtn = document.getElementById("btn-save-normalization");
+  if (saveNormBtn) saveNormBtn.addEventListener("click", saveNormalizationSettings);
   document.getElementById("btn-autosort-rules").addEventListener("click", autoSortRules);
   document.getElementById("btn-export-rules").addEventListener("click", exportRulesJson);
   const importBtn = document.getElementById("btn-import-rules");

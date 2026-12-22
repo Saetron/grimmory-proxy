@@ -41,10 +41,78 @@ CONFIG_FIELDS: List[str] = [
     "metadata_rules_enabled",
     "metadata_rules_writeback_enabled",
     "metadata_rules_interval_minutes",
+    "metadata_taxonomy_case_modes",
+    "metadata_merge_case_duplicates",
     "mangabaka_db_path",
     "koakuma_url",
     "koakuma_api_key",
+    "mapping_auto_apply_manual_url",
+    "mapping_writeback_enabled",
+    "mapping_apply_rules",
+    "mapping_field_modes",
 ]
+
+VALID_FIELD_MODES = ("merge", "fill_missing", "overwrite", "ignore")
+
+DEFAULT_MAPPING_FIELD_MODES: Dict[str, str] = {
+    "authors": "fill_missing",
+    "publisher": "fill_missing",
+    "language": "fill_missing",
+    "description": "fill_missing",
+    "tags": "merge",
+    "genres": "merge",
+    "moods": "merge",
+    "age_rating": "fill_missing",
+    "content_rating": "fill_missing",
+    "published_date": "fill_missing",
+    "isbn": "fill_missing",
+}
+
+
+VALID_TAXONOMY_CASE_MODES = ("none", "lowercase", "capitalize", "title", "uppercase")
+
+DEFAULT_TAXONOMY_CASE_MODES: Dict[str, str] = {
+    "tag": "none",
+    "genre": "none",
+    "mood": "none",
+    "publisher": "none",
+    "language": "none",
+    "author": "none",
+}
+
+
+def normalize_taxonomy_case_modes(raw: Any) -> Dict[str, str]:
+    merged = dict(DEFAULT_TAXONOMY_CASE_MODES)
+    data = raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return merged
+    if isinstance(data, dict):
+        for k, v in data.items():
+            key = str(k).strip().lower()
+            val = str(v).strip().lower()
+            if key in DEFAULT_TAXONOMY_CASE_MODES and val in VALID_TAXONOMY_CASE_MODES:
+                merged[key] = val
+    return merged
+
+
+def normalize_mapping_field_modes(raw: Any) -> Dict[str, str]:
+    merged = dict(DEFAULT_MAPPING_FIELD_MODES)
+    data = raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return merged
+    if isinstance(data, dict):
+        for k, v in data.items():
+            key = str(k).strip().lower()
+            val = str(v).strip().lower()
+            if key in DEFAULT_MAPPING_FIELD_MODES and val in VALID_FIELD_MODES:
+                merged[key] = val
+    return merged
 
 
 def _cast_setting_value(field_name: str, value: Any, current_val: Any) -> Any:
@@ -54,6 +122,18 @@ def _cast_setting_value(field_name: str, value: Any, current_val: Any) -> Any:
         if isinstance(value, str):
             return value.strip().lower() in ("true", "1", "yes", "on")
         return bool(value)
+    if isinstance(current_val, dict):
+        if field_name == "mapping_field_modes":
+            return normalize_mapping_field_modes(value)
+        if field_name == "metadata_taxonomy_case_modes":
+            return normalize_taxonomy_case_modes(value)
+        if isinstance(value, str):
+            try:
+                parsed_dict = json.loads(value)
+                return parsed_dict if isinstance(parsed_dict, dict) else current_val
+            except Exception:
+                return current_val
+        return value if isinstance(value, dict) else current_val
     if isinstance(current_val, int):
         try:
             parsed_int = int(value)
@@ -166,6 +246,14 @@ class Settings(BaseSettings):
         default=0,
         description="Interval in minutes for automatic periodic execution of metadata rules (0 to disable)",
     )
+    metadata_taxonomy_case_modes: Dict[str, str] = Field(
+        default_factory=lambda: dict(DEFAULT_TAXONOMY_CASE_MODES),
+        description="Per-field automatic casing normalization ('none', 'lowercase', 'capitalize', 'title', 'uppercase')",
+    )
+    metadata_merge_case_duplicates: bool = Field(
+        default=False,
+        description="Automatically merge taxonomy terms (tags, genres, moods, publishers, languages, authors) that differ only by capitalization",
+    )
     mangabaka_db_path: str = Field(
         default="./data/mangabaka.sqlite",
         description="Path to local MangaBaka v2 SQLite dump",
@@ -177,6 +265,22 @@ class Settings(BaseSettings):
     koakuma_api_key: str = Field(
         default="",
         description="Optional Koakuma personal API key (Bearer token with read scope; required by Koakuma to return gallery tags)",
+    )
+    mapping_auto_apply_manual_url: bool = Field(
+        default=True,
+        description="Automatically apply pulled metadata (using default field policies) when manually dropping or pasting a non-series provider URL",
+    )
+    mapping_writeback_enabled: bool = Field(
+        default=True,
+        description="When auto-applying or confirming mapping matches, write changes back to Grimmory (false = proxy-side only)",
+    )
+    mapping_apply_rules: bool = Field(
+        default=True,
+        description="Evaluate active Metadata Rules when applying external mapping matches",
+    )
+    mapping_field_modes: Dict[str, str] = Field(
+        default_factory=lambda: dict(DEFAULT_MAPPING_FIELD_MODES),
+        description="Per-field mapping merge policy ('merge', 'fill_missing', 'overwrite', or 'ignore')",
     )
 
     # Storage and paths

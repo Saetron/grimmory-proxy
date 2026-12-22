@@ -1,5 +1,6 @@
 """Admin WebUI & JSON API router for Metadata Mapping Queue & Provider Management."""
 
+import json
 import logging
 from typing import Any, Dict, List, Literal, Optional
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
@@ -39,8 +40,9 @@ class SelectCandidateRequest(BaseModel):
 
 
 class ApproveMappingRequest(BaseModel):
-    merge_mode: Literal["fill_missing", "overwrite"] = "fill_missing"
+    merge_mode: Literal["fill_missing", "merge", "overwrite"] = "fill_missing"
     selected_fields: Optional[List[str]] = None
+    field_modes: Optional[Dict[str, str]] = None
     apply_rules: bool = True
     writeback: bool = True
 
@@ -53,6 +55,29 @@ class ManualMatchRequest(BaseModel):
     target_type: Literal["book", "series"] = "book"
     target_id: str
     url: str
+    auto_apply: Optional[bool] = None
+
+
+class MappingPreferencesRequest(BaseModel):
+    mapping_auto_apply_manual_url: Optional[bool] = None
+    mapping_writeback_enabled: Optional[bool] = None
+    mapping_apply_rules: Optional[bool] = None
+    mapping_field_modes: Optional[Dict[str, str]] = None
+
+
+class BookWalkerSeriesEntryMapping(BaseModel):
+    book_id: int
+    url: Optional[str] = None
+    use_series_fallback: bool = False
+
+
+class BookWalkerSeriesApplyRequest(BaseModel):
+    mappings: List[BookWalkerSeriesEntryMapping]
+    merge_mode: Literal["fill_missing", "merge", "overwrite"] = "fill_missing"
+    selected_fields: Optional[List[str]] = None
+    field_modes: Optional[Dict[str, str]] = None
+    apply_rules: bool = True
+    writeback: bool = True
 
 
 def get_admin_mapping_router(
@@ -93,6 +118,7 @@ def get_admin_mapping_router(
                 "all_providers": list(ALL_PROVIDERS),
                 "default_providers": list(DEFAULT_PROVIDERS),
                 "mapping_fields": list(MAPPING_FIELDS),
+                "mapping_preferences": mapping_service.get_mapping_preferences(),
             },
         )
 
@@ -108,7 +134,27 @@ def get_admin_mapping_router(
             "all_providers": list(ALL_PROVIDERS),
             "default_providers": list(DEFAULT_PROVIDERS),
             "mapping_fields": list(MAPPING_FIELDS),
+            "mapping_preferences": mapping_service.get_mapping_preferences(),
         }
+
+    @router.post("/admin/api/mapping/preferences")
+    async def update_mapping_preferences(
+        request: Request,
+        body: MappingPreferencesRequest,
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        updates: Dict[str, Any] = {}
+        if body.mapping_auto_apply_manual_url is not None:
+            updates["mapping_auto_apply_manual_url"] = body.mapping_auto_apply_manual_url
+        if body.mapping_writeback_enabled is not None:
+            updates["mapping_writeback_enabled"] = body.mapping_writeback_enabled
+        if body.mapping_apply_rules is not None:
+            updates["mapping_apply_rules"] = body.mapping_apply_rules
+        if body.mapping_field_modes is not None:
+            updates["mapping_field_modes"] = body.mapping_field_modes
+        if updates:
+            settings.save_config_file(updates)
+        return {"success": True, "mapping_preferences": mapping_service.get_mapping_preferences()}
 
     @router.post("/admin/api/mapping/mangabaka/download")
     async def download_mangabaka_dump(
@@ -192,19 +238,29 @@ def get_admin_mapping_router(
     async def preview_mapping_item(
         queue_id: int,
         request: Request,
-        merge_mode: Literal["fill_missing", "overwrite"] = Query(default="fill_missing"),
+        merge_mode: Literal["fill_missing", "merge", "overwrite"] = Query(default="fill_missing"),
         fields: Optional[str] = Query(default=None),
+        field_modes: Optional[str] = Query(default=None),
         apply_rules: bool = Query(default=True),
     ) -> Dict[str, Any]:
         await require_admin_session(request)
         selected_fields = [f.strip() for f in fields.split(",") if f.strip()] if fields is not None and fields.strip() else None
         if fields is not None and not fields.strip():
             selected_fields = []
+        parsed_modes: Optional[Dict[str, str]] = None
+        if field_modes:
+            try:
+                loaded = json.loads(field_modes)
+                if isinstance(loaded, dict):
+                    parsed_modes = {str(k): str(v) for k, v in loaded.items()}
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="Invalid field_modes JSON") from exc
         try:
             preview = await mapping_service.preview_approval(
                 queue_id,
                 merge_mode=merge_mode,
                 selected_fields=selected_fields,
+                field_modes=parsed_modes,
                 apply_rules=apply_rules,
             )
         except ValueError as exc:
@@ -262,6 +318,7 @@ def get_admin_mapping_router(
                 queue_id,
                 merge_mode=req.merge_mode,
                 selected_fields=req.selected_fields,
+                field_modes=req.field_modes,
                 apply_rules=req.apply_rules,
                 writeback=req.writeback,
                 token=getattr(user, "token", None),
@@ -337,16 +394,56 @@ def get_admin_mapping_router(
         request: Request,
         body: ManualMatchRequest,
     ) -> Dict[str, Any]:
-        await require_admin_session(request)
+        user = await require_admin_session(request)
         try:
-            item = await mapping_service.manual_match_by_url(
+            res = await mapping_service.manual_match_by_url(
                 target_type=body.target_type,
                 target_id=body.target_id,
                 url=body.url,
+                auto_apply=body.auto_apply,
+                token=getattr(user, "token", None),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         counts = await db.get_mapping_queue_counts()
-        return {"item": item, "counts": counts}
+        return {**res, "counts": counts}
+
+    @router.get("/admin/api/mapping/queue/{queue_id}/bookwalker-series-map")
+    async def get_bookwalker_series_map(queue_id: int, request: Request) -> Dict[str, Any]:
+        await require_admin_session(request)
+        try:
+            plan = await mapping_service.get_bookwalker_series_mapping_plan(queue_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Failed to load BookWalker series entries: {exc}") from exc
+        if plan is None:
+            raise HTTPException(status_code=404, detail="Mapping queue item not found")
+        return plan
+
+    @router.post("/admin/api/mapping/queue/{queue_id}/bookwalker-series-apply")
+    async def apply_bookwalker_series_map(
+        queue_id: int,
+        request: Request,
+        body: BookWalkerSeriesApplyRequest,
+    ) -> Dict[str, Any]:
+        user = await require_admin_session(request)
+        try:
+            result = await mapping_service.apply_bookwalker_series_mapping(
+                queue_id=queue_id,
+                mappings=[m.model_dump() for m in body.mappings],
+                merge_mode=body.merge_mode,
+                selected_fields=body.selected_fields,
+                field_modes=body.field_modes,
+                apply_rules=body.apply_rules,
+                writeback=body.writeback,
+                token=getattr(user, "token", None),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if result is None:
+            raise HTTPException(status_code=404, detail="Mapping queue item not found")
+        counts = await db.get_mapping_queue_counts()
+        return {**result, "counts": counts}
 
     return router

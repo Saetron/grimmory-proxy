@@ -220,6 +220,37 @@
         </div>
       </div>
 
+      <div style="margin-top: 0.9rem; padding-top: 0.9rem; border-top: 1px solid var(--color-border);">
+        <div style="font-size: 0.85rem; font-weight: 700; color: var(--color-text-strong); margin-bottom: 0.65rem;">
+          Automatic Casing &amp; Case-Duplicate Merging
+        </div>
+        <div class="form-group" style="margin-bottom: 0.85rem; max-width: 460px;">
+          <label for="metadata_merge_case_duplicates">Merge Case-Only Duplicates</label>
+          <select id="metadata_merge_case_duplicates" name="metadata_merge_case_duplicates" class="form-control">
+            <option value="false" {% if not settings.metadata_merge_case_duplicates %}selected{% endif %}>Disabled</option>
+            <option value="true" {% if settings.metadata_merge_case_duplicates %}selected{% endif %}>Enabled (merge identical terms differing only by capitalization)</option>
+          </select>
+          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Unifies tags, genres, moods, publishers, languages, and authors that match case-insensitively using the most common casing (or explicit casing rule below).</span>
+        </div>
+
+        {% set meta_case_modes = settings.metadata_taxonomy_case_modes or {} %}
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 0.65rem;">
+          {% for fkey, flabel in [('tag', 'Tags Casing'), ('genre', 'Genres Casing'), ('mood', 'Moods Casing'), ('publisher', 'Publishers Casing'), ('language', 'Languages Casing'), ('author', 'Authors Casing')] %}
+            {% set cur_cm = meta_case_modes.get(fkey, 'none') %}
+            <div class="form-group" style="margin-bottom: 0;">
+              <label for="mcm-{{ fkey }}" style="font-size: 0.75rem;">{{ flabel }}</label>
+              <select id="mcm-{{ fkey }}" class="form-control meta-case-mode-select" data-field="{{ fkey }}">
+                <option value="none" {% if cur_cm == 'none' %}selected{% endif %}>Keep As-Is</option>
+                <option value="lowercase" {% if cur_cm == 'lowercase' %}selected{% endif %}>lowercase</option>
+                <option value="capitalize" {% if cur_cm == 'capitalize' %}selected{% endif %}>Capitalize first letter</option>
+                <option value="title" {% if cur_cm == 'title' %}selected{% endif %}>Title Case</option>
+                <option value="uppercase" {% if cur_cm == 'uppercase' %}selected{% endif %}>UPPERCASE</option>
+              </select>
+            </div>
+          {% endfor %}
+        </div>
+      </div>
+
       <div style="margin-top: 0.85rem; display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
         <span id="settings-meta-schedule-info" class="chip-pill">
           {% if settings.metadata_rules_interval_minutes and settings.metadata_rules_interval_minutes > 0 %}
@@ -261,6 +292,57 @@
           <label for="mangabaka_db_path">MangaBaka Local DB Path</label>
           <input type="text" id="mangabaka_db_path" name="mangabaka_db_path" class="form-control" value="{{ settings.mangabaka_db_path }}" placeholder="./data/mangabaka.sqlite">
           <span style="font-size: 0.75rem; color: var(--color-text-muted);">SQLite path where the local MangaBaka v2 database dump is stored.</span>
+        </div>
+      </div>
+
+      <div style="margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--color-border);">
+        <div style="font-size: 0.85rem; font-weight: 700; color: var(--color-text-strong); margin-bottom: 0.65rem;">
+          Default Mapping Behavior &amp; Overwrite Policies
+        </div>
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 0.85rem; margin-bottom: 0.9rem;">
+          <div class="form-group" style="margin-bottom: 0;">
+            <label for="mapping_auto_apply_manual_url">Auto-Apply Manual URL Links</label>
+            <select id="mapping_auto_apply_manual_url" name="mapping_auto_apply_manual_url" class="form-control">
+              <option value="true" {% if settings.mapping_auto_apply_manual_url %}selected{% endif %}>Enabled (auto-add tags &amp; apply immediately)</option>
+              <option value="false" {% if not settings.mapping_auto_apply_manual_url %}selected{% endif %}>Disabled (queue for manual review first)</option>
+            </select>
+          </div>
+          <div class="form-group" style="margin-bottom: 0;">
+            <label for="mapping_writeback_enabled">Mapping Writeback Scope</label>
+            <select id="mapping_writeback_enabled" name="mapping_writeback_enabled" class="form-control">
+              <option value="true" {% if settings.mapping_writeback_enabled %}selected{% endif %}>Write Back to Grimmory</option>
+              <option value="false" {% if not settings.mapping_writeback_enabled %}selected{% endif %}>Proxy-Side Only</option>
+            </select>
+          </div>
+          <div class="form-group" style="margin-bottom: 0;">
+            <label for="mapping_apply_rules">Run Metadata Rules on Mapping</label>
+            <select id="mapping_apply_rules" name="mapping_apply_rules" class="form-control">
+              <option value="true" {% if settings.mapping_apply_rules %}selected{% endif %}>Enabled</option>
+              <option value="false" {% if not settings.mapping_apply_rules %}selected{% endif %}>Disabled</option>
+            </select>
+          </div>
+        </div>
+
+        {% set field_modes = settings.mapping_field_modes or {} %}
+        {% set list_fields = ['authors', 'tags', 'genres', 'moods'] %}
+        <div style="font-size: 0.78rem; color: var(--color-text-muted); margin-bottom: 0.45rem;">
+          Per-field policy when pulling metadata from external providers (applies to Manual URL auto-apply and default Inspector selections):
+        </div>
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 0.65rem;">
+          {% for field in ['authors', 'tags', 'genres', 'moods', 'publisher', 'language', 'description', 'age_rating', 'content_rating', 'published_date', 'isbn'] %}
+            {% set cur_mode = field_modes.get(field, 'merge' if field in list_fields else 'fill_missing') %}
+            <div class="form-group" style="margin-bottom: 0;">
+              <label for="mfm-{{ field }}" style="font-size: 0.75rem;">{{ 'ISBN' if field == 'isbn' else (field | replace('_', ' ') | title) }}</label>
+              <select id="mfm-{{ field }}" class="form-control mapping-field-mode-select" data-field="{{ field }}">
+                {% if field in list_fields %}
+                  <option value="merge" {% if cur_mode == 'merge' %}selected{% endif %}>Add / Merge (keep existing)</option>
+                {% endif %}
+                <option value="fill_missing" {% if cur_mode == 'fill_missing' %}selected{% endif %}>Fill if empty</option>
+                <option value="overwrite" {% if cur_mode == 'overwrite' %}selected{% endif %}>Always overwrite</option>
+                <option value="ignore" {% if cur_mode == 'ignore' %}selected{% endif %}>Ignore</option>
+              </select>
+            </div>
+          {% endfor %}
         </div>
       </div>
     </div>
@@ -458,6 +540,22 @@ async function saveSettings() {
       continue;
     }
     payload[key] = val;
+  }
+  const fieldModeSelects = document.querySelectorAll(".mapping-field-mode-select");
+  if (fieldModeSelects.length) {
+    const fieldModes = {};
+    fieldModeSelects.forEach((sel) => {
+      if (sel.dataset.field) fieldModes[sel.dataset.field] = sel.value;
+    });
+    payload.mapping_field_modes = fieldModes;
+  }
+  const caseModeSelects = document.querySelectorAll(".meta-case-mode-select");
+  if (caseModeSelects.length) {
+    const caseModes = {};
+    caseModeSelects.forEach((sel) => {
+      if (sel.dataset.field) caseModes[sel.dataset.field] = sel.value;
+    });
+    payload.metadata_taxonomy_case_modes = caseModes;
   }
 
   const btn = document.getElementById("btn-save-settings");

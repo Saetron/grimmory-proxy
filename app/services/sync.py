@@ -28,9 +28,12 @@ from app.services.mapper import (
 )
 from app.services.memory import release_memory
 from app.services.metadata_rules import (
+    apply_case_canonical_map_to_result,
+    build_case_canonical_map,
     build_catalog_author_variants_by_lib,
     compile_rules,
     evaluate_book_rules,
+    has_active_taxonomy_normalization,
     merge_writeback_into_upstream,
     rules_need_catalog_authors,
 )
@@ -292,7 +295,8 @@ class SyncService:
                 if settings.metadata_rules_enabled
                 else []
             )
-            if enabled_rules:
+            norm_active = has_active_taxonomy_normalization()
+            if enabled_rules or (settings.metadata_rules_enabled and norm_active):
                 compiled_rules = compile_rules(enabled_rules)
                 needs_catalog_authors = rules_need_catalog_authors(compiled_rules)
                 catalog_authors_by_lib = (
@@ -303,6 +307,10 @@ class SyncService:
                     if needs_catalog_authors
                     else None
                 )
+                case_modes = settings.metadata_taxonomy_case_modes
+                merge_case_dups = bool(settings.metadata_merge_case_duplicates)
+
+                pass1_sync: List[Tuple[int, int, Dict[str, Any], Dict[str, Any]]] = []
                 for idx, raw_b in enumerate(books_raw):
                     bid = int(raw_b["id"])
                     lib_id = _extract_library_id(raw_b)
@@ -313,7 +321,33 @@ class SyncService:
                         enabled_rules,
                         catalog_authors_by_lib=catalog_authors_by_lib,
                         compiled_rules=compiled_rules,
+                        case_modes=case_modes,
+                        merge_case_duplicates=merge_case_dups,
                     )
+                    pass1_sync.append((idx, bid, raw_b, rule_res))
+
+                if merge_case_dups:
+                    case_cmap = build_case_canonical_map(
+                        (r["after"] for _, _, _, r in pass1_sync), case_modes=case_modes
+                    )
+                    if case_cmap:
+                        pass1_sync = [
+                            (
+                                idx,
+                                bid,
+                                raw_b,
+                                apply_case_canonical_map_to_result(
+                                    rule_res,
+                                    raw_b,
+                                    case_cmap,
+                                    case_modes=case_modes,
+                                    merge_case_duplicates=True,
+                                ),
+                            )
+                            for idx, bid, raw_b, rule_res in pass1_sync
+                        ]
+
+                for idx, bid, raw_b, rule_res in pass1_sync:
                     if settings.metadata_rules_writeback_enabled and (
                         rule_res["writeback_metadata"] or rule_res["writeback_clear_flags"]
                     ):
