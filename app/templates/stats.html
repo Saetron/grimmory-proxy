@@ -543,6 +543,42 @@
 
     <div id="stats-top-taxonomy-list" style="display: flex; flex-direction: column; gap: 0.65rem;"></div>
   </div>
+
+  <!-- Metadata Mapping by Provider -->
+  {% set mp = stats.mapping_providers or {} %}
+  {% set mp_rows = mp.get('providers') or [] %}
+  {% set mp_labels = {'mangabaka': 'MangaBaka', 'jnovel': 'J-Novel Club', 'bookwalker': 'BOOK☆WALKER', 'mangapassion': 'Manga Passion', 'openlibrary': 'Open Library', 'googlebooks': 'Google Books', 'koakuma': 'Koakuma'} %}
+  <div class="panel-card" style="margin-bottom: 2rem;">
+    <div class="panel-header">
+      <div>
+        <div class="panel-title">Metadata Mapping by Provider</div>
+        <p style="color: var(--color-text-muted); font-size: 0.8rem; margin-top: 0.2rem;">
+          Applied mappings: {{ "{:,}".format(mp.get('total_series', 0)) }} series and {{ "{:,}".format(mp.get('total_books', 0)) }} books.
+        </p>
+      </div>
+    </div>
+    {% if mp_rows %}
+      {% set mp_max = mp_rows | map(attribute='total') | max %}
+      <div style="display: flex; flex-direction: column; gap: 0.65rem;">
+        {% for r in mp_rows %}
+          <div class="metric-bar-row">
+            <div class="metric-bar-header">
+              <span style="font-weight: 600; color: var(--color-text-strong);">{{ mp_labels.get(r.provider, r.provider) }}</span>
+              <span style="color: var(--color-text-secondary);">
+                {{ "{:,}".format(r.series) }} series · {{ "{:,}".format(r.books) }} books
+                {% if r.pending_series or r.pending_books %}
+                  <span style="color: var(--color-text-muted);">(+{{ r.pending_series + r.pending_books }} pending review)</span>
+                {% endif %}
+              </span>
+            </div>
+            <div class="metric-bar-track"><div class="metric-bar-fill" style="width: {{ ((r.total / (mp_max or 1)) * 100) | round | int }}%;"></div></div>
+          </div>
+        {% endfor %}
+      </div>
+    {% else %}
+      <p style="color: var(--color-text-muted); font-size: 0.85rem;">No mapped items yet.</p>
+    {% endif %}
+  </div>
 </div>
 {% endblock %}
 

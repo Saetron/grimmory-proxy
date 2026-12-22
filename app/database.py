@@ -4620,9 +4620,13 @@ class Database:
         library_id: Optional[int] = None,
         offset: int = 0,
         limit: int = 50,
+        provider: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], int]:
         clauses: List[str] = []
         params: List[Any] = []
+        if provider:
+            clauses.append("selected_provider = ?")
+            params.append(provider)
         if status:
             if status == "pending_fetch":
                 clauses.append("status IN ('pending_fetch', 'fetching', 'applying')")
@@ -4654,6 +4658,37 @@ class Database:
             )
             rows = await d_cur.fetchall()
             return [self._row_to_mapping_item(r) for r in rows], total
+
+    async def get_mapping_provider_stats(self) -> Dict[str, Any]:
+        """Counts of applied mappings (series/books) grouped by the provider that supplied them."""
+        providers: Dict[str, Dict[str, int]] = {}
+        async with self.get_db() as db:
+            cur = await db.execute(
+                """
+                SELECT selected_provider, target_type, status, COUNT(*)
+                FROM metadata_mapping_queue
+                WHERE selected_provider IS NOT NULL AND selected_provider != ''
+                  AND status IN ('applied', 'pending_review')
+                GROUP BY selected_provider, target_type, status
+                """
+            )
+            for prov, ttype, st, cnt in await cur.fetchall():
+                entry = providers.setdefault(
+                    str(prov),
+                    {"series": 0, "books": 0, "pending_series": 0, "pending_books": 0},
+                )
+                key = ("" if st == "applied" else "pending_") + ("series" if ttype == "series" else "books")
+                entry[key] += int(cnt or 0)
+        rows = [
+            {"provider": p, **v, "total": v["series"] + v["books"]}
+            for p, v in providers.items()
+        ]
+        rows.sort(key=lambda r: (-r["total"], r["provider"]))
+        return {
+            "providers": rows,
+            "total_series": sum(r["series"] for r in rows),
+            "total_books": sum(r["books"] for r in rows),
+        }
 
     async def get_mapping_queue_counts(self) -> Dict[str, int]:
         counts = {

@@ -308,6 +308,7 @@ def get_admin_mapping_router(
         status_filter: Optional[str] = Query(default=None, alias="status"),
         target_type: Optional[str] = Query(default=None),
         library_id: Optional[int] = Query(default=None),
+        provider: Optional[str] = Query(default=None),
         page: int = Query(default=0, ge=0),
         size: int = Query(default=50, ge=1, le=200),
     ) -> Dict[str, Any]:
@@ -316,6 +317,7 @@ def get_admin_mapping_router(
             status=status_filter or None,
             target_type=target_type or None,
             library_id=library_id,
+            provider=(provider or "").strip().lower() or None,
             limit=size,
             offset=page * size,
         )
@@ -494,7 +496,7 @@ def get_admin_mapping_router(
     @router.get("/admin/api/mapping/catalog")
     async def list_catalog_for_manual_match(
         request: Request,
-        target_type: Literal["book", "series"] = Query(default="book"),
+        target_type: Literal["book", "series"] = Query(default="series"),
         library_id: Optional[int] = Query(default=None),
         language: Optional[str] = Query(default=None),
         search: Optional[str] = Query(default=None),

@@ -52,6 +52,7 @@
   const state = {
     mode: "queue",
     statusFilter: "pending_review",
+    providerFilter: "",
     page: 0,
     size: 50,
     total: 0,
@@ -501,6 +502,7 @@
       size: String(state.size),
     });
     if (state.statusFilter) params.set("status", state.statusFilter);
+    if (state.providerFilter) params.set("provider", state.providerFilter);
 
     const data = await apiJson(`/admin/api/mapping/queue?${params.toString()}`);
     state.items = data.items || [];
@@ -1237,6 +1239,20 @@
         state.selectedItem = null;
         await loadQueue(false);
       });
+    });
+
+    document.getElementById("queue-provider-filter")?.addEventListener("change", async (ev) => {
+      state.providerFilter = ev.target.value || "";
+      state.page = 0;
+      state.selectedQueueId = null;
+      state.selectedItem = null;
+      ["btn-queue-reapply-all", "btn-queue-remove-all"].forEach((id) => {
+        const b = document.getElementById(id);
+        if (!b) return;
+        b.disabled = Boolean(state.providerFilter);
+        b.title = state.providerFilter ? "Bulk actions apply to the whole status tab; clear the provider filter to use them." : "";
+      });
+      await loadQueue(false);
     });
 
     document.getElementById("btn-page-prev")?.addEventListener("click", async () => {
@@ -2470,7 +2486,7 @@
 
     state.manualLoading = true;
     try {
-      const targetType = document.getElementById("manual-target-type")?.value || "book";
+      const targetType = document.getElementById("manual-target-type")?.value || "series";
       const libVal = document.getElementById("manual-library-select")?.value || "";
       const langVal = document.getElementById("manual-language-select")?.value || "";
       const searchVal = document.getElementById("manual-search-input")?.value?.trim() || "";
