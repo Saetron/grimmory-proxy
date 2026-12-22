@@ -1949,13 +1949,18 @@ class MetadataRuleService:
                     writeback_eligible += 1
                 if len(sample_diffs) < max(1, limit_samples):
                     wb_fields = sorted(set(res["writeback_metadata"].keys()) | set(res["writeback_clear_flags"].keys()))
+                    after_preview = (
+                        {**res["after"], "description": res["writeback_metadata"]["description"]}
+                        if "description" in res["writeback_metadata"]
+                        else res["after"]
+                    )
                     sample_diffs.append({
                         "book_id": row["id"],
                         "book_name": row.get("name") or f"Book {row['id']}",
                         "library_id": lib_id,
                         "matched_rule_ids": res["matched_rule_ids"],
                         "before": res["before"],
-                        "after": res["after"],
+                        "after": after_preview,
                         "writeback_fields": wb_fields,
                     })
 

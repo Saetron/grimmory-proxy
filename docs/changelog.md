@@ -28,6 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `GET /admin/api/mapping/queue/{queue_id}/bookwalker-series-map`, `POST /admin/api/mapping/queue/{queue_id}/bookwalker-series-apply`, and the `#bw-series-modal` confirmation dialog on `/mapping` (`app/templates/mapping.html`, `app/static/mapping.js`, `app/static/style.css`). When mapping a BOOK☆WALKER `/series/...` URL to a local series, users confirm or adjust suggested volume/chapter URLs per local book (or skip / apply series fallback) so each volume/chapter pulls its own metadata instead of overwriting every book with series text.
 
 ### Fixed
+- **BOOK☆WALKER Series Genre Extraction & Merging**:
+  - Fixed `BookWalkerProvider._extract_browse_facets()` classifying `/browse?genres.include%5B%5D=...` and `filter.genre` links under `tags` instead of `genres`, and replaced `if not genres:` checks in `BookWalkerProvider.fetch_by_url()` and `MetadataMappingService.apply_bookwalker_series_mapping()` with deduplicated merging so series genres (e.g. `Comedy`, `Fantasy`, `Action`) are always applied to volumes/chapters even when breadcrumbs already provide `Light Novel`/`Manga` (`app/services/metadata_providers/bookwalker.py`, `app/services/metadata_mapping.py`).
+  - Ensured `confirmBookWalkerSeriesMapping()` in `app/static/mapping.js` fills in `DEFAULT_FIELD_MODES` (defaulting `genres` to `merge`) when saved preferences omit a field.
+- **Grimmory HTML Description Line Breaks in Review Preview & Persistence**:
+  - Updated `MetadataMappingService.preview_approval()`, `MetadataRuleService.preview_rules()`, `approve_item()`, and `apply_bookwalker_series_mapping()` to format and persist `<br/><br/>` line breaks consistently across review previews, local `raw_json`, and Grimmory writebacks (`app/services/metadata_mapping.py`, `app/services/metadata_rules.py`).
+  - Updated the `/mapping` Approval Inspector diff renderer (`app/static/mapping.js`) to preserve whitespace (`pre-wrap`) with a higher 2,000-character preview limit and scroll container for descriptions.
 - **Grimmory HTML Description Line Breaks**:
   - Converted newline sequences in descriptions to `<br/><br/>` on Grimmory writeback (`format_description_for_grimmory()` in `app/services/metadata_rules.py` and `app/services/metadata_mapping.py`), including upgrading existing `\n` descriptions when reapplying queue items, while keeping plain newlines inside local diffs/rules.
 - **BOOK☆WALKER Combined Description Extraction**:

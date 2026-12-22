@@ -265,10 +265,11 @@ class BookWalkerProvider(BaseMetadataProvider):
         return blocks
 
     @staticmethod
-    def _extract_browse_facets(html_text: str) -> Tuple[List[str], str, List[str]]:
+    def _extract_browse_facets(html_text: str) -> Tuple[List[str], str, List[str], List[str]]:
         authors: List[str] = []
         publisher = ""
         tags: List[str] = []
+        genres: List[str] = []
         for href, raw_label in _BROWSE_LINK_RE.findall(html_text):
             label = strip_html_text(raw_label)
             if not label:
@@ -278,9 +279,11 @@ class BookWalkerProvider(BaseMetadataProvider):
                 authors.append(label)
             elif "filter.publisher" in href_l and not publisher:
                 publisher = label
-            elif "filter.tags.include" in href_l or "filter.genre" in href_l:
+            elif "genres.include" in href_l or "filter.genre" in href_l:
+                genres.append(label)
+            elif "filter.tags.include" in href_l:
                 tags.append(label)
-        return _dedupe_ci(authors), publisher, _dedupe_ci(tags)
+        return _dedupe_ci(authors), publisher, _dedupe_ci(tags), _dedupe_ci(genres)
 
     @staticmethod
     def _extract_series_entries(html_text: str) -> List[Dict[str, Any]]:
@@ -351,7 +354,7 @@ class BookWalkerProvider(BaseMetadataProvider):
             elif "BreadcrumbList" in types:
                 breadcrumb_ld = b
 
-        facet_authors, facet_pub, facet_tags = self._extract_browse_facets(html_text)
+        facet_authors, facet_pub, facet_tags, facet_genres = self._extract_browse_facets(html_text)
         series_url = _extract_parent_series_url(html_text)
 
         title = ""
@@ -431,7 +434,7 @@ class BookWalkerProvider(BaseMetadataProvider):
             language=language,
             description=desc,
             tags=facet_tags,
-            genres=_dedupe_ci(genres),
+            genres=_dedupe_ci(genres + facet_genres),
             published_date=pub_date,
             isbn=isbn,
             confidence=1.0,
@@ -492,7 +495,7 @@ class BookWalkerProvider(BaseMetadataProvider):
         expanded_desc = _extract_rsc_expanded_description(html_text, raw_meta_desc)
         desc = _combine_descriptions(short_desc, expanded_desc)
 
-        facet_authors, facet_pub, tags = self._extract_browse_facets(html_text)
+        facet_authors, facet_pub, tags, facet_genres = self._extract_browse_facets(html_text)
         authors = _dedupe_ci(ld_authors + facet_authors)
         publisher = facet_pub or ld_publisher
 
@@ -513,7 +516,7 @@ class BookWalkerProvider(BaseMetadataProvider):
             language="en",
             description=desc,
             tags=tags,
-            genres=_dedupe_ci(ld_genres),
+            genres=_dedupe_ci(ld_genres + facet_genres),
             confidence=1.0,
             match_type="series",
             extra={"volume_urls": volume_urls, "entries": entries},
@@ -583,8 +586,7 @@ class BookWalkerProvider(BaseMetadataProvider):
                     if ser_cand:
                         vol_cand.series_name = ser_cand.series_name or vol_cand.series_name
                         vol_cand.tags = _dedupe_ci(vol_cand.tags + ser_cand.tags)
-                        if not vol_cand.genres and ser_cand.genres:
-                            vol_cand.genres = list(ser_cand.genres)
+                        vol_cand.genres = _dedupe_ci(vol_cand.genres + ser_cand.genres)
                         if not vol_cand.publisher and ser_cand.publisher:
                             vol_cand.publisher = ser_cand.publisher
                         vol_cand.authors = _dedupe_ci(vol_cand.authors + ser_cand.authors)
@@ -614,8 +616,7 @@ class BookWalkerProvider(BaseMetadataProvider):
                     if v_cand:
                         v_cand.series_name = ser_cand.series_name
                         v_cand.tags = _dedupe_ci(v_cand.tags + ser_cand.tags)
-                        if not v_cand.genres and ser_cand.genres:
-                            v_cand.genres = list(ser_cand.genres)
+                        v_cand.genres = _dedupe_ci(v_cand.genres + ser_cand.genres)
                         if not v_cand.publisher:
                             v_cand.publisher = ser_cand.publisher
                         v_cand.authors = _dedupe_ci(v_cand.authors + ser_cand.authors)

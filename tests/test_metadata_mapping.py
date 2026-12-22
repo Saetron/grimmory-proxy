@@ -1665,3 +1665,244 @@ async def test_mapping_queue_bulk_reapply_and_remove_all(tmp_path, monkeypatch):
             await wdb.execute("DELETE FROM series WHERE id = '960-epub'")
             await wdb.execute("DELETE FROM libraries WHERE id = 96")
             await wdb.commit()
+
+
+@pytest.mark.asyncio
+async def test_bookwalker_series_genres_merge_and_review_br_formatting(tmp_path, monkeypatch):
+    from app.services.metadata_rules import MetadataRuleService
+
+    # 1. BookWalker facet parser separates genres.include / filter.genre from filter.tags.include
+    series_html = """
+    <html><head>
+      <title>Nia Liston | BookWalker</title>
+      <script type="application/ld+json">
+      {"@context":"https://schema.org","@type":"BookSeries","name":"Nia Liston","description":"Series teaser."}
+      </script>
+      <script type="application/ld+json">
+      {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"name":"Light Novels"}]}
+      </script>
+    </head><body>
+      <a href="/browse?genres.include%5B%5D=TAG_1">Comedy</a>
+      <a href="/browse?genres.include%5B%5D=TAG_2">Fantasy</a>
+      <a href="/browse?filter.genre=TAG_3">Action</a>
+      <a href="/browse?filter.tags.include%5B%5D=TAG_9">Female Lead</a>
+      <a href="/volume/23D2B0KW0X50/nia-liston-volume-1" data-track-category="series" data-track-tap="child" aria-label="Volume 1">Vol 1</a>
+    </body></html>
+    """
+    vol_rsc_push = json.dumps("1:" + json.dumps({"children": "Full blurb paragraph 1.\n\nFull blurb paragraph 2."}))
+    vol_html = f"""
+    <html><head>
+      <title>Nia Liston Volume 1 | BookWalker</title>
+      <meta name="description" content="Full blurb paragraph 1. Full blurb paragraph 2." />
+      <script type="application/ld+json">
+      {{"@context":"https://schema.org","@type":["Product","Book"],"name":"Nia Liston Volume 1","description":"Short teaser."}}
+      </script>
+      <script type="application/ld+json">
+      {{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{{"name":"Light Novels"}}]}}
+      </script>
+      <script>self.__next_f.push([1,{vol_rsc_push}])</script>
+    </head><body>
+      <a class="_2TPMVq_listLink" href="/series/30TVF0GJSM1G/nia-liston">Series</a>
+      <a href="/browse?filter.tags.include%5B%5D=TAG_10">Reincarnation</a>
+    </body></html>
+    """
+
+    def bw_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/series/30TVF0GJSM1G"):
+            return httpx.Response(200, text=series_html)
+        if request.url.path.startswith("/volume/23D2B0KW0X50"):
+            return httpx.Response(200, text=vol_html)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(follow_redirects=True, transport=httpx.MockTransport(bw_handler)) as bw_http:
+        bw = BookWalkerProvider(http_client=bw_http, min_request_interval=0.0)
+
+        # Series HTML extracts genres into genres (not tags)
+        ser_cand = bw._parse_series_html(series_html, "https://bookwalker.com/series/30TVF0GJSM1G/nia-liston")
+        assert ser_cand is not None
+        assert set(ser_cand.genres) == {"Light Novel", "Comedy", "Fantasy", "Action"}
+        assert ser_cand.tags == ["Female Lead"]
+
+        # fetch_by_url on volume merges parent series genres even when volume already has Light Novel
+        vol_cand = await bw.fetch_by_url("https://bookwalker.com/volume/23D2B0KW0X50/nia-liston-volume-1")
+        assert vol_cand is not None
+        assert {"Light Novel", "Comedy", "Fantasy", "Action"}.issubset(set(vol_cand.genres))
+        assert set(vol_cand.tags) == {"Reincarnation", "Female Lead"}
+
+        # End-to-end: series modal apply merges series genres into volume + preview/approve show & persist <br/><br/>
+        monkeypatch.setattr(metadata_mapping_service.bookwalker_provider, "_client", bw_http)
+        monkeypatch.setattr(metadata_mapping_service.bookwalker_provider, "_min_interval", 0.0)
+        captured_wb = {}
+
+        async def _mock_update_meta(book_id, metadata, clear_flags=None, replace_mode="REPLACE_WHEN_PROVIDED", token=None):
+            captured_wb[book_id] = metadata
+            return {"ok": True}
+
+        monkeypatch.setattr(grimmory_client, "update_book_metadata", _mock_update_meta)
+
+        await app_db.connect()
+        AuthService.cache_session(_admin_session())
+        admin_headers = {"Authorization": "Bearer tok_mapping_admin"}
+
+        await app_db.upsert_libraries([{"id": 97, "name": "BWGenreLib", "paths": [{"path": "/bwg"}]}])
+        await app_db.upsert_series_batch([{
+            "id": "970-epub",
+            "library_id": 97,
+            "name": "Nia Liston",
+            "slug": "nia-liston",
+            "books_count": 2,
+            "raw_json": json.dumps({"id": "970-epub", "name": "Nia Liston"}),
+        }])
+        await app_db.upsert_books_batch([
+            {
+                "id": 9701,
+                "series_id": "970-epub",
+                "library_id": 97,
+                "name": "Nia Liston Vol 1",
+                "number": 1.0,
+                "raw_json": json.dumps({"id": 9701, "metadata": {"title": "Nia Liston Vol 1", "genres": ["LocalGenre"]}}),
+            },
+            {
+                "id": 9702,
+                "series_id": "970-epub",
+                "library_id": 97,
+                "name": "Nia Liston Vol 2",
+                "number": 2.0,
+                "raw_json": json.dumps({
+                    "id": 9702,
+                    "metadata": {
+                        "title": "Nia Liston Vol 2",
+                        "description": "Existing line 1\n\nExisting line 2",
+                    },
+                }),
+            },
+        ])
+
+        created_qids = []
+        try:
+            q_ser = await app_db.upsert_manual_mapping_item({
+                "target_type": "series",
+                "target_id": "970-epub",
+                "target_name": "Nia Liston",
+                "library_id": 97,
+                "series_name": "Nia Liston",
+                "providers": ["bookwalker"],
+            })
+            created_qids.append(q_ser["id"])
+            await app_db.update_mapping_queue_item(q_ser["id"], {
+                "status": "pending_review",
+                "selected_provider": "bookwalker",
+                "selected_url": "https://bookwalker.com/series/30TVF0GJSM1G/nia-liston",
+                "proposed_metadata": ser_cand.to_dict(),
+                "candidates": [ser_cand.to_dict()],
+            })
+
+            q_book_new = await app_db.upsert_manual_mapping_item({
+                "target_type": "book",
+                "target_id": "9701",
+                "target_name": "Nia Liston Vol 1",
+                "library_id": 97,
+                "series_name": "Nia Liston",
+                "providers": ["bookwalker"],
+            })
+            created_qids.append(q_book_new["id"])
+            await app_db.update_mapping_queue_item(q_book_new["id"], {
+                "status": "pending_review",
+                "selected_provider": "bookwalker",
+                "selected_url": "https://bookwalker.com/volume/23D2B0KW0X50/nia-liston-volume-1",
+                "proposed_metadata": vol_cand.to_dict(),
+                "candidates": [vol_cand.to_dict()],
+            })
+
+            q_book_existing = await app_db.upsert_manual_mapping_item({
+                "target_type": "book",
+                "target_id": "9702",
+                "target_name": "Nia Liston Vol 2",
+                "library_id": 97,
+                "series_name": "Nia Liston",
+                "providers": ["bookwalker"],
+            })
+            created_qids.append(q_book_existing["id"])
+            await app_db.update_mapping_queue_item(q_book_existing["id"], {
+                "status": "pending_review",
+                "selected_provider": "bookwalker",
+                "selected_url": "https://bookwalker.com/volume/23D2B0KW0X50/nia-liston-volume-1",
+                "proposed_metadata": vol_cand.to_dict(),
+                "candidates": [vol_cand.to_dict()],
+            })
+
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                # 2. Preview shows <br/><br/> for new multiline description
+                p1 = await client.get(
+                    f"/admin/api/mapping/queue/{q_book_new['id']}/preview?merge_mode=fill_missing&apply_rules=false",
+                    headers=admin_headers,
+                )
+                assert p1.status_code == 200
+                assert p1.json()["after"]["description"] == "Short teaser.<br/><br/>Full blurb paragraph 1.<br/><br/>Full blurb paragraph 2."
+
+                # 3. Preview also shows <br/><br/> when normalizing an existing multiline description under fill_missing
+                p2 = await client.get(
+                    f"/admin/api/mapping/queue/{q_book_existing['id']}/preview?merge_mode=fill_missing&apply_rules=false",
+                    headers=admin_headers,
+                )
+                assert p2.status_code == 200
+                assert p2.json()["after"]["description"] == "Existing line 1<br/><br/>Existing line 2"
+
+                # 4. Approving book 9701 writes <br/><br/> to both local DB raw_json and Grimmory writeback
+                ap = await client.post(
+                    f"/admin/api/mapping/queue/{q_book_new['id']}/approve",
+                    json={"merge_mode": "fill_missing", "field_modes": {"genres": "merge", "description": "fill_missing"}, "apply_rules": False, "writeback": True},
+                    headers=admin_headers,
+                )
+                assert ap.status_code == 200
+                expected_desc = "Short teaser.<br/><br/>Full blurb paragraph 1.<br/><br/>Full blurb paragraph 2."
+                assert captured_wb[9701]["description"] == expected_desc
+                b9701_row = await app_db.get_active_book_by_id_for_rules(9701)
+                assert json.loads(b9701_row["raw_json"])["metadata"]["description"] == expected_desc
+
+                # 5. Series apply merges series genres into volume even though volume already has Light Novel
+                captured_wb.clear()
+                bw_apply = await client.post(
+                    f"/admin/api/mapping/queue/{q_ser['id']}/bookwalker-series-apply",
+                    json={
+                        "mappings": [{"book_id": 9702, "url": "https://bookwalker.com/volume/23D2B0KW0X50/nia-liston-volume-1"}],
+                        "field_modes": {"genres": "merge", "tags": "merge"},
+                        "apply_rules": False,
+                        "writeback": True,
+                    },
+                    headers=admin_headers,
+                )
+                assert bw_apply.status_code == 200
+                assert {"Light Novel", "Comedy", "Fantasy", "Action"}.issubset(
+                    set(captured_wb[9702]["categories"])
+                )
+                assert captured_wb[9702]["description"] == "Existing line 1<br/><br/>Existing line 2"
+                b9702_row = await app_db.get_active_book_by_id_for_rules(9702)
+                assert json.loads(b9702_row["raw_json"])["metadata"]["description"] == "Existing line 1<br/><br/>Existing line 2"
+
+            # 6. Metadata Rules preview_rules also displays <br/><br/> in sample_diffs after description
+            rule_svc = MetadataRuleService(app_db)
+            rule_preview = await rule_svc.preview_rules(
+                rules_override=[{
+                    "id": 999,
+                    "name": "Remove line",
+                    "source_field": "description",
+                    "match_type": "contains",
+                    "match_pattern": "Existing line 2",
+                    "action": "alias",
+                    "target_value": "Updated line 2",
+                    "enabled": True,
+                }],
+                limit_samples=50,
+            )
+            diff_9702 = next((d for d in rule_preview["sample_diffs"] if d["book_id"] == 9702), None)
+            assert diff_9702 is not None
+            assert diff_9702["after"]["description"] == "Existing line 1<br/><br/>Updated line 2"
+        finally:
+            for qid in created_qids:
+                await app_db.delete_mapping_queue_item(qid)
+            async with app_db.write_db() as wdb:
+                await wdb.execute("DELETE FROM books WHERE id IN (9701, 9702)")
+                await wdb.execute("DELETE FROM series WHERE id = '970-epub'")
+                await wdb.execute("DELETE FROM libraries WHERE id = 97")
+                await wdb.commit()

@@ -43,6 +43,7 @@ from app.services.metadata_rules import (
     build_grimmory_writeback_payload,
     compile_rules,
     evaluate_book_rules,
+    format_description_for_grimmory,
     has_active_taxonomy_normalization,
     merge_writeback_into_upstream,
     rules_need_catalog_authors,
@@ -799,13 +800,26 @@ class MetadataMappingService:
         )
         _apply_extra_writeback_fields(wb_meta, baseline_snap, final_snap)
 
+        preview_after = dict(final_snap)
+        desc_ignored = (
+            (selected_fields is not None and "description" not in set(selected_fields))
+            or (
+                isinstance(field_modes, dict)
+                and str(field_modes.get("description") or "").strip().lower() == "ignore"
+            )
+        )
+        if "description" in wb_meta:
+            preview_after["description"] = wb_meta["description"]
+        elif final_snap.get("description") and not desc_ignored:
+            preview_after["description"] = format_description_for_grimmory(final_snap["description"])
+
         return {
             "queue_id": queue_id,
             "sample_book_id": int(sample_row["id"]),
             "sample_book_name": sample_row.get("name"),
             "affected_books_count": len(books),
             "before": baseline_snap,
-            "after": final_snap,
+            "after": preview_after,
             "matched_rule_ids": matched_rule_ids,
             "writeback_fields": sorted(set(wb_meta.keys()) | set(wb_clear.keys())),
         }
@@ -885,6 +899,15 @@ class MetadataMappingService:
                 baseline_dict, baseline_snap, final_snap, force_fields=desc_force
             )
             _apply_extra_writeback_fields(wb_meta, baseline_snap, final_snap)
+
+            if "description" in wb_meta:
+                meta_obj = final_raw.setdefault("metadata", {})
+                if isinstance(meta_obj, dict):
+                    meta_obj["description"] = wb_meta["description"]
+                    meta_obj.pop("summary", None)
+                    meta_obj.pop("synopsis", None)
+                for top_k in ("description", "summary", "synopsis"):
+                    final_raw.pop(top_k, None)
 
             approved_up = merge_writeback_into_upstream(baseline_dict, wb_meta, wb_clear) if (wb_meta or wb_clear) else baseline_dict
             final_str = json.dumps(final_raw)
@@ -1059,8 +1082,9 @@ class MetadataMappingService:
                                     cand_dict["tags"] = _dedupe_strings(
                                         list(cand_dict.get("tags") or []) + list(series_fallback.get("tags") or [])
                                     )
-                                if not cand_dict.get("genres") and series_fallback.get("genres"):
-                                    cand_dict["genres"] = list(series_fallback["genres"])
+                                cand_dict["genres"] = _dedupe_strings(
+                                    list(cand_dict.get("genres") or []) + list(series_fallback.get("genres") or [])
+                                )
                             fetched_cache[entry_url] = cand_dict
                         else:
                             fetch_errors.append(f"Book {bid}: no data returned for '{entry_url}'")
@@ -1125,6 +1149,16 @@ class MetadataMappingService:
                 baseline_dict, baseline_snap, final_snap, force_fields=desc_force
             )
             _apply_extra_writeback_fields(wb_meta, baseline_snap, final_snap)
+
+            if "description" in wb_meta:
+                meta_obj = final_raw.setdefault("metadata", {})
+                if isinstance(meta_obj, dict):
+                    meta_obj["description"] = wb_meta["description"]
+                    meta_obj.pop("summary", None)
+                    meta_obj.pop("synopsis", None)
+                for top_k in ("description", "summary", "synopsis"):
+                    final_raw.pop(top_k, None)
+
             approved_up = merge_writeback_into_upstream(baseline_dict, wb_meta, wb_clear) if (wb_meta or wb_clear) else baseline_dict
 
             updated_by_id[bid] = final_raw

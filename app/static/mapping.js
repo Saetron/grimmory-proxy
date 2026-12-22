@@ -18,6 +18,19 @@
     error: "Error",
   };
   const LIST_FIELDS = new Set(["authors", "tags", "genres", "moods"]);
+  const DEFAULT_FIELD_MODES = {
+    authors: "fill_missing",
+    publisher: "fill_missing",
+    language: "fill_missing",
+    description: "fill_missing",
+    tags: "merge",
+    genres: "merge",
+    moods: "merge",
+    age_rating: "fill_missing",
+    content_rating: "fill_missing",
+    published_date: "fill_missing",
+    isbn: "fill_missing",
+  };
   const DIFF_FIELDS = [
     { key: "authors", label: "Authors" },
     { key: "genres", label: "Genres" },
@@ -236,7 +249,7 @@
     );
   }
 
-  function formatFieldValue(val) {
+  function formatFieldValue(val, fieldKey = "") {
     if (val === null || val === undefined || val === "") return "—";
     if (Array.isArray(val)) {
       if (!val.length) return "—";
@@ -250,7 +263,8 @@
         .join(", ");
     }
     const s = String(val);
-    return s.length > 380 ? `${s.slice(0, 380)}…` : s;
+    const maxLen = fieldKey === "description" ? 2000 : 380;
+    return s.length > maxLen ? `${s.slice(0, maxLen)}…` : s;
   }
 
   function valuesEqual(a, b) {
@@ -453,18 +467,37 @@
         tdField.style.borderTop = "1px solid var(--color-border)";
         tdField.style.verticalAlign = "top";
 
-        const tdBefore = el("td", null, formatFieldValue(beforeVal));
+        const tdBefore = el("td");
         tdBefore.style.padding = "0.5rem 0.65rem";
         tdBefore.style.color = "var(--color-text-muted)";
         tdBefore.style.borderTop = "1px solid var(--color-border)";
         tdBefore.style.verticalAlign = "top";
 
-        const tdAfter = el("td", null, formatFieldValue(afterVal));
+        const tdAfter = el("td");
         tdAfter.style.padding = "0.5rem 0.65rem";
         tdAfter.style.color = changed ? "var(--color-text-strong)" : "var(--color-text-secondary)";
         tdAfter.style.fontWeight = changed ? "600" : "400";
         tdAfter.style.borderTop = "1px solid var(--color-border)";
         tdAfter.style.verticalAlign = "top";
+
+        if (key === "description") {
+          const beforeWrap = el("div", null, formatFieldValue(beforeVal, key));
+          beforeWrap.style.whiteSpace = "pre-wrap";
+          beforeWrap.style.wordBreak = "break-word";
+          beforeWrap.style.maxHeight = "220px";
+          beforeWrap.style.overflowY = "auto";
+          tdBefore.appendChild(beforeWrap);
+
+          const afterWrap = el("div", null, formatFieldValue(afterVal, key));
+          afterWrap.style.whiteSpace = "pre-wrap";
+          afterWrap.style.wordBreak = "break-word";
+          afterWrap.style.maxHeight = "220px";
+          afterWrap.style.overflowY = "auto";
+          tdAfter.appendChild(afterWrap);
+        } else {
+          tdBefore.textContent = formatFieldValue(beforeVal, key);
+          tdAfter.textContent = formatFieldValue(afterVal, key);
+        }
 
         tr.append(tdField, tdBefore, tdAfter);
         tbody.appendChild(tr);
@@ -757,8 +790,8 @@
 
     const applyRules = Boolean(document.getElementById("insp-apply-rules")?.checked ?? state.preferences?.mapping_apply_rules ?? true);
     const fieldModes = state.mode === "manual"
-      ? (state.preferences?.mapping_field_modes || {})
-      : getInspectorFieldModes();
+      ? { ...DEFAULT_FIELD_MODES, ...(state.preferences?.mapping_field_modes || {}) }
+      : { ...DEFAULT_FIELD_MODES, ...getInspectorFieldModes() };
 
     setBwModalStatus("Fetching individual volume/chapter pages and applying metadata...", false);
     try {
