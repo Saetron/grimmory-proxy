@@ -10,6 +10,7 @@ import httpx
 from app.services.metadata_providers.base import (
     BaseMetadataProvider,
     MetadataCandidate,
+    clean_isbn as _clean_isbn,
     clean_search_title,
     compute_title_similarity,
     strip_html_text,
@@ -123,13 +124,6 @@ _NOISE_SUBJECT_SUBSTRINGS = (
 )
 
 
-def _clean_isbn(raw: str) -> str:
-    cleaned = "".join(ch for ch in str(raw or "") if ch.isdigit() or ch in ("x", "X")).upper()
-    if _PURE_ISBN_RE.match(cleaned):
-        return cleaned
-    return ""
-
-
 def _pick_best_isbn(raw_list: Any) -> str:
     if not isinstance(raw_list, list):
         return _clean_isbn(str(raw_list or ""))
@@ -225,11 +219,6 @@ class OpenLibraryProvider(BaseMetadataProvider):
         self._min_interval = min_request_interval
         self._last_req_ts = 0.0
         self._rate_lock: Optional[asyncio.Lock] = None
-
-    def _get_rate_lock(self) -> asyncio.Lock:
-        if self._rate_lock is None:
-            self._rate_lock = asyncio.Lock()
-        return self._rate_lock
 
     def _ensure_client(self) -> httpx.AsyncClient:
         if self._client is None:

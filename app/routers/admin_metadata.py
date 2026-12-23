@@ -11,7 +11,9 @@ from app.routers.admin_webui import require_admin_session, templates
 from app.services.auth import AuthService
 from app.services.metadata_rules import (
     MetadataRuleService,
+    export_portable_rules,
     find_taxonomy_duplicates,
+    save_rules_file,
     sort_rules_by_strategy,
     validate_rule_payload,
 )
@@ -239,6 +241,10 @@ def get_admin_metadata_router(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         rule = await db.create_metadata_rule(cleaned)
+        try:
+            await save_rules_file(db)
+        except Exception as exc:
+            logger.warning(f"Failed to auto-save metadata_rules.json after create: {exc}")
         logger.info(f"Admin '{user.username}' created metadata rule #{rule['id']} ({rule['action']})")
         return {"rule": rule}
 
@@ -246,16 +252,10 @@ def get_admin_metadata_router(
     async def export_metadata_rules(request: Request) -> Dict[str, Any]:
         await require_admin_session(request)
         rules = await db.get_metadata_rules(enabled_only=False)
-        portable_keys = (
-            "name", "enabled", "source_field", "match_type", "match_pattern",
-            "conditions", "action", "target_field", "target_value", "age_rating",
-            "content_rating", "age_rating_mode", "library_id", "stop_on_match",
-        )
-        exported = [{k: r.get(k) for k in portable_keys} for r in rules]
         return {
             "version": settings.app_version,
             "exported_at": datetime.now(timezone.utc).isoformat(),
-            "rules": exported,
+            "rules": export_portable_rules(rules),
         }
 
     @router.post("/admin/api/metadata/rules/import")
@@ -274,6 +274,10 @@ def get_admin_metadata_router(
                 raise HTTPException(status_code=400, detail=f"Rule {idx + 1}: {exc}") from exc
 
         all_rules = await db.replace_or_append_metadata_rules(validated_rules, mode=payload.mode)
+        try:
+            await save_rules_file(db)
+        except Exception as exc:
+            logger.warning(f"Failed to auto-save metadata_rules.json after import: {exc}")
         logger.info(
             f"Admin '{user.username}' imported {len(validated_rules)} metadata rule(s) (mode={payload.mode})"
         )
@@ -292,6 +296,10 @@ def get_admin_metadata_router(
         rules = await db.get_metadata_rules(enabled_only=False)
         sorted_rules = sort_rules_by_strategy(rules, strategy=payload.strategy)
         updated_rules = await db.reorder_metadata_rules([int(r["id"]) for r in sorted_rules])
+        try:
+            await save_rules_file(db)
+        except Exception as exc:
+            logger.warning(f"Failed to auto-save metadata_rules.json after auto-sort: {exc}")
         logger.info(f"Admin '{user.username}' auto-sorted metadata rules (strategy={payload.strategy})")
         return {
             "strategy": payload.strategy,
@@ -319,6 +327,10 @@ def get_admin_metadata_router(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         updated = await db.update_metadata_rule(rule_id, cleaned)
+        try:
+            await save_rules_file(db)
+        except Exception as exc:
+            logger.warning(f"Failed to auto-save metadata_rules.json after update: {exc}")
         logger.info(f"Admin '{user.username}' updated metadata rule #{rule_id}")
         return {"rule": updated}
 
@@ -328,6 +340,10 @@ def get_admin_metadata_router(
         deleted = await db.delete_metadata_rule(rule_id)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Rule {rule_id} not found")
+        try:
+            await save_rules_file(db)
+        except Exception as exc:
+            logger.warning(f"Failed to auto-save metadata_rules.json after delete: {exc}")
         logger.info(f"Admin '{user.username}' deleted metadata rule #{rule_id}")
         return {"success": True, "deleted_id": rule_id}
 
@@ -338,6 +354,10 @@ def get_admin_metadata_router(
     ) -> Dict[str, Any]:
         user = await require_admin_session(request)
         rules = await db.reorder_metadata_rules(payload.rule_ids)
+        try:
+            await save_rules_file(db)
+        except Exception as exc:
+            logger.warning(f"Failed to auto-save metadata_rules.json after reorder: {exc}")
         logger.info(f"Admin '{user.username}' reordered metadata rules: {payload.rule_ids}")
         return {"rules": rules}
 

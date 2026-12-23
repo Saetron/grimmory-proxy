@@ -23,6 +23,7 @@ CONFIG_FIELDS: List[str] = [
     "sqlite_cache_size",
     "sqlite_mmap_size",
     "sqlite_wal_autocheckpoint",
+    "memory_gc_interval_minutes",
     "port",
     "host",
     "cache_ttl",
@@ -38,6 +39,16 @@ CONFIG_FIELDS: List[str] = [
     "image_cache_type",
     "image_cache_memory_max_items",
     "image_cache_disk_dir",
+    "image_prefetch_pages",
+    "notifications_enabled",
+    "notification_webhook_url",
+    "notification_discord_webhook_url",
+    "notification_ntfy_url",
+    "notification_pushover_token",
+    "notification_pushover_user",
+    "notify_on_new_releases",
+    "notify_on_sync_error",
+    "notify_on_page_calc_error",
     "metadata_rules_enabled",
     "metadata_rules_writeback_enabled",
     "metadata_rules_interval_minutes",
@@ -56,6 +67,7 @@ CONFIG_FIELDS: List[str] = [
     "mapping_writeback_enabled",
     "mapping_apply_rules",
     "mapping_field_modes",
+    "mappings_backup_interval_minutes",
 ]
 
 VALID_FIELD_MODES = ("merge", "fill_missing", "overwrite", "ignore")
@@ -202,8 +214,12 @@ def _cast_setting_value(field_name: str, value: Any, current_val: Any) -> Any:
                 "metadata_rules_interval_minutes",
                 "mangabaka_update_interval_hours",
                 "bookwalker_update_interval_hours",
+                "memory_gc_interval_minutes",
+                "mappings_backup_interval_minutes",
             ):
                 return max(0, parsed_int)
+            if field_name == "image_prefetch_pages":
+                return max(0, min(5, parsed_int))
             return parsed_int
         except (ValueError, TypeError):
             return current_val
@@ -214,7 +230,14 @@ def _cast_setting_value(field_name: str, value: Any, current_val: Any) -> Any:
             return current_val
     if isinstance(current_val, str):
         val_str = str(value)
-        if field_name in ("grimmory_url", "grimmory_public_url", "koakuma_url"):
+        if field_name in (
+            "grimmory_url",
+            "grimmory_public_url",
+            "koakuma_url",
+            "notification_webhook_url",
+            "notification_discord_webhook_url",
+            "notification_ntfy_url",
+        ):
             val_str = val_str.rstrip("/")
         return val_str
     return value
@@ -371,6 +394,10 @@ class Settings(BaseSettings):
         default_factory=lambda: dict(DEFAULT_MAPPING_FIELD_MODES),
         description="Per-field mapping merge policy ('merge', 'fill_missing', 'overwrite', or 'ignore')",
     )
+    mappings_backup_interval_minutes: int = Field(
+        default=60,
+        description="Interval in minutes between periodic automatic exports of metadata mappings to metadata_mappings.json (0 to disable)",
+    )
 
     # Storage and paths
     database_path: str = Field(
@@ -392,6 +419,10 @@ class Settings(BaseSettings):
     sqlite_wal_autocheckpoint: int = Field(
         default=1000,
         description="SQLite WAL autocheckpoint page threshold (default: 1000 pages)",
+    )
+    memory_gc_interval_minutes: int = Field(
+        default=15,
+        description="Interval in minutes between periodic garbage collection, stale cache pruning, and heap trimming cycles (0 to disable)",
     )
 
     # Server configuration
@@ -464,10 +495,76 @@ class Settings(BaseSettings):
         default="/app/data/page_cache",
         description="Disk directory for cached compressed pages when image_cache_type='disk'",
     )
+    image_prefetch_pages: int = Field(
+        default=2,
+        description="Number of upcoming comic/book pages to prefetch into MemoryPageCache in background (0-5, 0 to disable)",
+    )
+    notifications_enabled: bool = Field(
+        default=False,
+        description="Enable outgoing notifications via Webhook, Discord, ntfy, or Pushover",
+    )
+    notification_webhook_url: str = Field(
+        default="",
+        description="Generic JSON webhook URL for release and error notifications",
+    )
+    notification_discord_webhook_url: str = Field(
+        default="",
+        description="Discord webhook URL for release and error notifications",
+    )
+    notification_ntfy_url: str = Field(
+        default="",
+        description="ntfy topic URL (e.g. https://ntfy.sh/my-topic) for notifications",
+    )
+    notification_pushover_token: str = Field(
+        default="",
+        description="Pushover application API token",
+    )
+    notification_pushover_user: str = Field(
+        default="",
+        description="Pushover user or group key",
+    )
+    notify_on_new_releases: bool = Field(
+        default=True,
+        description="Notify when BOOK☆WALKER updates reveal new missing volumes/chapters",
+    )
+    notify_on_sync_error: bool = Field(
+        default=True,
+        description="Notify when a catalog metadata sync fails",
+    )
+    notify_on_page_calc_error: bool = Field(
+        default=False,
+        description="Notify when a page calculation job completes with errors",
+    )
     config_path: str = Field(
         default="",
         description="Path to persistent config.json file (defaults to data/config.json or alongside database_path)",
     )
+    rules_path: str = Field(
+        default="",
+        description="Path to persistent metadata_rules.json file (defaults alongside config.json)",
+    )
+    mappings_path: str = Field(
+        default="",
+        description="Path to persistent metadata_mappings.json snapshot file (defaults alongside config.json)",
+    )
+
+    def resolve_rules_path(self) -> Path:
+        """Resolve the active metadata_rules.json path."""
+        if self.rules_path:
+            return Path(self.rules_path)
+        env_path = os.environ.get("RULES_PATH", "").strip()
+        if env_path:
+            return Path(env_path)
+        return self.resolve_config_path().parent / "metadata_rules.json"
+
+    def resolve_mappings_path(self) -> Path:
+        """Resolve the active metadata_mappings.json path."""
+        if self.mappings_path:
+            return Path(self.mappings_path)
+        env_path = os.environ.get("MAPPINGS_PATH", "").strip()
+        if env_path:
+            return Path(env_path)
+        return self.resolve_config_path().parent / "metadata_mappings.json"
 
     def resolve_config_path(self) -> Path:
         """Resolve the active config.json path."""
@@ -552,7 +649,7 @@ class Settings(BaseSettings):
         if updates:
             for k, v in updates.items():
                 if k in CONFIG_FIELDS:
-                    if k in ("sync_password", "koakuma_api_key", "google_books_api_key") and (v is None or v == ""):
+                    if k in ("sync_password", "koakuma_api_key", "google_books_api_key", "notification_pushover_token") and (v is None or v == ""):
                         continue  # Keep existing secret if blank
                     curr_val = getattr(self, k, None)
                     casted = _cast_setting_value(k, v, curr_val)

@@ -137,6 +137,12 @@
           <input type="number" id="image_cache_memory_max_items" name="image_cache_memory_max_items" class="form-control" value="{{ settings.image_cache_memory_max_items }}" min="10" max="1000">
           <span style="font-size: 0.75rem; color: var(--color-text-muted);">Max compressed pages retained in RAM (~30-50 MB RAM for 150 pages).</span>
         </div>
+
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="image_prefetch_pages">Prefetch Next Pages</label>
+          <input type="number" id="image_prefetch_pages" name="image_prefetch_pages" class="form-control" value="{{ settings.image_prefetch_pages }}" min="0" max="5">
+          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Pre-loads upcoming pages into RAM cache in the background for instant page turns (0 to disable).</span>
+        </div>
       </div>
     </div>
 
@@ -252,6 +258,7 @@
       </div>
 
       <div style="margin-top: 0.85rem; display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+        <span class="chip-pill">Auto-saved: <code>{{ rules_path }}</code></span>
         <span id="settings-meta-schedule-info" class="chip-pill">
           {% if settings.metadata_rules_interval_minutes and settings.metadata_rules_interval_minutes > 0 %}
             Periodic schedule: Every {{ settings.metadata_rules_interval_minutes }} min{% if metadata_job_status and metadata_job_status.next_run_at %} (next: {{ metadata_job_status.next_run_at[:19].replace('T', ' ') }} UTC){% endif %}
@@ -480,6 +487,12 @@
         </div>
 
         <div class="form-group" style="margin-bottom: 0;">
+          <label for="memory_gc_interval_minutes">Memory GC Interval (Minutes)</label>
+          <input type="number" id="memory_gc_interval_minutes" name="memory_gc_interval_minutes" class="form-control" value="{{ settings.memory_gc_interval_minutes }}" min="0">
+          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Runs periodic WAL checkpoint, idle cache pruning, GC, and heap trimming (0 to disable).</span>
+        </div>
+
+        <div class="form-group" style="margin-bottom: 0;">
           <label for="log_level">Log Verbosity</label>
           <select id="log_level" name="log_level" class="form-control">
             <option value="debug" {% if settings.log_level == 'debug' %}selected{% endif %}>DEBUG (Detailed troubleshooting logs)</option>
@@ -504,6 +517,110 @@
           </select>
           <span style="font-size: 0.75rem; color: var(--color-text-muted);">Set to True when running proxy behind an HTTPS reverse proxy.</span>
         </div>
+      </div>
+    </div>
+
+    <!-- Section: Notifications -->
+    <div id="notifications-settings" class="panel-card" style="margin-bottom: 1.5rem;">
+      <div class="panel-header">
+        <div class="panel-title">
+          <span>Notifications (Webhook / Discord / ntfy / Pushover)</span>
+        </div>
+        <button type="button" id="btn-test-notifications" class="btn btn-secondary btn-sm">Send Test Notification</button>
+      </div>
+      <div id="test-notification-result" style="display: none; margin-bottom: 0.9rem; font-size: 0.82rem; padding: 0.55rem 0.75rem; border-radius: 6px;"></div>
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem;">
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="notifications_enabled">Enable Notifications</label>
+          <select id="notifications_enabled" name="notifications_enabled" class="form-control">
+            <option value="false" {% if not settings.notifications_enabled %}selected{% endif %}>Disabled</option>
+            <option value="true" {% if settings.notifications_enabled %}selected{% endif %}>Enabled</option>
+          </select>
+        </div>
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="notify_on_new_releases">Notify on New BOOK☆WALKER Releases</label>
+          <select id="notify_on_new_releases" name="notify_on_new_releases" class="form-control">
+            <option value="true" {% if settings.notify_on_new_releases %}selected{% endif %}>Enabled</option>
+            <option value="false" {% if not settings.notify_on_new_releases %}selected{% endif %}>Disabled</option>
+          </select>
+        </div>
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="notify_on_sync_error">Notify on Sync Errors</label>
+          <select id="notify_on_sync_error" name="notify_on_sync_error" class="form-control">
+            <option value="true" {% if settings.notify_on_sync_error %}selected{% endif %}>Enabled</option>
+            <option value="false" {% if not settings.notify_on_sync_error %}selected{% endif %}>Disabled</option>
+          </select>
+        </div>
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="notify_on_page_calc_error">Notify on Page Calc Errors</label>
+          <select id="notify_on_page_calc_error" name="notify_on_page_calc_error" class="form-control">
+            <option value="false" {% if not settings.notify_on_page_calc_error %}selected{% endif %}>Disabled</option>
+            <option value="true" {% if settings.notify_on_page_calc_error %}selected{% endif %}>Enabled</option>
+          </select>
+        </div>
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="notification_webhook_url">Generic Webhook URL</label>
+          <input type="text" id="notification_webhook_url" name="notification_webhook_url" class="form-control" value="{{ settings.notification_webhook_url }}" placeholder="https://example.com/webhook">
+        </div>
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="notification_discord_webhook_url">Discord Webhook URL</label>
+          <input type="text" id="notification_discord_webhook_url" name="notification_discord_webhook_url" class="form-control" value="{{ settings.notification_discord_webhook_url }}" placeholder="https://discord.com/api/webhooks/...">
+        </div>
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="notification_ntfy_url">ntfy Topic URL</label>
+          <input type="text" id="notification_ntfy_url" name="notification_ntfy_url" class="form-control" value="{{ settings.notification_ntfy_url }}" placeholder="https://ntfy.sh/my-topic">
+        </div>
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="notification_pushover_user">Pushover User Key</label>
+          <input type="text" id="notification_pushover_user" name="notification_pushover_user" class="form-control" value="{{ settings.notification_pushover_user }}" placeholder="Optional">
+        </div>
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="notification_pushover_token">Pushover API Token</label>
+          <input type="password" id="notification_pushover_token" name="notification_pushover_token" class="form-control" value="" placeholder="{% if settings.notification_pushover_token %}•••••••• (leave blank to keep){% else %}Optional{% endif %}">
+        </div>
+      </div>
+    </div>
+
+    <!-- Section: Backup & Restore -->
+    <div id="backup-restore-settings" class="panel-card" style="margin-bottom: 1.5rem;">
+      <div class="panel-header">
+        <div class="panel-title">
+          <span>Full Backup &amp; Restore</span>
+        </div>
+      </div>
+      <p style="color: var(--color-text-muted); font-size: 0.8rem; margin-bottom: 0.85rem;">
+        Export or restore settings, metadata rules, mapping queue items, and saved per-book provider mappings as a single JSON snapshot.
+      </p>
+      <div style="margin-bottom: 0.9rem; padding: 0.75rem; border: 1px solid var(--color-border); border-radius: 8px; display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: flex-end; justify-content: space-between;">
+        <div class="form-group" style="margin-bottom: 0; min-width: 220px;">
+          <label for="mappings_backup_interval_minutes" style="font-size: 0.78rem;">Auto-Save Mappings Interval (Minutes)</label>
+          <input type="number" id="mappings_backup_interval_minutes" name="mappings_backup_interval_minutes" class="form-control" value="{{ settings.mappings_backup_interval_minutes }}" min="0">
+          <span style="font-size: 0.72rem; color: var(--color-text-muted);">Periodic snapshot to <code>{{ mappings_path }}</code> (0 to disable).</span>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 0.4rem; align-items: flex-end;">
+          {% set mbs = mappings_backup_status or {} %}
+          <span id="mappings-backup-status-pill" class="chip-pill">
+            {% if mbs.get('exists') %}
+              Saved: {{ mbs.get('mapping_queue_count', 0) }} queue · {{ mbs.get('book_provider_mappings_count', 0) }} books{% if mbs.get('updated_at') %} ({{ mbs.get('updated_at')[:19].replace('T', ' ') }} UTC){% endif %}
+            {% else %}
+              No mappings snapshot saved yet
+            {% endif %}
+          </span>
+          <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+            <button type="button" id="btn-mappings-save-now" class="btn btn-secondary btn-sm">Save Mappings Now</button>
+            <button type="button" id="btn-mappings-restore-file" class="btn btn-ghost btn-sm">Restore Mappings File</button>
+          </div>
+        </div>
+      </div>
+      <div id="backup-status-msg" style="display: none; margin-bottom: 0.85rem; font-size: 0.82rem; padding: 0.55rem 0.75rem; border-radius: 6px;"></div>
+      <div style="display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center;">
+        <button type="button" id="btn-backup-export" class="btn btn-secondary btn-sm">Download Backup JSON</button>
+        <select id="backup-import-mode" class="form-control" style="width: auto; min-width: 140px;">
+          <option value="merge">Merge / Append</option>
+          <option value="replace">Replace Existing</option>
+        </select>
+        <input type="file" id="backup-import-file" accept=".json,application/json" style="font-size: 0.8rem;">
+        <button type="button" id="btn-backup-import" class="btn btn-ghost btn-sm">Restore Backup</button>
       </div>
     </div>
 
@@ -647,7 +764,7 @@ async function saveSettings() {
   const payload = {};
 
   for (const [key, val] of formData.entries()) {
-    if ((key === "sync_password" || key === "koakuma_api_key" || key === "google_books_api_key") && val.trim() === "") {
+    if ((key === "sync_password" || key === "koakuma_api_key" || key === "google_books_api_key" || key === "notification_pushover_token") && val.trim() === "") {
       continue;
     }
     payload[key] = val;
@@ -790,5 +907,212 @@ async function testGrimmoryConnection() {
     }
   }
 }
+
+document.addEventListener("DOMContentLoaded", () => {
+  const testNotifBtn = document.getElementById("btn-test-notifications");
+  if (testNotifBtn) {
+    testNotifBtn.addEventListener("click", async () => {
+      const box = document.getElementById("test-notification-result");
+      testNotifBtn.disabled = true;
+      try {
+        const res = await fetch("/admin/api/notifications/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            notification_webhook_url: document.getElementById("notification_webhook_url")?.value || "",
+            notification_discord_webhook_url: document.getElementById("notification_discord_webhook_url")?.value || "",
+            notification_ntfy_url: document.getElementById("notification_ntfy_url")?.value || "",
+            notification_pushover_token: document.getElementById("notification_pushover_token")?.value || "",
+            notification_pushover_user: document.getElementById("notification_pushover_user")?.value || "",
+          }),
+        });
+        const data = await res.json();
+        if (box) {
+          box.style.display = "block";
+          const ok = (data.sent || 0) > 0;
+          box.style.background = ok ? "var(--color-success-bg)" : "var(--color-danger-bg)";
+          box.style.border = ok ? "1px solid var(--color-success-border)" : "1px solid var(--color-danger-border)";
+          box.style.color = ok ? "#4ade80" : "#f87171";
+          box.textContent = ok
+            ? `Sent test notification to ${data.sent} channel(s).`
+            : (data.reason || "No notification channels succeeded. Check URLs/tokens.");
+        }
+      } catch (err) {
+        if (box) {
+          box.style.display = "block";
+          box.style.background = "var(--color-danger-bg)";
+          box.style.border = "1px solid var(--color-danger-border)";
+          box.style.color = "#f87171";
+          box.textContent = `Notification test failed: ${err.message}`;
+        }
+      } finally {
+        testNotifBtn.disabled = false;
+      }
+    });
+  }
+
+  const saveMapNowBtn = document.getElementById("btn-mappings-save-now");
+  const restoreMapFileBtn = document.getElementById("btn-mappings-restore-file");
+  const updateMappingsPill = (st) => {
+    const pill = document.getElementById("mappings-backup-status-pill");
+    if (!pill || !st) return;
+    if (st.exists) {
+      const ts = st.updated_at ? ` (${st.updated_at.slice(0, 19).replace("T", " ")} UTC)` : "";
+      pill.textContent = `Saved: ${st.mapping_queue_count ?? 0} queue · ${st.book_provider_mappings_count ?? 0} books${ts}`;
+    } else {
+      pill.textContent = "No mappings snapshot saved yet";
+    }
+  };
+  if (saveMapNowBtn) {
+    saveMapNowBtn.addEventListener("click", async () => {
+      const box = document.getElementById("backup-status-msg");
+      saveMapNowBtn.disabled = true;
+      try {
+        const res = await fetch("/admin/api/backup/mappings/save", { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Save failed");
+        updateMappingsPill(data.status);
+        if (box) {
+          box.style.display = "block";
+          box.style.background = "var(--color-success-bg)";
+          box.style.border = "1px solid var(--color-success-border)";
+          box.style.color = "#4ade80";
+          box.textContent = data.message || "Mappings snapshot saved.";
+        }
+      } catch (err) {
+        if (box) {
+          box.style.display = "block";
+          box.style.background = "var(--color-danger-bg)";
+          box.style.border = "1px solid var(--color-danger-border)";
+          box.style.color = "#f87171";
+          box.textContent = `Failed to save mappings: ${err.message}`;
+        }
+      } finally {
+        saveMapNowBtn.disabled = false;
+      }
+    });
+  }
+  if (restoreMapFileBtn) {
+    restoreMapFileBtn.addEventListener("click", async () => {
+      const box = document.getElementById("backup-status-msg");
+      const modeSel = document.getElementById("backup-import-mode");
+      restoreMapFileBtn.disabled = true;
+      try {
+        const res = await fetch("/admin/api/backup/mappings/restore", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: modeSel?.value || "merge" }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Restore failed");
+        updateMappingsPill(data.status);
+        if (box) {
+          box.style.display = "block";
+          box.style.background = "var(--color-success-bg)";
+          box.style.border = "1px solid var(--color-success-border)";
+          box.style.color = "#4ade80";
+          box.textContent = data.message || "Mappings restored from file.";
+        }
+      } catch (err) {
+        if (box) {
+          box.style.display = "block";
+          box.style.background = "var(--color-danger-bg)";
+          box.style.border = "1px solid var(--color-danger-border)";
+          box.style.color = "#f87171";
+          box.textContent = `Failed to restore mappings: ${err.message}`;
+        }
+      } finally {
+        restoreMapFileBtn.disabled = false;
+      }
+    });
+  }
+
+  const exportBtn = document.getElementById("btn-backup-export");
+  if (exportBtn) {
+    exportBtn.addEventListener("click", async () => {
+      const box = document.getElementById("backup-status-msg");
+      exportBtn.disabled = true;
+      try {
+        const res = await fetch("/admin/api/backup/export");
+        const data = await res.json();
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `grimmory-proxy-backup-${new Date().toISOString().slice(0, 10)}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        if (box) {
+          box.style.display = "block";
+          box.style.background = "var(--color-success-bg)";
+          box.style.border = "1px solid var(--color-success-border)";
+          box.style.color = "#4ade80";
+          box.textContent = "Backup JSON downloaded.";
+        }
+      } catch (err) {
+        if (box) {
+          box.style.display = "block";
+          box.style.background = "var(--color-danger-bg)";
+          box.style.border = "1px solid var(--color-danger-border)";
+          box.style.color = "#f87171";
+          box.textContent = `Backup export failed: ${err.message}`;
+        }
+      } finally {
+        exportBtn.disabled = false;
+      }
+    });
+  }
+
+  const importBtn = document.getElementById("btn-backup-import");
+  if (importBtn) {
+    importBtn.addEventListener("click", async () => {
+      const box = document.getElementById("backup-status-msg");
+      const fileInput = document.getElementById("backup-import-file");
+      const modeSel = document.getElementById("backup-import-mode");
+      const file = fileInput?.files?.[0];
+      if (!file) {
+        if (box) {
+          box.style.display = "block";
+          box.style.background = "var(--color-danger-bg)";
+          box.style.border = "1px solid var(--color-danger-border)";
+          box.style.color = "#f87171";
+          box.textContent = "Choose a backup JSON file first.";
+        }
+        return;
+      }
+      importBtn.disabled = true;
+      try {
+        const parsed = JSON.parse(await file.text());
+        parsed.mode = modeSel?.value || "merge";
+        const res = await fetch("/admin/api/backup/import", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(parsed),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Restore failed");
+        if (box) {
+          box.style.display = "block";
+          box.style.background = "var(--color-success-bg)";
+          box.style.border = "1px solid var(--color-success-border)";
+          box.style.color = "#4ade80";
+          box.textContent = data.message || "Backup restored.";
+        }
+      } catch (err) {
+        if (box) {
+          box.style.display = "block";
+          box.style.background = "var(--color-danger-bg)";
+          box.style.border = "1px solid var(--color-danger-border)";
+          box.style.color = "#f87171";
+          box.textContent = `Backup restore failed: ${err.message}`;
+        }
+      } finally {
+        importBtn.disabled = false;
+      }
+    });
+  }
+});
 </script>
 {% endblock %}

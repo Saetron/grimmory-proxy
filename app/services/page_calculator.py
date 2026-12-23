@@ -536,6 +536,12 @@ class PageCalculator:
                     status=final_status,
                 )
             self.log(f"Page calculation job finished with status '{final_status}': {self.status.updated_books}/{total_books} updated, {self.status.error_count} errors, {self.status.removed_books} removed")
+            if final_status == "completed" and self.status.error_count > 0:
+                try:
+                    from app.services.notifications import notification_service
+                    await notification_service.notify_page_calc_errors(self.status.error_count, total_books)
+                except Exception:
+                    pass
         except asyncio.CancelledError:
             self.log(f"Page calculation job {job_id} was cancelled", level="warning")
             self.status.status = "stopped"

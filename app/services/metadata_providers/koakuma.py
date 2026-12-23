@@ -112,14 +112,14 @@ class KoakumaProvider(BaseMetadataProvider):
         raw = self._api_key if self._api_key is not None else settings.koakuma_api_key
         return str(raw or "").strip()
 
-    def _get_rate_lock(self) -> asyncio.Lock:
-        if self._rate_lock is None:
-            self._rate_lock = asyncio.Lock()
-        return self._rate_lock
-
     def _get_search_lock(self) -> asyncio.Lock:
-        if self._search_lock is None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if self._search_lock is None or getattr(self, "_search_lock_loop", None) is not loop:
             self._search_lock = asyncio.Lock()
+            self._search_lock_loop = loop
         return self._search_lock
 
     def _ensure_client(self) -> httpx.AsyncClient:

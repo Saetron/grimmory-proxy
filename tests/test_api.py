@@ -3615,7 +3615,13 @@ async def test_webpub_manifests_positions_resources_and_series_zip(monkeypatch):
     async def fake_download_bytes(book_id, token=None):
         return epub_bytes if book_id == 9901 else b"%PDF-1.4 sample"
 
+    async def fake_download_stream(book_id, token=None):
+        from httpx import Response as HttpxResponse
+        data = await fake_download_bytes(book_id, token=token)
+        return HttpxResponse(200, content=data)
+
     monkeypatch.setattr(grimmory_client, "download_book_bytes", fake_download_bytes)
+    monkeypatch.setattr(grimmory_client, "download_book_stream", fake_download_stream)
 
     user = UserSession(
         user_id=99,

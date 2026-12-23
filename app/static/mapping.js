@@ -1937,6 +1937,7 @@
       row.selected_url = qItem.selected_url || null;
       row.confidence = qItem.confidence;
       row.error_message = qItem.error_message;
+      row.mapped_via_series = false;
       if (input && qItem.selected_url) input.value = qItem.selected_url;
 
       renderManualRowStatus(row, statusWrap);
@@ -2277,8 +2278,11 @@
     actions.style.flexWrap = "wrap";
 
     if (row.queue_id) {
-      const reviewBtn = el("button", "btn btn-secondary btn-sm", "Review");
+      const reviewBtn = el("button", "btn btn-secondary btn-sm", row.mapped_via_series ? "Review Series" : "Review");
       reviewBtn.type = "button";
+      if (row.mapped_via_series) {
+        reviewBtn.title = "Open parent series mapping in the Approval Queue";
+      }
       reviewBtn.addEventListener("click", () => openItemInReviewQueue(row));
       actions.appendChild(reviewBtn);
     }
@@ -2383,7 +2387,6 @@
         if (row.language) pillRow.appendChild(el("span", "chip-pill", row.language));
         pillRow.appendChild(el("span", "chip-pill", `${row.genres_count || 0} genres`));
         pillRow.appendChild(el("span", "chip-pill", `${row.tags_count || 0} tags`));
-        if (row.language) pillRow.appendChild(el("span", "chip-pill", row.language));
         if (row.publisher) pillRow.appendChild(el("span", "chip-pill", row.publisher));
         if (!row.has_description) pillRow.appendChild(el("span", "chip-pill chip-pill-danger", "No desc"));
         metaLines.appendChild(pillRow);

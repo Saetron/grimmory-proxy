@@ -341,3 +341,18 @@ def resolve_effective_library_ids(user: UserSession, requested_lib_ids: List[int
         return user.assigned_library_ids
 
     return requested_lib_ids if requested_lib_ids else None
+
+
+def has_library_access(user: UserSession, library_id: Optional[int]) -> bool:
+    """Returns True if the user may access items belonging to `library_id`."""
+    if user.is_admin or not user.assigned_library_ids or library_id is None:
+        return True
+    return library_id in user.assigned_library_ids
+
+
+def require_library_access(user: UserSession, library_id: Optional[int], detail: str = "Not found") -> None:
+    """Raises HTTP 404 when a restricted user tries to access an item outside assigned libraries."""
+    if not has_library_access(user, library_id):
+        from fastapi import HTTPException
+
+        raise HTTPException(status_code=404, detail=detail)

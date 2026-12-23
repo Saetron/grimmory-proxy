@@ -174,12 +174,12 @@ def get_collections_router(db: Database) -> APIRouter:
             if not series_list:
                 return build_pageable([], page, size, 0, unpaged=is_unpaged)
 
+            fav_counts = await db.count_books_by_series_for_book_ids(fav_book_ids)
             series_dtos: List[SeriesDto] = []
             for s in series_list:
-                fav_count = await db.count_books_in_series(s["id"], book_ids=fav_book_ids)
                 dto = KomgaMapper.to_series_dto(s)
                 dto.id = f"fav-{user.user_id}-{s['id']}"
-                dto.booksCount = fav_count
+                dto.booksCount = fav_counts.get(s["id"], 0)
                 series_dtos.append(dto)
 
             total = len(series_dtos)

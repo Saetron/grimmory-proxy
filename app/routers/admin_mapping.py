@@ -506,6 +506,11 @@ def get_admin_mapping_router(
         size: int = Query(default=50, ge=1, le=200),
     ) -> Dict[str, Any]:
         await require_admin_session(request)
+        if target_type == "book":
+            try:
+                await mapping_service.backfill_bookwalker_book_mappings()
+            except Exception as bf_err:
+                logger.debug(f"BookWalker book mapping backfill skipped: {bf_err}")
         items, total = await db.get_catalog_for_manual_match(
             target_type=target_type,
             library_id=library_id,

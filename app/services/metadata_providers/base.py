@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+import asyncio
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 import html
@@ -16,6 +17,15 @@ _NON_ALNUM_RE = re.compile(r"[^\w\s]", flags=re.UNICODE)
 _WHITESPACE_RE = re.compile(r"\s+")
 _TAG_STRIP_RE = re.compile(r"<[^>]+>")
 _BR_TAG_RE = re.compile(r"(?i)<\s*(?:br\s*/?|/p\s*|p\s*)>")
+_PURE_ISBN_RE = re.compile(r"^[0-9]{9}[0-9Xx]$|^(?:978|979)[0-9]{10}$")
+
+
+def clean_isbn(raw: Any) -> str:
+    """Extracts and validates an ISBN-10 or ISBN-13 string; returns empty string if invalid."""
+    cleaned = "".join(ch for ch in str(raw or "") if ch.isdigit() or ch in ("x", "X")).upper()
+    if _PURE_ISBN_RE.match(cleaned):
+        return cleaned
+    return ""
 
 
 def strip_html_text(text: str) -> str:
@@ -179,6 +189,18 @@ class BaseMetadataProvider(ABC):
 
     name: str = ""
     label: str = ""
+
+    def _get_rate_lock(self) -> asyncio.Lock:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        lock = getattr(self, "_rate_lock", None)
+        if lock is None or getattr(self, "_rate_lock_loop", None) is not loop:
+            lock = asyncio.Lock()
+            self._rate_lock = lock
+            self._rate_lock_loop = loop
+        return lock
 
     @abstractmethod
     def supports_url(self, url: str) -> bool:

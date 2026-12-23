@@ -9,7 +9,7 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import httpx
@@ -394,6 +394,11 @@ class BookWalkerDumpManager:
                         artifact.unlink()
                 except OSError:
                     pass
+            try:
+                from app.services.memory import release_memory
+                release_memory(clear_caches=False)
+            except Exception:
+                pass
 
     @staticmethod
     def _extract_and_index_sqlite(
@@ -405,6 +410,8 @@ class BookWalkerDumpManager:
 
         conn = sqlite3.connect(str(out_sqlite_path))
         try:
+            conn.execute("PRAGMA cache_size = -2000")
+            conn.execute("PRAGMA mmap_size = 0")
             index_statements = (
                 "CREATE INDEX IF NOT EXISTS idx_bw_series_title_nocase ON series(title COLLATE NOCASE)",
                 "CREATE INDEX IF NOT EXISTS idx_bw_series_display_title_nocase ON series(display_title COLLATE NOCASE)",
@@ -440,6 +447,10 @@ class BookWalkerDumpManager:
             products_count = int(p_row[0]) if p_row and p_row[0] else 0
             return dump_date, series_count, products_count
         finally:
+            try:
+                conn.execute("PRAGMA shrink_memory")
+            except sqlite3.Error:
+                pass
             conn.close()
 
     def start_download(self, force: bool = False) -> Dict[str, Any]:
@@ -492,11 +503,6 @@ class BookWalkerProvider(BaseMetadataProvider):
         conn.execute("PRAGMA cache_size = -2000")
         conn.execute("PRAGMA mmap_size = 0")
         return conn
-
-    def _get_lock(self) -> asyncio.Lock:
-        if self._rate_lock is None:
-            self._rate_lock = asyncio.Lock()
-        return self._rate_lock
 
     def _ensure_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -556,7 +562,7 @@ class BookWalkerProvider(BaseMetadataProvider):
         else:
             path_part = raw if raw.startswith("/") else f"/{raw}"
             target = f"{BOOKWALKER_BASE_URL}{path_part}"
-        async with self._get_lock():
+        async with self._get_rate_lock():
             elapsed = time.monotonic() - self._last_req_ts
             if elapsed < self._min_interval:
                 await asyncio.sleep(self._min_interval - elapsed)
@@ -1162,6 +1168,52 @@ class BookWalkerProvider(BaseMetadataProvider):
             match_type="series",
             extra=extra,
         )
+
+    def get_local_series_entries_batch(self, codes: Iterable[str]) -> Dict[str, List[Dict[str, Any]]]:
+        """Batch-load volume/chapter entries for BookWalker series codes from the local SQLite dump."""
+        if not self.dump_manager.is_available():
+            return {}
+        clean_codes: List[str] = []
+        seen = set()
+        for raw in codes:
+            c = str(raw or "").strip().upper().removeprefix("CNT_")
+            if c and c not in seen:
+                seen.add(c)
+                clean_codes.append(c)
+        if not clean_codes:
+            return {}
+
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        conn = self._connect_ro()
+        try:
+            full_ids = [f"CNT_{c}" for c in clean_codes]
+            for i in range(0, len(full_ids), 500):
+                chunk = full_ids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"""
+                    SELECT series_id, content_id, level, display_title, title, display_order, on_sale_at
+                    FROM products
+                    WHERE series_id IN ({placeholders}) AND product_type != 2 AND COALESCE(add_on, 0) = 0
+                    ORDER BY series_id ASC, level ASC, display_order ASC
+                    """,
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    code_key = str(row["series_id"] or "").removeprefix("CNT_").upper()
+                    grouped.setdefault(code_key, []).append(self._product_entry_dict(row, conn=None))
+        finally:
+            conn.close()
+
+        for entry_list in grouped.values():
+            entry_list.sort(
+                key=lambda e: (
+                    0 if e["kind"] == "volume" else 1,
+                    e["number"] if e["number"] is not None else 999999.0,
+                    e["label"].lower(),
+                )
+            )
+        return grouped
 
     def _fetch_series_entries_local_sync(self, code: str) -> Optional[Dict[str, Any]]:
         conn = self._connect_ro()

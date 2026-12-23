@@ -20,7 +20,11 @@ from app.models.internal import UserSession
 from app.models.komga import BookDto, PageDto, PageableDto, build_pageable
 from app.services.auth import AuthService
 from app.services.cache import memory_cache, thumbnail_cache
-from app.services.filter_utils import extract_filter_params, resolve_effective_library_ids
+from app.services.filter_utils import (
+    extract_filter_params,
+    require_library_access,
+    resolve_effective_library_ids,
+)
 from app.services.image_compressor import image_compressor
 from app.services.koreader_utils import (
     build_grimmory_progress_request,
@@ -31,6 +35,40 @@ from app.services.page_calculator import PageCalculator
 from app.services.reading_sessions import reading_session_tracker
 
 logger = logging.getLogger("grimmory_proxy.komga_books")
+
+_page_progress_locks: Dict[tuple, asyncio.Lock] = {}
+
+
+def prune_page_progress_locks() -> int:
+    removed = 0
+    for key, lock in list(_page_progress_locks.items()):
+        if not lock.locked():
+            _page_progress_locks.pop(key, None)
+            removed += 1
+    return removed
+
+
+def _make_page_thumbnail(raw_bytes: bytes) -> bytes:
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        img.thumbnail((300, 400))
+        out = io.BytesIO()
+        img.convert("RGB").save(out, format="JPEG", quality=80)
+        return out.getvalue()
+
+
+_EPUB_CACHE_MAX_BYTES = 25 * 1024 * 1024
+_EPUB_CACHE_TTL_SECONDS = 60
+
+
+async def _get_epub_bytes(book_id: int, token: Optional[str]) -> bytes:
+    cache_key = f"epub_raw:{book_id}"
+    cached = await memory_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    raw_bytes = await grimmory_client.download_book_bytes(book_id, token=token)
+    if raw_bytes and len(raw_bytes) <= _EPUB_CACHE_MAX_BYTES:
+        await memory_cache.set(cache_key, raw_bytes, custom_ttl=_EPUB_CACHE_TTL_SECONDS)
+    return raw_bytes
 
 
 def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter:
@@ -310,8 +348,7 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
         if not record:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
 
-        if not user.is_admin and user.assigned_library_ids and record["library_id"] not in user.assigned_library_ids:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
+        require_library_access(user, record.get("library_id"), detail="Book not found")
 
         return KomgaMapper.to_book_dto(record)
 
@@ -323,8 +360,7 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
         record = await db.get_book_by_id(book_id, user_id=user.user_id if user else None)
         if not record:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
-        if not user.is_admin and user.assigned_library_ids and record["library_id"] not in user.assigned_library_ids:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
+        require_library_access(user, record.get("library_id"), detail="Book not found")
         return []
 
     @router.get("/api/v1/books/{book_id}/previous", response_model=BookDto)
@@ -335,15 +371,13 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
         curr = await db.get_book_by_id(book_id)
         if not curr:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
-        if not user.is_admin and user.assigned_library_ids and curr["library_id"] not in user.assigned_library_ids:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
+        require_library_access(user, curr.get("library_id"), detail="Book not found")
 
         prev_book = await db.get_adjacent_book(book_id, direction="previous", user_id=user.user_id if user else None)
         if not prev_book:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No previous book found")
 
-        if not user.is_admin and user.assigned_library_ids and prev_book["library_id"] not in user.assigned_library_ids:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No previous book found")
+        require_library_access(user, prev_book.get("library_id"), detail="No previous book found")
 
         return KomgaMapper.to_book_dto(prev_book)
 
@@ -355,15 +389,13 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
         curr = await db.get_book_by_id(book_id)
         if not curr:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
-        if not user.is_admin and user.assigned_library_ids and curr["library_id"] not in user.assigned_library_ids:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
+        require_library_access(user, curr.get("library_id"), detail="Book not found")
 
         next_book = await db.get_adjacent_book(book_id, direction="next", user_id=user.user_id if user else None)
         if not next_book:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No next book found")
 
-        if not user.is_admin and user.assigned_library_ids and next_book["library_id"] not in user.assigned_library_ids:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No next book found")
+        require_library_access(user, next_book.get("library_id"), detail="No next book found")
 
         return KomgaMapper.to_book_dto(next_book)
 
@@ -372,6 +404,10 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
         book_id: int,
         user: UserSession = Depends(AuthService.require_user),
     ) -> Response:
+        record = await db.get_book_by_id(book_id)
+        if record:
+            require_library_access(user, record.get("library_id"), detail="Book not found")
+
         cached = thumbnail_cache.get_thumbnail("book", str(book_id))
         if cached:
             return Response(content=cached, media_type="image/jpeg")
@@ -391,6 +427,7 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
         record = await db.get_book_by_id(book_id)
         if not record:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
+        require_library_access(user, record.get("library_id"), detail="Book not found")
 
         # Check cached page details in DB
         pages = await db.get_book_pages(book_id)
@@ -438,10 +475,10 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
         await db.upsert_book_pages(book_id, [p.model_dump() for p in page_dtos])
         return page_dtos
 
-    _page_progress_locks: Dict[tuple, asyncio.Lock] = {}
-
     async def _record_page_read_progress(user_session: UserSession, b_id: int, p_num: int) -> None:
         lock_key = (user_session.user_id, b_id)
+        if len(_page_progress_locks) > 256:
+            prune_page_progress_locks()
         lock = _page_progress_locks.setdefault(lock_key, asyncio.Lock())
         try:
             async with lock:
@@ -505,6 +542,30 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
             schedule_koreader_progress_sync(record, b_id, p_num, page_count, perc, eff_token)
         except Exception as e:
             logger.debug(f"Error recording page progress for book {b_id}: {e}")
+        finally:
+            if _page_progress_locks.get(lock_key) is lock and not lock.locked():
+                _page_progress_locks.pop(lock_key, None)
+
+    async def _maybe_schedule_prefetch(
+        book_id: int,
+        page_number: int,
+        token: Optional[str],
+        convert: Optional[str],
+    ) -> None:
+        if int(settings.image_prefetch_pages or 0) <= 0 or settings.image_cache_type.lower() != "memory":
+            return
+        try:
+            rec = await db.get_book_by_id(book_id)
+            p_count = int((rec.get("page_count") if rec else 0) or 0)
+        except Exception:
+            p_count = 0
+        image_compressor.schedule_prefetch(
+            book_id=book_id,
+            current_page=page_number,
+            page_count=p_count,
+            token=token,
+            convert=convert,
+        )
 
     async def _serve_book_page(
         book_id: int,
@@ -513,8 +574,19 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
         convert: Optional[str] = None,
         raw: bool = False,
     ) -> Response:
+        if user and not user.is_admin and user.assigned_library_ids:
+            record = await db.get_book_by_id(book_id)
+            if record:
+                require_library_access(user, record.get("library_id"), detail="Book not found")
+
         if page_number > 0 and user:
             asyncio.create_task(_record_page_read_progress(user, book_id, page_number))
+
+        if not raw:
+            cached = image_compressor.get_cached_page(book_id, page_number, convert=convert)
+            if cached is not None:
+                await _maybe_schedule_prefetch(book_id, page_number, user.token if user else None, convert)
+                return Response(content=cached[0], media_type=cached[1])
 
         img_bytes = await grimmory_client.stream_page_image(book_id, page_number, token=user.token)
         if not img_bytes:
@@ -542,6 +614,7 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
             raw_bytes=img_bytes,
             convert=convert,
         )
+        await _maybe_schedule_prefetch(book_id, page_number, user.token if user else None, convert)
 
         return Response(content=img_bytes, media_type=content_type)
 
@@ -568,6 +641,11 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
         page_number: int,
         user: UserSession = Depends(AuthService.require_user),
     ) -> Response:
+        if not user.is_admin and user.assigned_library_ids:
+            record = await db.get_book_by_id(book_id)
+            if record:
+                require_library_access(user, record.get("library_id"), detail="Book not found")
+
         cached = thumbnail_cache.get_thumbnail("page", f"{book_id}_{page_number}")
         if cached:
             return Response(content=cached, media_type="image/jpeg")
@@ -582,13 +660,9 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Page thumbnail not found")
 
         try:
-            with Image.open(io.BytesIO(img_bytes)) as img:
-                img.thumbnail((300, 400))
-                out = io.BytesIO()
-                img.convert("RGB").save(out, format="JPEG", quality=80)
-                thumb_bytes = out.getvalue()
-                thumbnail_cache.save_thumbnail("page", f"{book_id}_{page_number}", thumb_bytes)
-                return Response(content=thumb_bytes, media_type="image/jpeg")
+            thumb_bytes = await asyncio.to_thread(_make_page_thumbnail, img_bytes)
+            thumbnail_cache.save_thumbnail("page", f"{book_id}_{page_number}", thumb_bytes)
+            return Response(content=thumb_bytes, media_type="image/jpeg")
         except Exception as e:
             logger.warning(f"Error generating thumbnail for page {page_number} of book {book_id}: {e}")
             thumbnail_cache.save_thumbnail("page", f"{book_id}_{page_number}", img_bytes)
@@ -603,8 +677,7 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
         if not record:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
 
-        if not user.is_admin and user.assigned_library_ids and record["library_id"] not in user.assigned_library_ids:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
+        require_library_access(user, record.get("library_id"), detail="Book not found")
 
         try:
             resp = await grimmory_client.download_book_stream(book_id, token=user.token)
@@ -618,8 +691,16 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
         media_type = resp.headers.get("Content-Type", "application/octet-stream")
         content_disposition = resp.headers.get("Content-Disposition", f'attachment; filename="{record.get("name", "book")}.epub"')
 
+        async def _stream_and_close():
+            try:
+                async for chunk in resp.aiter_bytes():
+                    yield chunk
+            finally:
+                if hasattr(resp, "aclose"):
+                    await resp.aclose()
+
         return StreamingResponse(
-            resp.aiter_bytes(),
+            _stream_and_close(),
             media_type=media_type,
             headers={"Content-Disposition": content_disposition},
         )
@@ -634,6 +715,7 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
         record = await db.get_book_by_id(book_id)
         if not record:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
+        require_library_access(user, record.get("library_id"), detail="Book not found")
 
         book_dto = KomgaMapper.to_book_dto(record)
         pages = await get_book_pages(book_id, user)
@@ -649,8 +731,7 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
         record = await db.get_book_by_id(book_id)
         if not record:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
-        if not user.is_admin and user.assigned_library_ids and record["library_id"] not in user.assigned_library_ids:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
+        require_library_access(user, record.get("library_id"), detail="Book not found")
 
         book_dto = KomgaMapper.to_book_dto(record)
         pages = await get_book_pages(book_id, user)
@@ -666,8 +747,7 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
         record = await db.get_book_by_id(book_id)
         if not record:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
-        if not user.is_admin and user.assigned_library_ids and record["library_id"] not in user.assigned_library_ids:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
+        require_library_access(user, record.get("library_id"), detail="Book not found")
 
         book_dto = KomgaMapper.to_book_dto(record)
         base_url = str(request.base_url).rstrip("/")
@@ -676,7 +756,7 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
 
         if book_dto.media.mediaType == "application/epub+zip":
             try:
-                raw_bytes = await grimmory_client.download_book_bytes(book_id, token=user.token)
+                raw_bytes = await _get_epub_bytes(book_id, user.token)
                 if raw_bytes:
                     with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
                         container_xml = zf.read("META-INF/container.xml")
@@ -739,8 +819,7 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
         record = await db.get_book_by_id(book_id)
         if not record:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
-        if not user.is_admin and user.assigned_library_ids and record["library_id"] not in user.assigned_library_ids:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
+        require_library_access(user, record.get("library_id"), detail="Book not found")
 
         book_dto = KomgaMapper.to_book_dto(record)
         pages = await get_book_pages(book_id, user)
@@ -756,14 +835,13 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
         record = await db.get_book_by_id(book_id)
         if not record:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
-        if not user.is_admin and user.assigned_library_ids and record["library_id"] not in user.assigned_library_ids:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
+        require_library_access(user, record.get("library_id"), detail="Book not found")
 
         clean_res = posixpath.normpath(resource.lstrip("/"))
         if clean_res.startswith(".."):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid resource path")
 
-        raw_bytes = await grimmory_client.download_book_bytes(book_id, token=user.token)
+        raw_bytes = await _get_epub_bytes(book_id, user.token)
         if not raw_bytes:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book archive not found")
 

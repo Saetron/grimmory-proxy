@@ -10,6 +10,7 @@ import httpx
 from app.services.metadata_providers.base import (
     BaseMetadataProvider,
     MetadataCandidate,
+    clean_isbn as _clean_isbn,
     clean_search_title,
     compute_title_similarity,
     strip_html_text,
@@ -33,13 +34,6 @@ _MP_SOURCE_TYPE_MAP = {
     1: "Light Novel",
     2: "Artbook",
 }
-
-
-def _clean_isbn(raw: Any) -> str:
-    cleaned = "".join(ch for ch in str(raw or "") if ch.isdigit() or ch in ("x", "X")).upper()
-    if len(cleaned) in (10, 13):
-        return cleaned
-    return ""
 
 
 def _parse_mp_date(obj: Dict[str, Any]) -> str:
@@ -205,11 +199,6 @@ class MangaPassionProvider(BaseMetadataProvider):
         self._min_interval = min_request_interval
         self._last_req_ts = 0.0
         self._rate_lock: Optional[asyncio.Lock] = None
-
-    def _get_rate_lock(self) -> asyncio.Lock:
-        if self._rate_lock is None:
-            self._rate_lock = asyncio.Lock()
-        return self._rate_lock
 
     def _ensure_client(self) -> httpx.AsyncClient:
         if self._client is None:

@@ -2,8 +2,10 @@ import asyncio
 import copy
 import json
 import logging
+import os
 import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Tuple
 
 from app.config import (
@@ -15,6 +17,7 @@ from app.config import (
     settings,
 )
 from app.database import Database
+from app.services.memory import release_memory
 from app.services.mapper import (
     VALID_CONTENT_RATINGS,
     extract_age_rating,
@@ -345,6 +348,10 @@ class MetadataMappingService:
         self._apply_queue: List[Dict[str, Any]] = []
         self._apply_task: Optional[asyncio.Task] = None
         self._db_update_schedule_event = asyncio.Event()
+        self._mappings_backup_event = asyncio.Event()
+        self._bw_backfill_lock = asyncio.Lock()
+        self._bw_backfill_db_sig: Optional[Tuple[str, int, int]] = None
+        self._bw_backfill_checked: Dict[str, str] = {}
         self.worker_status: Dict[str, Any] = {
             "is_running": False,
             "current_item": "-",
@@ -465,6 +472,7 @@ class MetadataMappingService:
                 self.apply_status["current_label"] = None
                 self.apply_status["current_queue_id"] = None
                 self.apply_status["queued_count"] = len(self._apply_queue)
+                release_memory(clear_caches=False)
 
         self._apply_task = asyncio.create_task(_apply_worker_loop())
 
@@ -534,6 +542,52 @@ class MetadataMappingService:
 
     def notify_db_schedule_changed(self) -> None:
         self._db_update_schedule_event.set()
+
+    def notify_mappings_backup_schedule_changed(self) -> None:
+        self._mappings_backup_event.set()
+
+    async def start_mappings_backup_loop(self) -> None:
+        """Periodically exports metadata mappings to metadata_mappings.json."""
+        while True:
+            try:
+                self._mappings_backup_event.clear()
+                interval_minutes = max(0, int(settings.mappings_backup_interval_minutes or 0))
+                if interval_minutes <= 0:
+                    try:
+                        await asyncio.wait_for(self._mappings_backup_event.wait(), timeout=60.0)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+
+                try:
+                    await asyncio.wait_for(
+                        self._mappings_backup_event.wait(),
+                        timeout=interval_minutes * 60.0,
+                    )
+                    continue
+                except asyncio.TimeoutError:
+                    pass
+
+                if max(0, int(settings.mappings_backup_interval_minutes or 0)) <= 0:
+                    continue
+
+                existing = await self.db.export_mapping_backup()
+                has_rows = bool(existing["mapping_queue"] or existing["book_provider_mappings"])
+                target = settings.resolve_mappings_path()
+                if has_rows or target.exists():
+                    info = await save_mappings_file(self.db, target)
+                    logger.info(
+                        f"Periodic mappings backup saved to {info['path']} "
+                        f"({info['mapping_queue']} queue item(s), {info['book_provider_mappings']} book mapping(s))"
+                    )
+                else:
+                    logger.debug("Periodic mappings backup skipped (no mappings in database yet)")
+            except asyncio.CancelledError:
+                logger.info("Periodic mappings backup loop cancelled")
+                break
+            except Exception as exc:
+                logger.warning(f"Periodic mappings backup failed: {exc}")
+                await asyncio.sleep(60)
 
     @staticmethod
     def _compute_next_check_info(
@@ -625,9 +679,22 @@ class MetadataMappingService:
                         await mgr.download_and_install(force=False)
                         if name == "BOOK☆WALKER":
                             try:
+                                before_keys = await self.db.get_active_missing_book_keys()
                                 await self.refresh_all_missing_books()
+                                after_keys = await self.db.get_active_missing_book_keys()
+                                new_keys = list(after_keys - before_keys)
+                                if new_keys:
+                                    new_items = await self.db.get_missing_books_by_keys(new_keys)
+                                    if new_items:
+                                        from app.services.notifications import notification_service
+                                        await notification_service.notify_new_missing_releases(new_items)
                             except Exception as miss_err:
                                 logger.debug(f"Post-update missing books refresh skipped: {miss_err}")
+                        try:
+                            await self.db.checkpoint("PASSIVE")
+                        except Exception:
+                            pass
+                        release_memory(clear_caches=False)
                     except Exception as exc:
                         logger.warning(f"Scheduled {name} local DB update check failed: {exc}")
                         await asyncio.sleep(60)
@@ -1066,6 +1133,7 @@ class MetadataMappingService:
                 self.worker_status["is_running"] = False
                 self.worker_status["current_item"] = "Stopped" if self._stop_requested else "Idle"
                 self._log("Metadata mapping fetch worker finished.")
+                release_memory(clear_caches=False)
 
         self._worker_task = asyncio.create_task(_worker_loop())
         return {"status": "started", **self.get_worker_status()}
@@ -1351,10 +1419,28 @@ class MetadataMappingService:
             },
         )
         if (
+            item.get("target_type") == "book"
+            and item.get("selected_provider") == "bookwalker"
+            and item.get("selected_url")
+        ):
+            try:
+                norm_book_url = str(item["selected_url"]).strip().split("?")[0].rstrip("/")
+                info = self.bookwalker_provider.parse_url_info(norm_book_url)
+                if info and info[0] in ("volume", "chapter"):
+                    await self.db.upsert_book_provider_mappings(
+                        [(int(item["target_id"]), "bookwalker", norm_book_url)]
+                    )
+            except Exception as map_err:
+                logger.debug(f"Could not persist book mapping for book {item['target_id']}: {map_err}")
+        if (
             item.get("target_type") == "series"
             and item.get("selected_provider") == "bookwalker"
             and "/series/" in str(item.get("selected_url") or "").lower()
         ):
+            try:
+                await self.backfill_bookwalker_book_mappings(series_ids=[str(item["target_id"])])
+            except Exception as bf_err:
+                logger.debug(f"Could not backfill BookWalker book mappings for series {item['target_id']}: {bf_err}")
             try:
                 await self.refresh_missing_books_for_series(
                     series_id=str(item["target_id"]),
@@ -1374,6 +1460,143 @@ class MetadataMappingService:
             "matched_rule_ids": all_matched_rule_ids,
         }
 
+    @staticmethod
+    def _match_book_to_bw_entry(
+        book_name: str,
+        book_number: Any,
+        entries: List[Dict[str, Any]],
+        single_book_in_series: bool = False,
+    ) -> str:
+        if not entries:
+            return ""
+        vol_entries = [e for e in entries if e.get("kind") == "volume"]
+        ch_entries = [e for e in entries if e.get("kind") == "chapter"]
+        b_num = extract_volume_number(book_name, book_number)
+        prefers_chapter = bool(re.search(r"(?i)\b(?:ch(?:apter)?\.?)\s*\d+|#\s*\d+", book_name))
+        preferred_pool = (
+            ch_entries
+            if (prefers_chapter and ch_entries) or (not vol_entries and ch_entries)
+            else vol_entries or ch_entries
+        )
+        if b_num is not None:
+            for entry in preferred_pool:
+                e_num = entry.get("number")
+                if e_num is not None and abs(float(e_num) - float(b_num)) < 0.01:
+                    return str(entry.get("url") or "")
+        best_sim = 0.0
+        best_url = ""
+        for entry in preferred_pool:
+            sim = compute_title_similarity(book_name, [entry.get("label") or ""])
+            if sim > best_sim:
+                best_sim = sim
+                if sim >= 0.55:
+                    best_url = str(entry.get("url") or "")
+        if best_url:
+            return best_url
+        if (
+            single_book_in_series
+            and len(preferred_pool) == 1
+            and (b_num is None or abs(float(b_num) - 1.0) < 0.01)
+        ):
+            return str(preferred_pool[0].get("url") or "")
+        return ""
+
+    async def backfill_bookwalker_book_mappings(
+        self,
+        series_ids: Optional[Iterable[str]] = None,
+    ) -> int:
+        """
+        Populate `book_provider_mappings` for applied BookWalker series that have no saved
+        per-book rows yet, using only local data (BookWalker SQLite dump and stored
+        `proposed_metadata.extra.entries`). Never performs live HTTP calls.
+        """
+        db_sig: Optional[Tuple[str, int, int]] = None
+        if self.bookwalker_manager.is_available():
+            try:
+                p = self.bookwalker_manager.resolve_db_path()
+                st = p.stat()
+                db_sig = (str(p), int(st.st_mtime_ns), int(st.st_size))
+            except OSError:
+                db_sig = None
+
+        explicit_sids = list(series_ids) if series_ids is not None else None
+
+        async with self._bw_backfill_lock:
+            if db_sig != self._bw_backfill_db_sig:
+                self._bw_backfill_checked.clear()
+                self._bw_backfill_db_sig = db_sig
+
+            candidates = await self.db.get_bookwalker_series_needing_book_backfill(explicit_sids)
+            if not candidates:
+                return 0
+
+            pending: List[Tuple[Dict[str, Any], str]] = []
+            codes: List[str] = []
+            for row in candidates:
+                sid = str(row["series_id"])
+                upd = str(row.get("updated_at") or "")
+                if explicit_sids is None and self._bw_backfill_checked.get(sid) == upd:
+                    continue
+                info = self.bookwalker_provider.parse_url_info(str(row.get("selected_url") or ""))
+                code = info[1].upper() if info and info[0] == "series" else ""
+                pending.append((row, code))
+                if code:
+                    codes.append(code)
+
+            if not pending:
+                return 0
+
+            local_entries_by_code: Dict[str, List[Dict[str, Any]]] = {}
+            if codes and self.bookwalker_manager.is_available():
+                local_entries_by_code = await asyncio.to_thread(
+                    self.bookwalker_provider.get_local_series_entries_batch,
+                    codes,
+                )
+
+            books_by_sid = await self.db.get_active_books_for_series_ids(
+                [str(row["series_id"]) for row, _ in pending]
+            )
+
+            rows_to_upsert: List[Tuple[int, str, str]] = []
+            for row, code in pending:
+                sid = str(row["series_id"])
+                upd = str(row.get("updated_at") or "")
+                entries = local_entries_by_code.get(code) if code else None
+                if not entries:
+                    pm_raw = row.get("proposed_metadata_json")
+                    if pm_raw:
+                        try:
+                            pm = json.loads(pm_raw) if isinstance(pm_raw, str) else pm_raw
+                            if isinstance(pm, dict):
+                                extra = pm.get("extra")
+                                if isinstance(extra, dict) and isinstance(extra.get("entries"), list):
+                                    entries = extra["entries"]
+                        except Exception:
+                            entries = None
+
+                if entries:
+                    s_books = books_by_sid.get(sid) or []
+                    is_single = len(s_books) == 1
+                    for b in s_books:
+                        matched_url = self._match_book_to_bw_entry(
+                            str(b.get("name") or ""),
+                            b.get("number"),
+                            entries,
+                            single_book_in_series=is_single,
+                        )
+                        if not matched_url:
+                            continue
+                        norm_url = matched_url.strip().split("?")[0].rstrip("/")
+                        info = self.bookwalker_provider.parse_url_info(norm_url)
+                        if info and info[0] in ("volume", "chapter"):
+                            rows_to_upsert.append((int(b["id"]), "bookwalker", norm_url))
+
+                self._bw_backfill_checked[sid] = upd
+
+            if rows_to_upsert:
+                await self.db.upsert_book_provider_mappings(rows_to_upsert)
+            return len(rows_to_upsert)
+
     async def get_bookwalker_series_mapping_plan(self, queue_id: int) -> Optional[Dict[str, Any]]:
         item = await self.db.get_mapping_queue_item(queue_id)
         if not item:
@@ -1389,35 +1612,34 @@ class MetadataMappingService:
         bw_data = await self.bookwalker_provider.fetch_series_entries(series_url)
         entries = bw_data.get("entries") or []
 
-        vol_entries = [e for e in entries if e.get("kind") == "volume"]
-        ch_entries = [e for e in entries if e.get("kind") == "chapter"]
+        saved_map = await self.db.get_book_provider_mappings_for_series(str(item["target_id"]), "bookwalker")
+        entry_url_by_norm: Dict[str, str] = {}
+        for entry in entries:
+            e_url = str(entry.get("url") or "").strip()
+            if e_url:
+                entry_url_by_norm[e_url.split("?")[0].rstrip("/").lower()] = e_url
 
         book_plans: List[Dict[str, Any]] = []
+        is_single = len(books) == 1
         for b in books:
+            bid = int(b["id"])
             b_name = str(b.get("name") or "")
             b_num = extract_volume_number(b_name, b.get("number"))
-            prefers_chapter = bool(re.search(r"(?i)\b(?:ch(?:apter)?\.?)\s*\d+|#\s*\d+", b_name))
-            preferred_pool = (
-                ch_entries if (prefers_chapter and ch_entries) or (not vol_entries and ch_entries) else vol_entries or ch_entries
-            )
+            saved_url = saved_map.get(bid)
             suggested_url = ""
-            if b_num is not None:
-                for entry in preferred_pool:
-                    e_num = entry.get("number")
-                    if e_num is not None and abs(float(e_num) - float(b_num)) < 0.01:
-                        suggested_url = entry["url"]
-                        break
-            if not suggested_url and entries:
-                best_sim = 0.0
-                for entry in preferred_pool:
-                    sim = compute_title_similarity(b_name, [entry.get("label") or ""])
-                    if sim > best_sim:
-                        best_sim = sim
-                        if sim >= 0.55:
-                            suggested_url = entry["url"]
+            if saved_url:
+                norm_saved = saved_url.strip().split("?")[0].rstrip("/").lower()
+                suggested_url = entry_url_by_norm.get(norm_saved, "")
+            if not suggested_url:
+                suggested_url = self._match_book_to_bw_entry(
+                    b_name,
+                    b.get("number"),
+                    entries,
+                    single_book_in_series=is_single,
+                )
 
             book_plans.append({
-                "book_id": int(b["id"]),
+                "book_id": bid,
                 "name": b_name,
                 "number": b.get("number"),
                 "extracted_number": b_num,
@@ -1611,12 +1833,25 @@ class MetadataMappingService:
         series_url = str(item.get("selected_url") or "")
         if item.get("selected_provider") == "bookwalker":
             try:
-                await self.db.upsert_book_provider_mappings([
-                    (int(m["book_id"]), "bookwalker", str(m["url"]).strip().split("?")[0].rstrip("/"))
-                    for m in mappings
-                    if m.get("url") and m.get("book_id") is not None
-                    and (self.bookwalker_provider.parse_url_info(str(m["url"])) or ("",))[0] in ("volume", "chapter")
-                ])
+                upsert_rows: List[Tuple[int, str, str]] = []
+                unmapped_book_ids: List[int] = []
+                for m in mappings:
+                    raw_bid = m.get("book_id")
+                    if raw_bid is None:
+                        continue
+                    try:
+                        bid_int = int(raw_bid)
+                    except (TypeError, ValueError):
+                        continue
+                    m_url = str(m.get("url") or "").strip().split("?")[0].rstrip("/")
+                    if m_url and (self.bookwalker_provider.parse_url_info(m_url) or ("",))[0] in ("volume", "chapter"):
+                        upsert_rows.append((bid_int, "bookwalker", m_url))
+                    elif not m_url:
+                        unmapped_book_ids.append(bid_int)
+                if upsert_rows:
+                    await self.db.upsert_book_provider_mappings(upsert_rows)
+                if unmapped_book_ids:
+                    await self.db.delete_book_provider_mappings(unmapped_book_ids, "bookwalker")
             except Exception as map_err:
                 logger.debug(f"Could not persist book mappings: {map_err}")
         if item.get("selected_provider") == "bookwalker" and "/series/" in series_url.lower():
@@ -1761,11 +1996,177 @@ class MetadataMappingService:
             except Exception as exc:
                 errors.append(f"{row.get('target_name') or row['target_id']}: {exc}")
         total_missing = await self.db.get_missing_series_books_count()
+        release_memory(clear_caches=False)
         return {
             "refreshed_series": refreshed,
             "missing_count": total_missing,
             "errors": errors,
         }
+
+    async def queue_new_books_for_mapped_bookwalker_series(self, book_ids: List[int]) -> Dict[str, Any]:
+        """
+        Queue newly synced books belonging to already-applied BOOK☆WALKER series into
+        `metadata_mapping_queue` with status='pending_review' using local metadata only.
+        Also refreshes Missing Books for each affected mapped series.
+        """
+        if not book_ids:
+            return {"queued": 0, "refreshed_series": 0}
+
+        new_books = await self.db.get_books_by_ids_for_mapping(book_ids)
+        if not new_books:
+            return {"queued": 0, "refreshed_series": 0}
+
+        series_ids = sorted({str(b["series_id"]) for b in new_books if b.get("series_id")})
+        mapped_series = await self.db.get_applied_bookwalker_series_by_ids(series_ids)
+        if not mapped_series:
+            return {"queued": 0, "refreshed_series": 0}
+
+        codes_by_sid: Dict[str, str] = {}
+        codes: List[str] = []
+        for sid, srow in mapped_series.items():
+            info = self.bookwalker_provider.parse_url_info(str(srow.get("selected_url") or ""))
+            code = info[1].upper() if info and info[0] == "series" else ""
+            if code:
+                codes_by_sid[sid] = code
+                codes.append(code)
+
+        local_entries_by_code: Dict[str, List[Dict[str, Any]]] = {}
+        if codes and self.bookwalker_manager.is_available():
+            try:
+                local_entries_by_code = await asyncio.to_thread(
+                    self.bookwalker_provider.get_local_series_entries_batch,
+                    codes,
+                )
+            except Exception as exc:
+                logger.debug(f"Could not load local BOOK☆WALKER entries for new books: {exc}")
+
+        queued = 0
+        affected_sids: set[str] = set()
+        for b in new_books:
+            sid = str(b.get("series_id") or "")
+            srow = mapped_series.get(sid)
+            if not srow:
+                continue
+            affected_sids.add(sid)
+
+            pm_dict: Dict[str, Any] = {}
+            pm_raw = srow.get("proposed_metadata_json")
+            if pm_raw:
+                try:
+                    parsed = json.loads(pm_raw) if isinstance(pm_raw, str) else pm_raw
+                    if isinstance(parsed, dict):
+                        pm_dict = parsed
+                except Exception:
+                    pm_dict = {}
+
+            code = codes_by_sid.get(sid, "")
+            entries = local_entries_by_code.get(code) if code else None
+            if not entries:
+                extra = pm_dict.get("extra") if isinstance(pm_dict, dict) else None
+                if isinstance(extra, dict) and isinstance(extra.get("entries"), list):
+                    entries = extra["entries"]
+            if not entries:
+                continue
+
+            b_id = int(b["id"])
+            b_name = str(b.get("name") or f"Book {b_id}")
+            b_num = extract_volume_number(b_name, b.get("number"))
+            matched_url = self._match_book_to_bw_entry(b_name, b.get("number"), entries)
+            if not matched_url:
+                continue
+
+            norm_url = matched_url.strip().split("?")[0].rstrip("/")
+            info = self.bookwalker_provider.parse_url_info(norm_url)
+            if not info or info[0] not in ("volume", "chapter"):
+                continue
+            entry_kind, entry_code = info[0], info[1].upper()
+
+            cand_dict: Optional[Dict[str, Any]] = None
+            if self.bookwalker_manager.is_available():
+                try:
+                    cand_obj = await asyncio.to_thread(
+                        self.bookwalker_provider._fetch_by_code_local_sync,
+                        entry_kind,
+                        entry_code,
+                    )
+                    if cand_obj is not None:
+                        cand_dict = cand_obj.to_dict()
+                except Exception as exc:
+                    logger.debug(f"Local BOOK☆WALKER candidate lookup failed for {entry_code}: {exc}")
+
+            if cand_dict is None:
+                matched_entry = next(
+                    (
+                        e for e in entries
+                        if str(e.get("url") or "").strip().split("?")[0].rstrip("/").lower() == norm_url.lower()
+                    ),
+                    {},
+                )
+                cand_dict = {
+                    "provider": "bookwalker",
+                    "external_id": entry_code,
+                    "url": norm_url,
+                    "title": str(matched_entry.get("label") or b_name),
+                    "series_name": str(srow.get("target_name") or pm_dict.get("series_name") or ""),
+                    "volume_number": matched_entry.get("number") if matched_entry.get("number") is not None else b_num,
+                    "authors": list(pm_dict.get("authors") or []),
+                    "publisher": str(pm_dict.get("publisher") or ""),
+                    "language": str(pm_dict.get("language") or "en"),
+                    "description": str(pm_dict.get("description") or ""),
+                    "tags": list(pm_dict.get("tags") or []),
+                    "genres": list(pm_dict.get("genres") or []),
+                    "moods": list(pm_dict.get("moods") or []),
+                    "published_date": str(matched_entry.get("published_date") or ""),
+                    "isbn": str(matched_entry.get("isbn") or ""),
+                    "confidence": 0.95,
+                    "match_type": "book",
+                    "extra": {"item_kind": entry_kind, "auto_queued_from_series": sid},
+                }
+            else:
+                cand_dict["confidence"] = max(float(cand_dict.get("confidence") or 0.0), 0.95)
+                extra = dict(cand_dict.get("extra") or {})
+                extra["auto_queued_from_series"] = sid
+                cand_dict["extra"] = extra
+
+            q_item = await self.db.upsert_manual_mapping_item({
+                "target_type": "book",
+                "target_id": str(b_id),
+                "library_id": int(b.get("library_id") or srow.get("library_id") or 1),
+                "target_name": b_name,
+                "series_name": str(srow.get("target_name") or ""),
+                "volume_number": b_num,
+                "providers": ["bookwalker"],
+            })
+            await self.db.update_mapping_queue_item(
+                int(q_item["id"]),
+                {
+                    "status": "pending_review",
+                    "candidates": [cand_dict],
+                    "selected_provider": "bookwalker",
+                    "selected_external_id": entry_code,
+                    "selected_url": norm_url,
+                    "confidence": float(cand_dict.get("confidence") or 0.95),
+                    "proposed_metadata": cand_dict,
+                    "error_message": None,
+                },
+            )
+            queued += 1
+
+        refreshed_series = 0
+        for sid in sorted(affected_sids):
+            srow = mapped_series[sid]
+            try:
+                await self.refresh_missing_books_for_series(
+                    series_id=sid,
+                    series_url=str(srow["selected_url"]),
+                    series_name=str(srow.get("target_name") or ""),
+                    library_id=int(srow.get("library_id") or 1),
+                )
+                refreshed_series += 1
+            except Exception as miss_err:
+                logger.debug(f"Could not refresh missing books for mapped series {sid}: {miss_err}")
+
+        return {"queued": queued, "refreshed_series": refreshed_series}
 
     async def reapply_queue(
         self,
@@ -1834,6 +2235,7 @@ class MetadataMappingService:
             requeued_items = await self.db.requeue_mapping_items(to_requeue)
             self.start_worker()
 
+        release_memory(clear_caches=False)
         return {
             "status_filter": norm_status or "all",
             "total_matched": len(items),
@@ -1845,3 +2247,128 @@ class MetadataMappingService:
             "errors": errors,
             "worker": self.get_worker_status(),
         }
+
+
+async def save_mappings_file(
+    db: Database,
+    mappings_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Atomically write metadata_mapping_queue and book_provider_mappings to metadata_mappings.json."""
+    target = Path(mappings_path) if mappings_path is not None else settings.resolve_mappings_path()
+    data = await db.export_mapping_backup()
+    updated_at = datetime.now(timezone.utc).isoformat()
+    payload = {
+        "format": "grimmory-proxy-mappings",
+        "version": settings.app_version,
+        "updated_at": updated_at,
+        "mapping_queue": data["mapping_queue"],
+        "book_provider_mappings": data["book_provider_mappings"],
+    }
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_suffix(target.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp_path, target)
+    return {
+        "path": str(target),
+        "updated_at": updated_at,
+        "mapping_queue": len(data["mapping_queue"]),
+        "book_provider_mappings": len(data["book_provider_mappings"]),
+    }
+
+
+async def restore_mappings_file(
+    db: Database,
+    mode: str = "merge",
+    mappings_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Restore metadata mappings from metadata_mappings.json into SQLite."""
+    eff_mode = str(mode or "merge").strip().lower()
+    if eff_mode not in ("merge", "replace"):
+        raise ValueError("mode must be 'merge' or 'replace'")
+    target = Path(mappings_path) if mappings_path is not None else settings.resolve_mappings_path()
+    if not target.exists():
+        raise FileNotFoundError(f"Mappings backup file not found: {target}")
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Invalid JSON in mappings backup file {target}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError("Mappings backup JSON must be an object")
+
+    q_items = raw.get("mapping_queue") if isinstance(raw.get("mapping_queue"), list) else []
+    b_maps = raw.get("book_provider_mappings") if isinstance(raw.get("book_provider_mappings"), list) else []
+    restored = await db.import_mapping_backup(q_items, b_maps, mode=eff_mode)
+    return {
+        "path": str(target),
+        "mode": eff_mode,
+        "restored": restored,
+    }
+
+
+async def restore_mappings_file_if_empty(
+    db: Database,
+    mappings_path: Optional[Path] = None,
+) -> Dict[str, int]:
+    """
+    If DB has mappings and metadata_mappings.json does not exist yet, seed the file.
+    If DB has zero mappings and metadata_mappings.json exists, restore automatically.
+    """
+    target = Path(mappings_path) if mappings_path is not None else settings.resolve_mappings_path()
+    existing = await db.export_mapping_backup()
+    has_rows = bool(existing["mapping_queue"] or existing["book_provider_mappings"])
+    if has_rows:
+        if not target.exists():
+            await save_mappings_file(db, target)
+        return {"mapping_queue": 0, "book_provider_mappings": 0}
+
+    if not target.exists():
+        return {"mapping_queue": 0, "book_provider_mappings": 0}
+
+    try:
+        res = await restore_mappings_file(db, mode="merge", mappings_path=target)
+        counts = res["restored"]
+        logger.info(
+            f"Restored {counts['mapping_queue']} queue item(s) and "
+            f"{counts['book_provider_mappings']} book mapping(s) from {target}"
+        )
+        return counts
+    except Exception as exc:
+        logger.warning(f"Failed to auto-restore metadata mappings from {target}: {exc}")
+        return {"mapping_queue": 0, "book_provider_mappings": 0}
+
+
+def get_mappings_backup_status(mappings_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Return metadata about the on-disk metadata_mappings.json snapshot."""
+    target = Path(mappings_path) if mappings_path is not None else settings.resolve_mappings_path()
+    if not target.exists():
+        return {
+            "path": str(target),
+            "exists": False,
+            "size_bytes": 0,
+            "updated_at": None,
+            "mapping_queue_count": 0,
+            "book_provider_mappings_count": 0,
+        }
+    size_bytes = 0
+    updated_at: Optional[str] = None
+    q_cnt = 0
+    b_cnt = 0
+    try:
+        size_bytes = int(target.stat().st_size)
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            updated_at = raw.get("updated_at")
+            if isinstance(raw.get("mapping_queue"), list):
+                q_cnt = len(raw["mapping_queue"])
+            if isinstance(raw.get("book_provider_mappings"), list):
+                b_cnt = len(raw["book_provider_mappings"])
+    except Exception:
+        pass
+    return {
+        "path": str(target),
+        "exists": True,
+        "size_bytes": size_bytes,
+        "updated_at": updated_at,
+        "mapping_queue_count": q_cnt,
+        "book_provider_mappings_count": b_cnt,
+    }

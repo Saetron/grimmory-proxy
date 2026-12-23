@@ -77,6 +77,31 @@ class AuthService:
         for key in [k for k, t in list(_credential_tokens.items()) if t not in _active_sessions]:
             _credential_tokens.pop(key, None)
 
+    @classmethod
+    def prune_stale_state(cls) -> int:
+        removed = 0
+        now_dt = datetime.now(timezone.utc)
+        expired_tokens = [t for t, s in list(_active_sessions.items()) if s.expires_at <= now_dt]
+        for token in expired_tokens:
+            _active_sessions.pop(token, None)
+            removed += 1
+        for key in [k for k, t in list(_credential_tokens.items()) if t not in _active_sessions]:
+            _credential_tokens.pop(key, None)
+            removed += 1
+
+        now_mono = time.monotonic()
+        for k, timestamps in list(_failed_logins.items()):
+            if not timestamps or now_mono - timestamps[-1] >= _LOGIN_WINDOW_SECONDS:
+                _failed_logins.pop(k, None)
+                removed += 1
+
+        now_wall = time.time()
+        for uid, ts in list(_last_user_touch.items()):
+            if now_wall - ts >= 3600.0:
+                _last_user_touch.pop(uid, None)
+                removed += 1
+        return removed
+
     @staticmethod
     def _credential_key(username: str, password: str) -> str:
         """Keyed hash using PBKDF2 so plaintext passwords are never held as dictionary keys."""

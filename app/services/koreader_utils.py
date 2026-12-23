@@ -118,21 +118,25 @@ def schedule_koreader_progress_sync(
     page: int,
     page_count: int,
     percentage: float,
-    token: str,
+    token: Optional[str],
 ) -> None:
     """Asynchronously forwards reading progress to the upstream Grimmory KOReader endpoint."""
     try:
-        doc_hash = resolve_koreader_doc_hash(record or {"id": book_id})
+        book_row = record or {"id": book_id}
         koreader_prog_str = format_koreader_progress(
-            record.get("book_type") if record else None, page, page_count, percentage
+            book_row.get("book_type"), page, page_count, percentage
         )
-        asyncio.create_task(
-            grimmory_client.update_koreader_progress(
+        known_hash = book_row.get("koreader_hash")
+
+        async def _send() -> None:
+            doc_hash = str(known_hash) if known_hash else await asyncio.to_thread(resolve_koreader_doc_hash, book_row)
+            await grimmory_client.update_koreader_progress(
                 doc_hash,
                 koreader_prog_str,
                 percentage / 100.0,
                 token=token,
             )
-        )
+
+        asyncio.create_task(_send())
     except Exception as e:
         logger.debug(f"Could not forward KOReader progress for book {book_id}: {e}")

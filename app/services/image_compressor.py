@@ -4,9 +4,10 @@ import io
 import logging
 import os
 import threading
+import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 
 from PIL import Image
 
@@ -42,7 +43,7 @@ class MemoryPageCache:
     def __init__(self, max_items: int = 150, max_bytes: int = 64 * 1024 * 1024):
         self.max_items = max_items
         self.max_bytes = max_bytes
-        self._cache: OrderedDict[str, Tuple[bytes, str]] = OrderedDict()
+        self._cache: OrderedDict[str, Tuple[bytes, str, float]] = OrderedDict()
         self._lock = threading.Lock()
         self._total_bytes: int = 0
         self._hits: int = 0
@@ -50,29 +51,48 @@ class MemoryPageCache:
 
     def get(self, key: str) -> Optional[Tuple[bytes, str]]:
         with self._lock:
-            if key in self._cache:
+            entry = self._cache.get(key)
+            if entry is not None:
+                data, mime_type, _ = entry
+                self._cache[key] = (data, mime_type, time.monotonic())
                 self._cache.move_to_end(key)
                 self._hits += 1
-                return self._cache[key]
+                return data, mime_type
             self._misses += 1
             return None
 
     def set(self, key: str, data: bytes, mime_type: str) -> None:
         with self._lock:
             if key in self._cache:
-                old_data, _ = self._cache[key]
+                old_data, _, _ = self._cache[key]
                 self._total_bytes -= len(old_data)
                 self._cache.pop(key)
 
-            self._cache[key] = (data, mime_type)
+            self._cache[key] = (data, mime_type, time.monotonic())
             self._cache.move_to_end(key)
             self._total_bytes += len(data)
 
             while len(self._cache) > self.max_items or (
                 self.max_bytes > 0 and self._total_bytes > self.max_bytes and len(self._cache) > 1
             ):
-                _, (evicted_data, _) = self._cache.popitem(last=False)
+                _, (evicted_data, _, _) = self._cache.popitem(last=False)
                 self._total_bytes -= len(evicted_data)
+
+    def prune_older_than(self, max_age_seconds: float) -> int:
+        cutoff = time.monotonic() - max(0.0, float(max_age_seconds))
+        removed = 0
+        with self._lock:
+            for k in [k for k, (_, _, ts) in list(self._cache.items()) if ts <= cutoff]:
+                evicted_data, _, _ = self._cache.pop(k)
+                self._total_bytes -= len(evicted_data)
+                removed += 1
+            if self._total_bytes < 0:
+                self._total_bytes = 0
+        return removed
+
+    def has_key(self, key: str) -> bool:
+        with self._lock:
+            return key in self._cache
 
     def clear(self) -> None:
         with self._lock:
@@ -140,6 +160,10 @@ class DiskPageCache:
         except Exception as e:
             logger.warning(f"Error writing to disk page cache: {e}")
 
+    def has_key(self, key: str) -> bool:
+        with self._lock:
+            return key in self._cache
+
     def clear(self) -> None:
         try:
             if self.base_dir.exists():
@@ -180,6 +204,113 @@ class ImageCompressor:
     def __init__(self):
         self.memory_cache = MemoryPageCache(max_items=settings.image_cache_memory_max_items)
         self.disk_cache = DiskPageCache(base_dir=settings.image_cache_disk_dir)
+        self._prefetch_inflight: Set[Tuple[int, int, str]] = set()
+        self._prefetch_tasks: Set[asyncio.Task] = set()
+        self._prefetch_sem: Optional[asyncio.Semaphore] = None
+        self._prefetch_loop = None
+
+    def _get_prefetch_sem(self) -> asyncio.Semaphore:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if self._prefetch_sem is None or self._prefetch_loop != loop:
+            self._prefetch_sem = asyncio.Semaphore(2)
+            self._prefetch_loop = loop
+        return self._prefetch_sem
+
+    def _resolve_target_format(self, convert: Optional[str]) -> Optional[Tuple[str, bool]]:
+        client_requested_convert = convert is not None and convert.strip() != ""
+        if client_requested_convert:
+            return convert.strip().lower(), True
+        if settings.image_compression_enabled:
+            fmt_setting = settings.image_compression_format.lower()
+            if fmt_setting != "original":
+                return fmt_setting, False
+        return None
+
+    def get_cached_page(
+        self,
+        book_id: int,
+        page_number: int,
+        convert: Optional[str] = None,
+    ) -> Optional[Tuple[bytes, str]]:
+        resolved = self._resolve_target_format(convert)
+        if resolved is None:
+            return None
+        cache = self._get_cache()
+        if not cache:
+            return None
+        target_format, _ = resolved
+        quality = max(1, min(100, settings.image_compression_quality))
+        max_dim = max(0, settings.image_compression_max_dimension)
+        cache_key = f"{book_id}:{page_number}:{target_format}:{quality}:{max_dim}"
+        return cache.get(cache_key)
+
+    def schedule_prefetch(
+        self,
+        book_id: int,
+        current_page: int,
+        page_count: int,
+        token: Optional[str],
+        convert: Optional[str] = None,
+    ) -> None:
+        prefetch_count = max(0, min(5, int(settings.image_prefetch_pages or 0)))
+        if prefetch_count <= 0 or settings.image_cache_type.lower() != "memory":
+            return
+        resolved = self._resolve_target_format(convert)
+        if resolved is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        target_format, _ = resolved
+        quality = max(1, min(100, settings.image_compression_quality))
+        max_dim = max(0, settings.image_compression_max_dimension)
+        from app.clients.grimmory import grimmory_client
+
+        for offset in range(1, prefetch_count + 1):
+            next_page = current_page + offset
+            if page_count > 0 and next_page > page_count:
+                break
+            cache_key = f"{book_id}:{next_page}:{target_format}:{quality}:{max_dim}"
+            inflight_key = (int(book_id), int(next_page), cache_key)
+            if self.memory_cache.has_key(cache_key) or inflight_key in self._prefetch_inflight:
+                continue
+
+            self._prefetch_inflight.add(inflight_key)
+
+            async def _run_prefetch(p_num: int = next_page, key: Tuple[int, int, str] = inflight_key) -> None:
+                sem = self._get_prefetch_sem()
+                try:
+                    async with sem:
+                        raw_bytes = await grimmory_client.stream_page_image(book_id, p_num, token=token)
+                        if raw_bytes:
+                            await self.process_page_image(
+                                book_id=book_id,
+                                page_number=p_num,
+                                raw_bytes=raw_bytes,
+                                convert=convert,
+                            )
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    logger.debug(f"Page prefetch skipped for book={book_id} page={p_num}: {exc}")
+                finally:
+                    self._prefetch_inflight.discard(key)
+
+            task = loop.create_task(_run_prefetch())
+            self._prefetch_tasks.add(task)
+            task.add_done_callback(self._prefetch_tasks.discard)
+
+    def cancel_prefetches(self) -> None:
+        for t in list(self._prefetch_tasks):
+            if not t.done():
+                t.cancel()
+        self._prefetch_tasks.clear()
+        self._prefetch_inflight.clear()
 
     def _get_cache(self):
         cache_type = settings.image_cache_type.lower()
@@ -346,6 +477,7 @@ class ImageCompressor:
 
     def clear_cache(self) -> None:
         """Clear all cached compressed pages from memory and disk."""
+        self.cancel_prefetches()
         self.memory_cache.clear()
         if settings.image_cache_type.lower() == "disk":
             self.disk_cache.clear()

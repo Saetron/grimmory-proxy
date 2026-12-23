@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+---
+
+## [1.14.8] - 2026-12-23
+
+### Added
+- **Periodic Metadata Mappings Backup & Restore (`metadata_mappings.json`)**: Added `MAPPINGS_BACKUP_INTERVAL_MINUTES` (default `60`, `0` to disable) and `MAPPINGS_PATH` (defaults alongside `config.json` and `metadata_rules.json`). A background loop (plus graceful shutdown hook) atomically saves `metadata_mapping_queue` and `book_provider_mappings` to `metadata_mappings.json`, startup auto-restores when the database has no mappings yet, and `/settings` adds **Save Mappings Now** and **Restore Mappings File** controls backed by `GET /admin/api/backup/mappings/status`, `POST /admin/api/backup/mappings/save`, and `POST /admin/api/backup/mappings/restore`.
+- **New-Volume Auto-Match Queueing (`Ready for Review`)**: During catalog syncs (on non-empty databases), newly discovered books belonging to already-applied BOOK☆WALKER series are automatically matched locally against the BOOK☆WALKER dump (or stored series entries), queued into `metadata_mapping_queue` with `status='pending_review'`, and Missing Books is refreshed for each affected series (`MetadataMappingService.queue_new_books_for_mapped_bookwalker_series()`).
+- **Reader Page Prefetch (`IMAGE_PREFETCH_PAGES`, default `2`)**: Added background prefetching of the next 1–5 pages into `MemoryPageCache` (`ImageCompressor.schedule_prefetch()`) without recording read progress for prefetched pages, plus a direct RAM cache fast path in `_serve_book_page()` so cached/prefetched pages skip Grimmory fetches entirely.
+- **Automatic Metadata Rules JSON Persistence (`metadata_rules.json`)**: Metadata rules are now atomically auto-saved to `metadata_rules.json` (alongside `config.json`, configurable via `RULES_PATH`) on every create, update, delete, reorder, import, and auto-sort, and auto-restored on startup when the database rules table is empty (`save_rules_file()`, `restore_rules_file_if_empty()`).
+- **Shared SQLite Connection Pool**: Added an opt-in reusable SQLite connection pool on `Database` (`enable_pool(max_size=4)`, `shrink_pool_memory()`, `close()`, `get_pool_stats()`), enabled in app lifespan to reduce per-query thread creation and arena churn.
+- **Memory, GC & Runtime Cache Telemetry on `/stats`**: Added a live **Memory, GC & Runtime Caches** card to `/stats` (and `memory_telemetry` in `GET /admin/api/stats`) with process RSS, GC interval, last GC summary, page cache hit/miss stats, active sessions, DB pool state, and an inline **Reclaim Memory** button. Exposed `IMAGE_PREFETCH_PAGES` and `MEMORY_GC_INTERVAL_MINUTES` in `/settings`.
+- **Catalog Hygiene & Metadata Audit**: Added `GET /admin/api/audit`, `POST /admin/api/audit/cleanup-orphans`, and a **Catalog Hygiene & Metadata Audit** panel on `/stats` surfacing missing descriptions/tags/genres/ISBNs, mixed-language series, duplicate series names, and orphaned `book_provider_mappings` with one-click orphan cleanup.
+- **Release & Error Notifications (Webhook / Discord / ntfy / Pushover)**: Added `NotificationService` (`app/services/notifications.py`), settings in `/settings#notifications-settings`, and `POST /admin/api/notifications/test` to send alerts on newly discovered BOOK☆WALKER Missing Books releases, sync errors, and page calculation errors.
+- **Full Backup & Restore Snapshot**: Added `GET /admin/api/backup/export` (redacting secrets by default unless `?include_secrets=true`), `POST /admin/api/backup/import` (merge/replace), and a **Full Backup & Restore** section in `/settings` covering settings, metadata rules, mapping queue items, and saved per-book provider mappings.
+- **Periodic Garbage Collection & Memory Reclamation (`MEMORY_GC_INTERVAL_MINUTES`)**: Added a background memory GC loop (default every 15 minutes, `0` to disable, configured in `app/config.py` and `Dockerfile`) that runs a passive SQLite WAL checkpoint, prunes expired/idle entries from in-memory caches and registries (`MemoryPageCache` idle pages, `MemoryCache`, `AuthService` expired sessions/throttle/touch maps, `GrimmoryClient` favorites cache, and `komga_books` page-progress locks), runs full generation-2 cyclic garbage collection (with tuned thresholds `(700, 10, 5)`), and invokes glibc `malloc_trim(0)` on Linux. `POST /admin/api/optimize-storage` now also returns a `memory` telemetry summary.
+- **Per-Provider Overwrite Policies (`/mapping` and Settings tab)**: New `mapping_provider_field_modes` setting (`{provider: {field: mode}}`) lets every metadata provider override the global Fill / Merge / Overwrite / Ignore policy per field. Unset fields fall back to the global defaults. Enforced centrally in `merge_candidate_into_book_raw()` by the candidate's provider, configurable in a new provider×field grid in the mapping defaults panel.
+- **Mapping by Provider Stats**: `/stats` has a new "Metadata Mapping by Provider" section showing applied series/book mappings (plus pending-review counts) per provider (`Database.get_mapping_provider_stats()`, also exposed in `GET /admin/api/stats` as `mapping_providers`).
+- **Provider Filter for Mapping Queue**: `GET /admin/api/mapping/queue?provider=` and a provider dropdown in the Approval Queue; bulk Reapply/Remove All are disabled while a provider filter is active.
+
+### Changed
+- **Provider Mapping Book Counts**: Provider mapping stats now count every book covered by a provider (books of series mapped to it, individually mapped books, and saved per-volume BookWalker mappings), de-duplicated per book, instead of only individual book queue items.
+- **Manual Match Default View**: Manual Match Table now defaults to the **Series** view.
+- **Shared Library Access & Metadata Provider Helpers**: Consolidated library-access checks into `has_library_access()` / `require_library_access()` (`app/services/filter_utils.py`), ISBN normalization into `clean_isbn()`, and event-loop-safe rate limiting into `BaseMetadataProvider._get_rate_lock()` (`app/services/metadata_providers/base.py`, plus loop-safe `_get_search_lock()` in `KoakumaProvider`).
+- **Router Streaming, Caching & Query Optimizations**:
+  - `GET /api/v1/series/{series_id}/file` now streams multi-volume ZIP archives via `SpooledTemporaryFile` (16 MB threshold) and `grimmory_client.download_book_stream()` instead of buffering entire series in RAM.
+  - Replaced sequential N+1 `count_books_in_series()` loops in Favorites series endpoints (`komga_series.py`, `komga_collections.py`) with a batched `Database.count_books_by_series_for_book_ids()` query.
+  - Added `b.raw_json LIKE ?` pre-filters for `tags`, `genres`, and `publishers` queries in `Database.get_books_list()` to skip JSON parsing on non-matching rows.
+  - Offloaded Pillow page thumbnail generation (`get_book_page_thumbnail`) and fallback KOReader partial-MD5 disk hashing (`schedule_koreader_progress_sync`) to worker threads via `asyncio.to_thread()`.
+  - Added short-lived (60s, ≤25 MB) `memory_cache` reuse for EPUB archive bytes across `/manifest/epub` and `/resource/{path}`.
+
+### Fixed
+- **SQLite Pool Concurrency Race & Path-Switch Leak**: `Database.shrink_pool_memory()` now pops idle connections before running `PRAGMA shrink_memory` and returns them safely afterward, preventing concurrent `get_db()` reuse of the same connection. Changing `db_path` on the same event loop now closes stale pooled connections instead of dropping them.
+- **`series_id` Filter Dropped on Series Endpoints**: `GET /api/v1/series` and `POST /api/v1/series/list` now forward `series_ids` to `Database.get_series_list()` / `_build_series_where_clause()` (including `series-` prefix and slug matching).
+- **Multi-User Library-Access Isolation Gaps**: Enforced `require_library_access()` on series/book thumbnails, book pages/manifests, book/series read-progress endpoints, R2 progression endpoints, and KOReader sync endpoints. `PUT /koreader/syncs/progress` now also uses the auto-renewing sync token when called by the configured sync user.
+- **Komga Session Cookie `Secure` Flag**: `_set_session_cookies()` in `app/routers/komga_auth.py` now honors `settings.cookie_secure` on `KOMGA-SESSION`, `SESSION`, and `remember-me` cookies.
+- **Duplicate Language Chip in Manual Match Table**: Removed the duplicate `row.language` pill in `app/static/mapping.js`.
+- **Book-Specific BOOK☆WALKER Links in Book Overview**: Books belonging to a BOOK☆WALKER-matched series now display their book-specific volume/chapter URL, applied status, **Source** link, and **Review Series** action in the Manual Match Table **Books (All Volumes)** view (`GET /admin/api/mapping/catalog?target_type=book`). Existing applied BOOK☆WALKER series that predate `book_provider_mappings` are automatically backfilled locally from the BOOK☆WALKER SQLite dump or stored `proposed_metadata.extra.entries` (with zero live HTTP calls). Direct book-level matches continue to override series-derived links, **Unmapped only** excludes series-mapped books, and re-opening/re-applying the BookWalker series modal honors saved URLs and clears stale mappings when a book is skipped.
+- **Missing Books Ignored Manual Volume Mappings**: Per-book BookWalker volume/chapter mappings chosen in the manual search modal are now persisted (`book_provider_mappings` table) and used by `refresh_missing_books_for_series()` (including full refreshes), so oddly named books mapped by hand are no longer listed as missing.
+- **Long-Running Memory & Resource Leaks**: Closed upstream `httpx.Response` streams via `aclose()` after `GET /api/v1/books/{id}/file` finishes streaming, evicted unlocked per-user/book `_page_progress_locks` entries after use, capped SQLite cache/mmap usage in MangaBaka and BOOK☆WALKER dump indexing and read connections (`PRAGMA cache_size = -2000`, `PRAGMA mmap_size = 0`, `PRAGMA shrink_memory`), and triggered `release_memory(clear_caches=False)` after dump installs and heavy metadata mapping jobs.
+
+---
+
 ## [1.14.7] - 2026-12-22
 
 ### Added
@@ -89,6 +133,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Converted `SyncService.sync_all_metadata()` to fetch libraries sequentially (filtering audiobooks immediately), evaluate rules in-place (only snapshotting `upstream_raw_json` for changed books), deduplicate series metadata in O(1) using per-series sets, and flush books in 500-row chunks (`app/services/sync.py`).
   - Converted `UserSyncService` fallback library fetching to sequential calls, cleared fetched book lists immediately after slimming, and delayed startup user read-sync until initial catalog sync completes (`app/services/user_sync.py`).
 
+---
+
 ## [1.14.5] - 2026-12-22
 
 ### Added
@@ -125,6 +171,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `#91`: Updated `pypdf` requirement from `>=7.3.1` to `>=7.4.0`.
   - `#92`: Updated `uvicorn[standard]` requirement from `>=0.56.0` to `>=0.58.0`.
 
+---
+
 ## [1.14.4] - 2026-12-15
 
 ### Added
@@ -154,6 +202,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **CodeQL URL & DOM Taint Remediation (`#17`, `#18`, `#19`, `#20`)**:
   - Replaced substring matching in `MangaBakaProvider.find_bookwalker_links()` (`app/services/metadata_providers/mangabaka.py`) and hardened `BookWalkerProvider` (`app/services/metadata_providers/bookwalker.py`) and `JNovelClubProvider` (`app/services/metadata_providers/jnovel.py`) with strict `urllib.parse.urlparse()` scheme (`http`/`https`) and allowlisted hostname checks to block spoofed-host URL bypasses and SSRF vectors.
   - Updated `app/static/mapping.js` to never fall back to raw untrusted dropped/pasted strings in `row.selected_url` (`qItem.selected_url || null`) and to canonicalize all `Source` anchor `href` attributes through `toSafeHttpUrl()` using `new URL(...)`.
+
+---
 
 ## [1.14.3] - 2026-12-14
 
@@ -188,6 +238,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Compiled Rule Evaluation & Diff-Only Persistence**:
   - Precompiled active rules into immutable `CompiledRule` objects (`compile_rules`) once per batch across `MetadataRuleService.preview_rules`, `apply_all_rules`, and `SyncService`, eliminated redundant upstream JSON parsing, avoided unnecessary SQLite writes and taxonomy rebuilds when no book or series rows changed, consolidated duplicate `pick_higher_content_rating` and `_extract_library_id` helpers, and deduplicated startup taxonomy backfills.
 
+---
+
 ## [1.14.2] - 2026-12-13
 
 ### Added
@@ -206,12 +258,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Metadata Rules Table Layout & Button Wrapping**:
   - Fixed `.chip-pill` border radius, whitespace wrapping, and table cell padding in `app/static/style.css` and `app/static/metadata.js` so multi-word badges (such as `Remove Lines` and `description · exact (ci)`) render cleanly instead of forming tall ovals, and kept the `↑` `↓` `Edit` `Del` row controls aligned on a single line.
 
+---
+
 ## [1.14.1] - 2026-12-13
 
 ### Fixed
 - **Grimmory `categories` → Komga `genres` Mapping & Writeback**:
   - Updated `extract_genres`, `extract_tags`, `Database.get_all_genres`, and `Database.get_books_list` so Grimmory's `metadata.categories` field maps to `genres` (and is no longer misclassified under `tags`), with a `taxonomy_tables_backfilled_v2` startup migration to rebuild `genres`, `tags`, and series metadata on existing databases.
   - Updated Grimmory metadata writeback (`build_grimmory_writeback_payload` and `merge_writeback_into_upstream`) to write genre updates back to `categories` and include `ageRating` (with matching `clearFlags`).
+
+---
 
 ## [1.14.0] - 2026-12-13
 
@@ -226,36 +282,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Dependencies
 - Merged open Dependabot PRs updating `fastapi` (`>=0.166.0`), `uvicorn` (`>=0.56.0`), `pydantic` (`>=2.14.4`), `pydantic-settings` (`>=2.16.4`), `httpx` (`>=0.29.0`), `pypdf` (`>=7.3.1`), `python-multipart` (`>=0.0.34`), `pytest-asyncio` (`>=1.5.0`), and `zensical` (`>=0.1.6`).
 
+---
+
 ## [1.13.0] - 2026-11-15
 
 ### Added
 - **Client & Reader API Parity**:
   - Added `GET /api/v1/books/{book_id}/pages/{page_number}/raw` for untranscoded original page streaming while still tracking read progress.
   - Added `GET /api/v1/books/{book_id}/readlists` for client book-detail compatibility.
-  - Added `POST /api/v1/series/list/alphabetical-groups` sharing `Database._build_series_where_clause` with `POST /api/v1/series/list`.
+  - Added `POST /api/v1/series/list/alphabetical-groups` sharing [`Database._build_series_where_clause`](file:///Users/jbudz/Documents/grimmory-proxy/app/database.py) with `POST /api/v1/series/list`.
   - Added referential metadata endpoints: `GET /api/v1/languages`, `GET /api/v2/languages`, `GET /api/v1/age-ratings`, `GET /api/v2/age-ratings`, `GET /api/v1/sharing-labels`, `GET /api/v2/sharing-labels`, and `GET /api/v2/series/release-years`.
 - **Grimmory Reading Sessions**:
-  - Added `ReadingSessionTracker` (`app/services/reading_sessions.py`) and `GrimmoryClient.create_reading_session` (`POST /api/v1/reading-sessions`) to aggregate page turns and progress updates into Grimmory reading sessions (flushing after 120s of inactivity, on book switch, on completion, and on shutdown).
+  - Added [`ReadingSessionTracker`](file:///Users/jbudz/Documents/grimmory-proxy/app/services/reading_sessions.py) and `GrimmoryClient.create_reading_session` (`POST /api/v1/reading-sessions`) to aggregate page turns and progress updates into Grimmory reading sessions (flushing after 120s of inactivity, on book switch, on completion, and on shutdown).
 - **Automatic Page Calculation for New Books**:
-  - Updated `SyncService.sync_all_metadata` (`app/services/sync.py`) to automatically trigger `PageCalculator.start_calculation_job(missing_only=True)` whenever a sync cycle detects newly added books with missing/zero page counts (not just on initial empty-DB startup).
+  - Updated [`SyncService.sync_all_metadata`](file:///Users/jbudz/Documents/grimmory-proxy/app/services/sync.py) to automatically trigger `PageCalculator.start_calculation_job(missing_only=True)` whenever a sync cycle detects newly added books with missing/zero page counts (not just on initial empty-DB startup).
 - **WebPub Manifests, EPUB Resources & Series Archive Downloads**:
   - Added `GET /api/v1/books/{book_id}/manifest/epub`, `GET /api/v1/books/{book_id}/manifest/pdf`, `GET /api/v1/books/{book_id}/positions`, and `GET /api/v1/books/{book_id}/resource/{resource}` for Readium WebPub EPUB/PDF readers.
   - Added `GET /api/v1/series/{series_id}/file` to stream a ZIP archive of all books in a series.
-  - Regenerated `docs/openapi.json` to reflect all newly added endpoints.
+  - Regenerated [docs/openapi.json](file:///Users/jbudz/Documents/grimmory-proxy/docs/openapi.json) to reflect all newly added endpoints.
 - **Series Status Computation & Filtering (`ONGOING` / `ENDED`)**:
-  - Computed `status` on series during `SyncService.sync_all_metadata` (`app/services/sync.py`) (`ENDED` for standalone books and series where `books_count == seriesTotal`; `ONGOING` otherwise).
-  - Added `series_status` extraction in `extract_filter_params` (`app/services/filter_utils.py`) (`seriesStatus` in `POST /api/v1/series/list` and `POST /api/v1/series/list/alphabetical-groups`, plus `status` in `GET /api/v1/series` and `GET /api/v1/series/alphabetical-groups`) and SQL filtering in `Database._build_series_where_clause` (`app/database.py`).
+  - Computed `status` on series during [`SyncService.sync_all_metadata`](file:///Users/jbudz/Documents/grimmory-proxy/app/services/sync.py) (`ENDED` for standalone books and series where `books_count == seriesTotal`; `ONGOING` otherwise).
+  - Added `series_status` extraction in [`extract_filter_params`](file:///Users/jbudz/Documents/grimmory-proxy/app/services/filter_utils.py) (`seriesStatus` in `POST /api/v1/series/list` and `POST /api/v1/series/list/alphabetical-groups`, plus `status` in `GET /api/v1/series` and `GET /api/v1/series/alphabetical-groups`) and SQL filtering in [`Database._build_series_where_clause`](file:///Users/jbudz/Documents/grimmory-proxy/app/database.py).
 - **Audiobook Filtering (`SYNC_INCLUDE_AUDIOBOOKS`)**:
-  - Excluded audiobooks (`bookType == "AUDIOBOOK"` or `.m4b`/`.mp3`/`.m4a`/`.ogg`/`.flac`/`.aac`/`.opus` files) during `SyncService.sync_all_metadata` (`app/services/sync.py`) by default (`sync_include_audiobooks=False` in `app/config.py`), automatically marking any previously synced audiobooks as deleted and pruning empty series.
+  - Excluded audiobooks (`bookType == "AUDIOBOOK"` or `.m4b`/`.mp3`/`.m4a`/`.ogg`/`.flac`/`.aac`/`.opus` files) during [`SyncService.sync_all_metadata`](file:///Users/jbudz/Documents/grimmory-proxy/app/services/sync.py) by default (`sync_include_audiobooks=False` in [`Settings`](file:///Users/jbudz/Documents/grimmory-proxy/app/config.py)), automatically marking any previously synced audiobooks as deleted and pruning empty series.
 
 ### Changed
 - **Sync & Progress Code Cleanup**:
-  - Extracted `_derive_remote_read_state` and fixed `_sync_grimmory_read_states` return typing (`-> int`) in `app/services/user_sync.py`.
-  - Extracted `_merge_ci_strings` and `_merge_series_metadata`, removed unused `author_names` tracking, and hoisted `release_memory` imports in `app/services/sync.py`.
+  - Extracted [`_derive_remote_read_state`](file:///Users/jbudz/Documents/grimmory-proxy/app/services/user_sync.py) and fixed `_sync_grimmory_read_states` return typing (`-> int`) in [app/services/user_sync.py](file:///Users/jbudz/Documents/grimmory-proxy/app/services/user_sync.py).
+  - Extracted [`_merge_ci_strings`](file:///Users/jbudz/Documents/grimmory-proxy/app/services/sync.py) and [`_merge_series_metadata`](file:///Users/jbudz/Documents/grimmory-proxy/app/services/sync.py), removed unused `author_names` tracking, and hoisted `release_memory` imports in [app/services/sync.py](file:///Users/jbudz/Documents/grimmory-proxy/app/services/sync.py).
 
 ### Fixed
 - **Constructed Standalone Series Redirects**:
-  - Updated `redirect_series` (`GET /series/{series_id}` in `app/main.py`) and `KomgaMapper.to_series_dto` (`app/services/mapper.py`) so constructed oneshot/standalone series (single book without an explicit Grimmory `seriesName`) redirect to `/book/{bookId}` instead of a non-existent `/series/{seriesName}` page in Grimmory.
+  - Updated [`redirect_series`](file:///Users/jbudz/Documents/grimmory-proxy/app/main.py) (`GET /series/{series_id}`) and [`KomgaMapper.to_series_dto`](file:///Users/jbudz/Documents/grimmory-proxy/app/services/mapper.py) (`links`) so constructed oneshot/standalone series (single book without an explicit Grimmory `seriesName`) redirect to `/book/{bookId}` instead of a non-existent `/series/{seriesName}` page in Grimmory.
 - **Komic & Reader Resume Location Preservation**:
   - Fixed `PageDto` serialization so `width`, `height`, `sizeBytes`, and `size` are always non-null (`int`/`str`), resolving Swift `Codable` decoding failures (`GET /api/v1/books/{book_id}/pages`) in KMReader and Komic.
   - Fixed `_resolve_book_page_count` and `_record_page_read_progress` so books with an unknown (`0` or `NULL`) page count are no longer defaulted to 1 page and prematurely marked `completed=True` on page 1 or mid-book, preventing Komic from jumping back to the start when reopening a book.
@@ -271,11 +329,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 - **User Progress Sync Optimization**:
-  - Updated `UserSyncService._sync_grimmory_read_states` (`app/services/user_sync.py`) to fetch `GET /api/v1/books` once for unrestricted users (falling back to concurrent per-library fetches only when needed or for library-restricted users) and retain only read-progress fields in memory.
+  - Updated [`UserSyncService._sync_grimmory_read_states`](file:///Users/jbudz/Documents/grimmory-proxy/app/services/user_sync.py) to fetch `GET /api/v1/books` once for unrestricted users (falling back to concurrent per-library fetches only when needed or for library-restricted users) and retain only read-progress fields in memory via [`_slim_book_progress`](file:///Users/jbudz/Documents/grimmory-proxy/app/services/user_sync.py).
 - **Catalog Sync Peak RAM & Concurrency**:
-  - Updated `SyncService.sync_all_metadata` (`app/services/sync.py`) to fetch libraries concurrently (semaphore of 4), skip redundant `get_all_books()` calls when libraries succeed, and eagerly clear intermediate `all_books_map`, `books_raw`, and `series_dict` buffers.
+  - Updated [`SyncService.sync_all_metadata`](file:///Users/jbudz/Documents/grimmory-proxy/app/services/sync.py) to fetch libraries concurrently (semaphore of 4), skip redundant `get_all_books()` calls when libraries succeed, and eagerly clear intermediate `all_books_map`, `books_raw`, and `series_dict` buffers.
 - **Thumbnail & Memory Cache Overhead**:
-  - Updated `DiskThumbnailCache` (`app/services/cache.py`) to cache the resolved base directory path instead of calling `os.path.realpath()` 3 times per hit, and added `max_items` + expired-key eviction to `MemoryCache`.
+  - Updated [`DiskThumbnailCache`](file:///Users/jbudz/Documents/grimmory-proxy/app/services/cache.py) to cache the resolved base directory path instead of calling `os.path.realpath()` 3 times per hit, and added `max_items` + expired-key eviction to [`MemoryCache`](file:///Users/jbudz/Documents/grimmory-proxy/app/services/cache.py).
 - **Database Indexes & Query Deduplication**:
   - Added composite SQLite indexes (`idx_books_deleted_series`, `idx_books_deleted_library`, `idx_books_released`, `idx_series_library_sort`, `idx_series_created`, `idx_series_last_modified`, `idx_read_progress_user_date`) in [app/database.py](app/database.py).
   - Extracted shared `_SERIES_PROGRESS_COLS` projection, unified `unpaged` vs paged query execution in `get_series_list` and `get_books_list`, and skipped redundant `SELECT COUNT(*)` queries when `unpaged=True`.
@@ -283,10 +341,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Dependencies
 - Merged open Dependabot PRs updating `fastapi` (`>=0.162.4`), `pydantic` (`>=2.14.3`), `pypdf` (`>=7.0.1`), and `zensical` (`>=0.1.1`).
 
+---
+
 ## [1.12.2] - 2026-11-02
 
 ### Fixed
 - **Client Settings Payload Type Coercion**: Enabled flexible scalar and JSON object coercion in `ClientSettingUserUpdateDto`, `ClientSettingGlobalUpdateDto`, and `ClientSettingDto` (handling numeric values like theme indexes, booleans, nulls, and nested dicts), resolving HTTP 422 Unprocessable Entity errors and connection flickering in clients like MangaBox.
+
+---
 
 ## [1.12.1] - 2026-11-02
 
@@ -305,6 +367,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bumped `pydantic` from `>=2.14.1` to `>=2.14.2` addressing security advisories GHSA-qpmf-fgh3-ff25 and GHSA-3r8g-cqwr-jr29.
 - Bumped `actions/upload-pages-artifact` from `4` to `5` in `.github/workflows/docs.yml`.
 - Bumped `actions/deploy-pages` from `4` to `5` in `.github/workflows/docs.yml`.
+
+---
 
 ## [1.12] - 2026-11-02
 
@@ -395,6 +459,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bumped `pypdf` from `>=6.21.2` to `>=6.21.4`.
 - Bumped `pytest` from `>=9.1.1` to `>=9.2.0`.
 - Bumped `pytest-asyncio` from `>=1.4.0` to `>=1.4.1`.
+
+---
 
 ## [1.11] - 2026-10-27
 
@@ -670,6 +736,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+[Unreleased]: https://github.com/Saetron/grimmory-proxy/compare/v1.14.8...HEAD
+[1.14.8]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.8
 [1.14.7]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.7
 [1.14.6]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.6
 [1.14.5]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.5

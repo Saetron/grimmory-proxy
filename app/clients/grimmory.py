@@ -303,6 +303,15 @@ class GrimmoryClient:
         else:
             self._user_favorites_cache.clear()
 
+    def prune_caches(self) -> int:
+        now = time.time()
+        removed = 0
+        for uid, (cache_ts, _) in list(self._user_favorites_cache.items()):
+            if now - cache_ts >= 30.0:
+                self._user_favorites_cache.pop(uid, None)
+                removed += 1
+        return removed
+
     # ---------------- Streaming & Media ----------------
 
     async def stream_thumbnail(self, book_id: int, token: Optional[str] = None) -> Optional[bytes]:

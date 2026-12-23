@@ -1,6 +1,7 @@
 import io
 import json
 import logging
+import tempfile
 import zipfile
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -15,6 +16,7 @@ from app.services.cache import thumbnail_cache
 from app.services.filter_utils import (
     extract_filter_params,
     parse_library_ids_param,
+    require_library_access,
     resolve_effective_library_ids,
 )
 from app.services.mapper import KomgaMapper
@@ -77,14 +79,14 @@ def get_series_router(db: Database) -> APIRouter:
                     if not series_list:
                         return build_pageable([], page, size, 0, unpaged=unpaged)
 
+                    fav_counts = await db.count_books_by_series_for_book_ids(fav_book_ids)
                     series_dtos: List[SeriesDto] = []
                     for s in series_list:
                         if search and search.lower() not in s["name"].lower():
                             continue
-                        fav_count = await db.count_books_in_series(s["id"], book_ids=fav_book_ids)
                         dto = KomgaMapper.to_series_dto(s)
                         dto.id = f"fav-{user.user_id}-{s['id']}"
-                        dto.booksCount = fav_count
+                        dto.booksCount = fav_counts.get(s["id"], 0)
                         series_dtos.append(dto)
 
                     total = len(series_dtos)
@@ -93,6 +95,7 @@ def get_series_router(db: Database) -> APIRouter:
 
         records, total = await db.get_series_list(
             library_ids=effective_libs,
+            series_ids=series_ids,
             search=search,
             genres=genres,
             tags=tags,
@@ -327,8 +330,7 @@ def get_series_router(db: Database) -> APIRouter:
                 record = await db.find_series_by_id_or_slug(canonical_id, user_id=uid)
             if not record:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Series not found")
-            if not user.is_admin and user.assigned_library_ids and record["library_id"] not in user.assigned_library_ids:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Series not found")
+            require_library_access(user, record.get("library_id"), detail="Series not found")
 
             fav_book_ids = await grimmory_client.get_user_favorite_book_ids(user.user_id, token=user.token)
             fav_count = await db.count_books_in_series(record["id"], book_ids=fav_book_ids)
@@ -343,8 +345,7 @@ def get_series_router(db: Database) -> APIRouter:
         if not record:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Series not found")
 
-        if not user.is_admin and user.assigned_library_ids and record["library_id"] not in user.assigned_library_ids:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Series not found")
+        require_library_access(user, record.get("library_id"), detail="Series not found")
 
         return KomgaMapper.to_series_dto(record)
 
@@ -366,8 +367,7 @@ def get_series_router(db: Database) -> APIRouter:
         if not series:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Series not found")
 
-        if not user.is_admin and user.assigned_library_ids and series["library_id"] not in user.assigned_library_ids:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Series not found")
+        require_library_access(user, series.get("library_id"), detail="Series not found")
 
         fav_book_ids = await grimmory_client.get_user_favorite_book_ids(user.user_id, token=user.token)
         fav_count = await db.count_books_in_series(series["id"], book_ids=fav_book_ids)
@@ -419,8 +419,7 @@ def get_series_router(db: Database) -> APIRouter:
         if not series:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Series not found")
 
-        if not user.is_admin and user.assigned_library_ids and series["library_id"] not in user.assigned_library_ids:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Series not found")
+        require_library_access(user, series.get("library_id"), detail="Series not found")
 
         sort_col, sort_dir = "number", "asc"
         if sort:
@@ -474,6 +473,10 @@ def get_series_router(db: Database) -> APIRouter:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Series thumbnail not found")
             target_series_id = parts[2]
 
+        series = await db.find_series_by_id_or_slug(target_series_id)
+        if series:
+            require_library_access(user, series.get("library_id"), detail="Series not found")
+
         # Check disk cache first
         cached = thumbnail_cache.get_thumbnail("series", series_id)
         if not cached and target_series_id != series_id:
@@ -507,28 +510,46 @@ def get_series_router(db: Database) -> APIRouter:
             series = await db.find_series_by_id_or_slug(series_id, user_id=user.user_id)
         if not series:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Series not found")
-        if not user.is_admin and user.assigned_library_ids and series["library_id"] not in user.assigned_library_ids:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Series not found")
+        require_library_access(user, series.get("library_id"), detail="Series not found")
 
         books = await db.get_books_by_series(series["id"])
         if not books:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No books in series")
 
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
-            for idx, b in enumerate(books, start=1):
-                raw_bytes = await grimmory_client.download_book_bytes(b["id"], token=user.token)
-                if not raw_bytes:
-                    continue
-                b_type = (b.get("book_type") or "").upper()
-                ext = "epub" if b_type == "EPUB" else ("pdf" if b_type == "PDF" else "cbz")
-                safe_name = str(b.get("name") or f"book-{b['id']}").replace("/", "_").replace("\\", "_")
-                zf.writestr(f"{idx:03d} - {safe_name}.{ext}", raw_bytes)
+        spooled = tempfile.SpooledTemporaryFile(max_size=16 * 1024 * 1024)
+        try:
+            with zipfile.ZipFile(spooled, "w", compression=zipfile.ZIP_STORED) as zf:
+                for idx, b in enumerate(books, start=1):
+                    resp = await grimmory_client.download_book_stream(b["id"], token=user.token)
+                    try:
+                        b_type = (b.get("book_type") or "").upper()
+                        ext = "epub" if b_type == "EPUB" else ("pdf" if b_type == "PDF" else "cbz")
+                        safe_name = str(b.get("name") or f"book-{b['id']}").replace("/", "_").replace("\\", "_")
+                        with zf.open(f"{idx:03d} - {safe_name}.{ext}", "w") as entry:
+                            async for chunk in resp.aiter_bytes(chunk_size=65536):
+                                if chunk:
+                                    entry.write(chunk)
+                    finally:
+                        if hasattr(resp, "aclose"):
+                            await resp.aclose()
+            spooled.seek(0)
+        except Exception:
+            spooled.close()
+            raise
 
-        buf.seek(0)
+        async def _stream_spooled():
+            try:
+                while True:
+                    chunk = spooled.read(65536)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                spooled.close()
+
         series_name = str(series.get("name") or series["id"]).replace('"', "").replace("/", "_")
         return StreamingResponse(
-            buf,
+            _stream_spooled(),
             media_type="application/zip",
             headers={"Content-Disposition": f'attachment; filename="{series_name}.zip"'},
         )

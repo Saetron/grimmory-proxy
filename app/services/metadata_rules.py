@@ -1,10 +1,12 @@
 import asyncio
 import json
 import logging
+import os
 import random
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 
 import httpx
@@ -2706,3 +2708,72 @@ class MetadataRuleService:
             "mode": "writeback" if writeback else "local",
             "message": "Metadata rule job started.",
         }
+
+
+PORTABLE_RULE_KEYS = (
+    "name", "enabled", "source_field", "match_type", "match_pattern",
+    "conditions", "action", "target_field", "target_value", "age_rating",
+    "content_rating", "age_rating_mode", "library_id", "stop_on_match",
+)
+
+
+def export_portable_rules(rules: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [{k: r.get(k) for k in PORTABLE_RULE_KEYS} for r in rules]
+
+
+async def save_rules_file(db: Database, rules_path: Optional[Path] = None) -> Path:
+    """Persist all metadata rules to metadata_rules.json atomically."""
+    target = Path(rules_path) if rules_path is not None else settings.resolve_rules_path()
+    rules = await db.get_metadata_rules(enabled_only=False)
+    payload = {
+        "version": settings.app_version,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "rules": export_portable_rules(rules),
+    }
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_suffix(target.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp_path, target)
+    return target
+
+
+async def restore_rules_file_if_empty(db: Database, rules_path: Optional[Path] = None) -> int:
+    """
+    If DB has rules and metadata_rules.json does not exist yet, seed the JSON file.
+    If DB has 0 rules and metadata_rules.json exists, restore valid rules into SQLite.
+    """
+    target = Path(rules_path) if rules_path is not None else settings.resolve_rules_path()
+    existing = await db.get_metadata_rules(enabled_only=False)
+    if existing:
+        if not target.exists():
+            await save_rules_file(db, target)
+        return 0
+
+    if not target.exists():
+        return 0
+
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.warning(f"Failed to read metadata rules file {target}: {exc}")
+        return 0
+
+    raw_rules = raw.get("rules") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    if not isinstance(raw_rules, list) or not raw_rules:
+        return 0
+
+    valid_rules: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw_rules):
+        if not isinstance(item, dict):
+            continue
+        try:
+            valid_rules.append(validate_rule_payload(item, partial=False))
+        except ValueError as exc:
+            logger.warning(f"Skipping invalid rule #{idx + 1} in {target}: {exc}")
+
+    if not valid_rules:
+        return 0
+
+    await db.replace_or_append_metadata_rules(valid_rules, mode="replace")
+    logger.info(f"Restored {len(valid_rules)} metadata rule(s) from {target}")
+    return len(valid_rules)

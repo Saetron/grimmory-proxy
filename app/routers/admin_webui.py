@@ -478,6 +478,14 @@ def get_admin_router(
         except Exception:
             thumb_count, thumb_bytes = 0, 0
 
+        from app.services.memory import get_memory_telemetry
+        mem_telemetry = get_memory_telemetry(db)
+
+        try:
+            catalog_audit = await asyncio.wait_for(db.get_catalog_audit(limit=25), timeout=8.0)
+        except Exception:
+            catalog_audit = {"summary": {}, "samples": {}}
+
         return templates.TemplateResponse(
             request=request,
             name="stats.html",
@@ -487,6 +495,8 @@ def get_admin_router(
                 "stats": stats,
                 "thumbnail_count": thumb_count,
                 "thumbnail_bytes": thumb_bytes,
+                "memory_telemetry": mem_telemetry,
+                "catalog_audit": catalog_audit,
                 "image_compression": {
                     "enabled": settings.image_compression_enabled,
                     "format": settings.image_compression_format,
@@ -514,9 +524,17 @@ def get_admin_router(
             )
         except Exception:
             thumb_count, thumb_bytes = 0, 0
+        from app.services.memory import get_memory_telemetry
+        mem_telemetry = get_memory_telemetry(db)
+        try:
+            catalog_audit = await asyncio.wait_for(db.get_catalog_audit(limit=25), timeout=8.0)
+        except Exception:
+            catalog_audit = {"summary": {}, "samples": {}}
         return {
             "stats": detailed_stats,
             "thumbnails": {"count": thumb_count, "bytes": thumb_bytes},
+            "memory_telemetry": mem_telemetry,
+            "catalog_audit": catalog_audit,
             "image_compression": {
                 "enabled": settings.image_compression_enabled,
                 "format": settings.image_compression_format,
@@ -527,6 +545,21 @@ def get_admin_router(
                 "cache_stats": image_compressor.get_cache_stats(),
             },
         }
+
+    @router.get("/admin/api/audit")
+    async def get_catalog_audit_endpoint(
+        request: Request,
+        limit: int = Query(50, ge=1, le=200),
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        return await db.get_catalog_audit(limit=limit)
+
+    @router.post("/admin/api/audit/cleanup-orphans")
+    async def cleanup_orphaned_mappings_endpoint(request: Request) -> Dict[str, Any]:
+        user = await require_admin_session(request)
+        removed = await db.cleanup_orphaned_book_mappings()
+        logger.info(f"Admin '{user.username}' cleaned up {removed} orphaned book_provider_mappings row(s)")
+        return {"success": True, "removed": removed}
 
     @router.get("/pages", response_class=HTMLResponse, include_in_schema=False)
     @router.get("/admin/pages", response_class=HTMLResponse, include_in_schema=False)
@@ -799,13 +832,14 @@ def get_admin_router(
             logger.warning(f"Error during manual WAL checkpoint: {e}")
 
         from app.services.memory import release_memory
-        release_memory()
+        mem_result = release_memory()
 
         stats = await db.get_stats()
         return {
             "success": True,
             "message": "WAL checkpoint completed and memory reclaimed successfully.",
             "stats": stats,
+            "memory": mem_result,
         }
 
     @router.post("/admin/api/purge-and-refresh")
@@ -982,7 +1016,7 @@ def get_admin_router(
         cfg_dict = settings.to_config_dict()
         cfg_path = str(settings.resolve_config_path())
         raw_json_str = json.dumps(cfg_dict, indent=2)
-        from app.services.metadata_mapping import ALL_PROVIDERS
+        from app.services.metadata_mapping import ALL_PROVIDERS, get_mappings_backup_status
 
         libraries = await db.get_libraries()
 
@@ -994,6 +1028,9 @@ def get_admin_router(
                 "active_page": "settings",
                 "settings": cfg_dict,
                 "config_path": cfg_path,
+                "rules_path": str(settings.resolve_rules_path()),
+                "mappings_path": str(settings.resolve_mappings_path()),
+                "mappings_backup_status": get_mappings_backup_status(),
                 "raw_json": raw_json_str,
                 "libraries": libraries,
                 "all_providers": list(ALL_PROVIDERS),
@@ -1059,6 +1096,8 @@ def get_admin_router(
             or "bookwalker_update_interval_hours" in updates
         ):
             metadata_mapping_service.notify_db_schedule_changed()
+        if metadata_mapping_service is not None and "mappings_backup_interval_minutes" in updates:
+            metadata_mapping_service.notify_mappings_backup_schedule_changed()
 
         logger.info(f"Admin '{user.username}' saved configuration to {settings.resolve_config_path()}")
         return {
@@ -1439,5 +1478,170 @@ def get_admin_router(
 
         logger.info(f"Admin '{user.username}' cleared log buffer ({log_type})")
         return {"success": True, "message": f"Logs cleared ({log_type})."}
+
+    # ---------------- Notifications Test & Full Backup/Restore ----------------
+
+    @router.post("/admin/api/notifications/test")
+    async def test_notifications_endpoint(request: Request) -> Dict[str, Any]:
+        await require_admin_session(request)
+        overrides: Dict[str, str] = {}
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                for key in (
+                    "notification_webhook_url",
+                    "notification_discord_webhook_url",
+                    "notification_ntfy_url",
+                    "notification_pushover_token",
+                    "notification_pushover_user",
+                ):
+                    if key in body and body[key] is not None:
+                        overrides[key] = str(body[key])
+        except Exception:
+            pass
+        from app.services.notifications import notification_service
+        return await notification_service.send_notification(
+            event="test",
+            title="Grimmory Proxy Test Notification",
+            message="Notifications are configured and working properly.",
+            force=True,
+            overrides=overrides or None,
+        )
+
+    @router.get("/admin/api/backup/export")
+    async def export_backup_endpoint(
+        request: Request,
+        include_secrets: bool = Query(False),
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        from app.services.metadata_rules import export_portable_rules
+
+        cfg_out = settings.to_config_dict()
+        secret_fields = ("sync_password", "koakuma_api_key", "google_books_api_key", "notification_pushover_token")
+        if not include_secrets:
+            for sf in secret_fields:
+                if cfg_out.get(sf):
+                    cfg_out[sf] = ""
+
+        rules = await db.get_metadata_rules(enabled_only=False)
+        mapping_backup = await db.export_mapping_backup()
+        return {
+            "format": "grimmory-proxy-backup",
+            "version": settings.app_version,
+            "exported_at": datetime.now(timezone.utc).isoformat(),
+            "include_secrets": bool(include_secrets),
+            "settings": cfg_out,
+            "metadata_rules": export_portable_rules(rules),
+            "mapping_queue": mapping_backup["mapping_queue"],
+            "book_provider_mappings": mapping_backup["book_provider_mappings"],
+        }
+
+    @router.post("/admin/api/backup/import")
+    async def import_backup_endpoint(request: Request) -> Dict[str, Any]:
+        user = await require_admin_session(request)
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON backup payload")
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Backup payload must be a JSON object")
+
+        mode = str(body.get("mode") or "merge").strip().lower()
+        if mode not in ("merge", "replace"):
+            raise HTTPException(status_code=400, detail="mode must be 'merge' or 'replace'")
+
+        restored: Dict[str, Any] = {
+            "settings_updated": False,
+            "metadata_rules": 0,
+            "mapping_queue": 0,
+            "book_provider_mappings": 0,
+        }
+
+        if isinstance(body.get("settings"), dict):
+            settings.save_config_file(body["settings"])
+            restored["settings_updated"] = True
+            if metadata_rule_service is not None:
+                metadata_rule_service.notify_schedule_changed()
+            if metadata_mapping_service is not None:
+                metadata_mapping_service.notify_db_schedule_changed()
+
+        if isinstance(body.get("metadata_rules"), list):
+            from app.services.metadata_rules import save_rules_file, validate_rule_payload
+            validated_rules: List[Dict[str, Any]] = []
+            for idx, r in enumerate(body["metadata_rules"]):
+                if not isinstance(r, dict):
+                    raise HTTPException(status_code=400, detail=f"metadata_rules[{idx}]: object required")
+                try:
+                    validated_rules.append(validate_rule_payload(r, partial=False))
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=f"metadata_rules[{idx}]: {exc}") from exc
+            rule_mode = "replace" if mode == "replace" else "append"
+            await db.replace_or_append_metadata_rules(validated_rules, mode=rule_mode)
+            try:
+                await save_rules_file(db)
+            except Exception as exc:
+                logger.warning(f"Failed saving metadata_rules.json after backup import: {exc}")
+            restored["metadata_rules"] = len(validated_rules)
+
+        q_items = body.get("mapping_queue") if isinstance(body.get("mapping_queue"), list) else []
+        b_maps = body.get("book_provider_mappings") if isinstance(body.get("book_provider_mappings"), list) else []
+        if q_items or b_maps or mode == "replace":
+            if isinstance(body.get("mapping_queue"), list) or isinstance(body.get("book_provider_mappings"), list):
+                m_res = await db.import_mapping_backup(q_items, b_maps, mode=mode)
+                restored["mapping_queue"] = m_res["mapping_queue"]
+                restored["book_provider_mappings"] = m_res["book_provider_mappings"]
+
+        logger.info(f"Admin '{user.username}' restored backup (mode={mode}): {restored}")
+        return {
+            "success": True,
+            "mode": mode,
+            "restored": restored,
+            "message": f"Backup restored ({mode}): {restored['metadata_rules']} rule(s), {restored['mapping_queue']} queue item(s), {restored['book_provider_mappings']} book mapping(s).",
+        }
+
+    @router.get("/admin/api/backup/mappings/status")
+    async def get_mappings_backup_status_endpoint(request: Request) -> Dict[str, Any]:
+        await require_admin_session(request)
+        from app.services.metadata_mapping import get_mappings_backup_status
+        return get_mappings_backup_status()
+
+    @router.post("/admin/api/backup/mappings/save")
+    async def save_mappings_backup_endpoint(request: Request) -> Dict[str, Any]:
+        user = await require_admin_session(request)
+        from app.services.metadata_mapping import get_mappings_backup_status, save_mappings_file
+        info = await save_mappings_file(db)
+        logger.info(f"Admin '{user.username}' saved mappings backup to {info['path']}")
+        return {
+            "success": True,
+            **info,
+            "status": get_mappings_backup_status(),
+            "message": f"Saved {info['mapping_queue']} queue item(s) and {info['book_provider_mappings']} book mapping(s) to {info['path']}.",
+        }
+
+    @router.post("/admin/api/backup/mappings/restore")
+    async def restore_mappings_backup_endpoint(request: Request) -> Dict[str, Any]:
+        user = await require_admin_session(request)
+        mode = "merge"
+        try:
+            body = await request.json()
+            if isinstance(body, dict) and body.get("mode"):
+                mode = str(body["mode"]).strip().lower()
+        except Exception:
+            pass
+        from app.services.metadata_mapping import get_mappings_backup_status, restore_mappings_file
+        try:
+            res = await restore_mappings_file(db, mode=mode)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        restored = res["restored"]
+        logger.info(f"Admin '{user.username}' restored mappings from {res['path']} (mode={mode}): {restored}")
+        return {
+            "success": True,
+            **res,
+            "status": get_mappings_backup_status(),
+            "message": f"Restored {restored['mapping_queue']} queue item(s) and {restored['book_provider_mappings']} book mapping(s) ({mode}).",
+        }
 
     return router

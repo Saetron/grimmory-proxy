@@ -7,9 +7,11 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.clients.grimmory import grimmory_client
+from app.config import settings
 from app.database import Database
 from app.models.internal import UserSession
 from app.services.auth import AuthService
+from app.services.filter_utils import require_library_access
 from app.services.koreader_utils import (
     build_grimmory_progress_request,
     format_koreader_progress,
@@ -59,6 +61,7 @@ def get_koreader_router(db: Database) -> APIRouter:
         book = await db.find_book_for_koreader(book_hash)
         if not book:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
+        require_library_access(user, book.get("library_id"), detail="Book not found")
 
         book_id = book["id"]
         page_count = book.get("page_count", 0) or 1
@@ -119,6 +122,7 @@ def get_koreader_router(db: Database) -> APIRouter:
         book = await db.find_book_for_koreader(doc_hash)
         if not book:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
+        require_library_access(user, book.get("library_id"), detail="Book not found")
 
         book_id = book["id"]
         page_count = book.get("page_count", 0) or 1
@@ -162,11 +166,13 @@ def get_koreader_router(db: Database) -> APIRouter:
             timestamp=now_str,
         )
 
+        eff_token = None if (settings.sync_username and user.username == settings.sync_username) else user.token
+
         async def _forward_upstream():
             try:
-                await grimmory_client.update_read_progress(req, token=user.token)
+                await grimmory_client.update_read_progress(req, token=eff_token)
                 await grimmory_client.update_read_status(
-                    [book_id], "READ" if completed else "READING", token=user.token
+                    [book_id], "READ" if completed else "READING", token=eff_token
                 )
             except Exception as e:
                 logger.warning(f"Failed to update Grimmory progress from KOReader: {e}")
@@ -175,7 +181,7 @@ def get_koreader_router(db: Database) -> APIRouter:
                     doc_hash,
                     raw_prog,
                     perc_0_to_1,
-                    token=user.token,
+                    token=eff_token,
                     device=payload.get("device", "KOReader"),
                     device_id=payload.get("device_id") or payload.get("deviceId", "KOReader"),
                 )

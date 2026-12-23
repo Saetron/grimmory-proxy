@@ -16,6 +16,7 @@ from app.models.komga import (
     TachiyomiReadProgressUpdateV2Dto,
 )
 from app.services.auth import AuthService
+from app.services.filter_utils import require_library_access
 from app.services.koreader_utils import (
     build_grimmory_progress_request,
     schedule_koreader_progress_sync,
@@ -91,12 +92,18 @@ def get_progress_router(db: Database) -> APIRouter:
                 await db.update_book_page_count(book_id, page_count)
         return page_count if page_count > 0 else 0
 
-    async def _resolve_series_or_404(series_id: str, user_id: Optional[int] = None) -> Dict[str, Any]:
+    async def _resolve_series_or_404(
+        series_id: str,
+        user: Optional[UserSession] = None,
+        user_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
         series = await db.get_series_by_id(series_id, user_id=user_id)
         if not series:
             series = await db.find_series_by_id_or_slug(series_id, user_id=user_id)
         if not series:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Series not found")
+        if user is not None:
+            require_library_access(user, series.get("library_id"), detail="Series not found")
         return series
 
     async def _clear_book_progress(user: UserSession, book_id: int) -> None:
@@ -113,6 +120,11 @@ def get_progress_router(db: Database) -> APIRouter:
         book_id: int,
         user: UserSession = Depends(AuthService.require_user),
     ) -> ReadProgressDto:
+        if not user.is_admin and user.assigned_library_ids:
+            rec_check = await db.get_book_by_id(book_id)
+            if rec_check:
+                require_library_access(user, rec_check.get("library_id"), detail="Book not found")
+
         # Check local database read progress first
         local_prog = await db.get_book_read_progress(user.user_id, book_id)
         if local_prog:
@@ -149,6 +161,8 @@ def get_progress_router(db: Database) -> APIRouter:
     ) -> Response:
         dto = update_dto if update_dto is not None else ReadProgressUpdateDto(completed=True)
         record = await db.get_book_by_id(book_id)
+        if record:
+            require_library_access(user, record.get("library_id"), detail="Book not found")
         known_page_count = await _resolve_book_page_count(book_id, record)
         page_count = known_page_count if known_page_count > 0 else 1
 
@@ -242,6 +256,10 @@ def get_progress_router(db: Database) -> APIRouter:
         book_id: int,
         user: UserSession = Depends(AuthService.require_user),
     ) -> Response:
+        if not user.is_admin and user.assigned_library_ids:
+            record = await db.get_book_by_id(book_id)
+            if record:
+                require_library_access(user, record.get("library_id"), detail="Book not found")
         await _clear_book_progress(user, book_id)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -258,7 +276,7 @@ def get_progress_router(db: Database) -> APIRouter:
         """
         Mark all books for a series as read (or unread if completed=False).
         """
-        series = await _resolve_series_or_404(series_id)
+        series = await _resolve_series_or_404(series_id, user=user)
 
         books = await db.get_books_by_series(series["id"])
         if not books:
@@ -300,7 +318,7 @@ def get_progress_router(db: Database) -> APIRouter:
         """
         Mark all books in a series as unread.
         """
-        series = await _resolve_series_or_404(series_id)
+        series = await _resolve_series_or_404(series_id, user=user)
 
         books = await db.get_books_by_series(series["id"])
         if not books:
@@ -321,7 +339,7 @@ def get_progress_router(db: Database) -> APIRouter:
         series_id: str,
         user: UserSession = Depends(AuthService.require_user),
     ) -> TachiyomiReadProgressV2Dto:
-        series = await _resolve_series_or_404(series_id, user_id=user.user_id)
+        series = await _resolve_series_or_404(series_id, user=user, user_id=user.user_id)
 
         books = await db.get_books_by_series(series["id"])
         books_count = len(books)
@@ -348,7 +366,7 @@ def get_progress_router(db: Database) -> APIRouter:
         update_dto: TachiyomiReadProgressUpdateV2Dto,
         user: UserSession = Depends(AuthService.require_user),
     ) -> Response:
-        series = await _resolve_series_or_404(series_id)
+        series = await _resolve_series_or_404(series_id, user=user)
 
         books = await db.get_books_by_series(series["id"])
         if not books:
@@ -400,6 +418,7 @@ def get_progress_router(db: Database) -> APIRouter:
         record = await db.get_book_by_id(book_id)
         if not record:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
+        require_library_access(user, record.get("library_id"), detail="Book not found")
 
         prog = await db.get_r2_progression(user.user_id, book_id)
         local_prog = await db.get_book_read_progress(user.user_id, book_id)
@@ -470,6 +489,7 @@ def get_progress_router(db: Database) -> APIRouter:
         record = await db.get_book_by_id(book_id)
         if not record:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
+        require_library_access(user, record.get("library_id"), detail="Book not found")
 
         known_page_count = await _resolve_book_page_count(book_id, record)
         page_count = known_page_count if known_page_count > 0 else 1
@@ -576,6 +596,10 @@ def get_progress_router(db: Database) -> APIRouter:
         book_id: int,
         user: UserSession = Depends(AuthService.require_user),
     ) -> Response:
+        if not user.is_admin and user.assigned_library_ids:
+            record = await db.get_book_by_id(book_id)
+            if record:
+                require_library_access(user, record.get("library_id"), detail="Book not found")
         await _clear_book_progress(user, book_id)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 

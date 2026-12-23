@@ -237,6 +237,11 @@ class MangaBakaDumpManager:
                         artifact.unlink()
                 except OSError:
                     pass
+            try:
+                from app.services.memory import release_memory
+                release_memory(clear_caches=False)
+            except Exception:
+                pass
 
     @staticmethod
     def _extract_and_index_sqlite(zip_path: Path, out_sqlite_path: Path, fallback_count: int) -> int:
@@ -254,6 +259,8 @@ class MangaBakaDumpManager:
 
         conn = sqlite3.connect(str(out_sqlite_path))
         try:
+            conn.execute("PRAGMA cache_size = -2000")
+            conn.execute("PRAGMA mmap_size = 0")
             try:
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_mb_series_titles_title_nocase ON series_titles(title COLLATE NOCASE)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_mb_series_links_url ON series_links(url)")
@@ -264,6 +271,10 @@ class MangaBakaDumpManager:
             row = cur.fetchone()
             return int(row[0]) if row and row[0] else fallback_count
         finally:
+            try:
+                conn.execute("PRAGMA shrink_memory")
+            except sqlite3.Error:
+                pass
             conn.close()
 
     def start_download(self, force: bool = False) -> Dict[str, Any]:
@@ -315,6 +326,8 @@ class MangaBakaProvider(BaseMetadataProvider):
         p = self._db_path()
         conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA cache_size = -2000")
+        conn.execute("PRAGMA mmap_size = 0")
         return conn
 
     @staticmethod

@@ -3075,3 +3075,269 @@ async def test_reset_stale_fetching_also_resets_applying_to_pending_review():
         assert refreshed["status"] == "pending_review"
     finally:
         await app_db.delete_mapping_queue_item(qid)
+
+
+@pytest.mark.asyncio
+async def test_bookwalker_series_book_links_in_book_overview_and_backfill(tmp_path, monkeypatch):
+    """
+    Verifies that when a series is matched with BOOK☆WALKER:
+    1. Applying via bookwalker-series-apply shows book-specific volume/chapter URLs in the
+       Manual Match Table Books view (`GET /admin/api/mapping/catalog?target_type=book`),
+       excludes mapped books from `unmapped_only=true`, keeps skipped books unmapped,
+       prefers saved URLs in `bookwalker-series-map`, and clears stale URLs when skipped.
+    2. Legacy applied BookWalker series with no `book_provider_mappings` rows are automatically
+       backfilled locally (from the local BookWalker SQLite DB or stored `proposed_metadata.extra.entries`)
+       with zero live HTTP calls.
+    3. Direct book-level `manual-match` overrides the series-derived mapping in the Books overview.
+    """
+    bw_db_file = tmp_path / "bkwk_overview_test.sqlite"
+    _create_mock_bookwalker_db(bw_db_file)
+    temp_bw_mgr = BookWalkerDumpManager(db_path=str(bw_db_file))
+
+    await app_db.connect()
+    AuthService.cache_session(_admin_session())
+    admin_headers = {"Authorization": "Bearer tok_mapping_admin"}
+
+    orig_bw_mgr = metadata_mapping_service.bookwalker_manager
+    orig_bw_prov_mgr = metadata_mapping_service.bookwalker_provider.dump_manager
+    orig_db_sig = metadata_mapping_service._bw_backfill_db_sig
+    orig_checked = dict(metadata_mapping_service._bw_backfill_checked)
+    orig_wb = settings.mapping_writeback_enabled
+    orig_rules = settings.mapping_apply_rules
+
+    metadata_mapping_service.bookwalker_manager = temp_bw_mgr
+    metadata_mapping_service.bookwalker_provider.dump_manager = temp_bw_mgr
+    metadata_mapping_service._bw_backfill_db_sig = None
+    metadata_mapping_service._bw_backfill_checked.clear()
+    settings.mapping_writeback_enabled = False
+    settings.mapping_apply_rules = False
+
+    async def _forbid_http(*args, **kwargs):
+        raise AssertionError("Book overview backfill must never make live HTTP calls")
+
+    monkeypatch.setattr(metadata_mapping_service.bookwalker_provider, "fetch_series_entries", _forbid_http)
+
+    created_qids = []
+    lib_id = 98
+    book_ids = [9801, 9802, 9803, 9804, 9805, 9806]
+    series_ids = ["980-nia", "981-legacy-db", "982-legacy-entries"]
+
+    try:
+        await app_db.upsert_libraries([{"id": lib_id, "name": "BWOverviewLib", "paths": [{"path": "/bwov"}]}])
+        await app_db.upsert_series_batch([
+            {"id": "980-nia", "library_id": lib_id, "name": "Nia Liston: The Merciless Maiden", "slug": "nia-ov-98", "books_count": 3, "raw_json": "{}"},
+            {"id": "981-legacy-db", "library_id": lib_id, "name": "Nia Liston Legacy DB", "slug": "nia-leg-db-98", "books_count": 2, "raw_json": "{}"},
+            {"id": "982-legacy-entries", "library_id": lib_id, "name": "Fallback Series", "slug": "fb-leg-98", "books_count": 1, "raw_json": "{}"},
+        ])
+        await app_db.upsert_books_batch([
+            {
+                "id": 9801, "series_id": "980-nia", "library_id": lib_id,
+                "name": "Nia Liston: The Merciless Maiden Volume 1", "number": 1.0,
+                "raw_json": json.dumps({"id": 9801, "metadata": {"title": "Nia Liston: The Merciless Maiden Volume 1"}}),
+            },
+            {
+                "id": 9802, "series_id": "980-nia", "library_id": lib_id,
+                "name": "Nia Liston: The Merciless Maiden Volume 2", "number": 2.0,
+                "raw_json": json.dumps({"id": 9802, "metadata": {"title": "Nia Liston: The Merciless Maiden Volume 2"}}),
+            },
+            {
+                "id": 9803, "series_id": "980-nia", "library_id": lib_id,
+                "name": "Nia Liston: Special Extra", "number": 99.0,
+                "raw_json": json.dumps({"id": 9803, "metadata": {"title": "Nia Liston: Special Extra"}}),
+            },
+            {
+                "id": 9804, "series_id": "981-legacy-db", "library_id": lib_id,
+                "name": "Nia Liston Volume 1", "number": 1.0,
+                "raw_json": json.dumps({"id": 9804, "metadata": {"title": "Nia Liston Volume 1"}}),
+            },
+            {
+                "id": 9805, "series_id": "981-legacy-db", "library_id": lib_id,
+                "name": "Nia Liston Volume 2", "number": 2.0,
+                "raw_json": json.dumps({"id": 9805, "metadata": {"title": "Nia Liston Volume 2"}}),
+            },
+            {
+                "id": 9806, "series_id": "982-legacy-entries", "library_id": lib_id,
+                "name": "Fallback Series Vol 1", "number": 1.0,
+                "raw_json": json.dumps({"id": 9806, "metadata": {"title": "Fallback Series Vol 1"}}),
+            },
+        ])
+
+        ser_url = "https://bookwalker.com/series/30TVF0GJSM1G/nia-liston-the-merciless-maiden"
+        vol1_url = "https://bookwalker.com/volume/23D2B0KW0X50/nia-liston-the-merciless-maiden-volume-1"
+        vol2_url = "https://bookwalker.com/volume/NIAVOL0002/nia-liston-the-merciless-maiden-volume-2"
+        fb_vol1_url = "https://bookwalker.com/volume/FBVOL0001/fallback-series-volume-1"
+
+        # Series 1: applied via bookwalker-series-apply (9801->vol1, 9802->vol2, 9803 skipped)
+        q1 = await app_db.upsert_manual_mapping_item({
+            "target_type": "series", "target_id": "980-nia", "library_id": lib_id,
+            "target_name": "Nia Liston: The Merciless Maiden", "series_name": "Nia Liston: The Merciless Maiden",
+            "providers": ["bookwalker"],
+        })
+        created_qids.append(q1["id"])
+        await app_db.update_mapping_queue_item(q1["id"], {
+            "status": "pending_review", "selected_provider": "bookwalker", "selected_url": ser_url,
+            "proposed_metadata": {"provider": "bookwalker", "external_id": "30TVF0GJSM1G", "url": ser_url, "title": "Nia Liston: The Merciless Maiden"},
+        })
+
+        # Series 2: legacy applied series with NO book_provider_mappings rows (backfilled from local BW DB)
+        q2 = await app_db.upsert_manual_mapping_item({
+            "target_type": "series", "target_id": "981-legacy-db", "library_id": lib_id,
+            "target_name": "Nia Liston Legacy DB", "series_name": "Nia Liston Legacy DB",
+            "providers": ["bookwalker"],
+        })
+        created_qids.append(q2["id"])
+        await app_db.update_mapping_queue_item(q2["id"], {
+            "status": "applied", "selected_provider": "bookwalker", "selected_url": ser_url,
+            "proposed_metadata": {"provider": "bookwalker", "external_id": "30TVF0GJSM1G", "url": ser_url, "title": "Nia Liston: The Merciless Maiden"},
+        })
+
+        # Series 3: legacy applied series missing from local BW DB (backfilled from proposed_metadata.extra.entries)
+        q3 = await app_db.upsert_manual_mapping_item({
+            "target_type": "series", "target_id": "982-legacy-entries", "library_id": lib_id,
+            "target_name": "Fallback Series", "series_name": "Fallback Series",
+            "providers": ["bookwalker"],
+        })
+        created_qids.append(q3["id"])
+        await app_db.update_mapping_queue_item(q3["id"], {
+            "status": "applied", "selected_provider": "bookwalker",
+            "selected_url": "https://bookwalker.com/series/NOEXIST123/fallback-series",
+            "proposed_metadata": {
+                "provider": "bookwalker", "external_id": "NOEXIST123",
+                "url": "https://bookwalker.com/series/NOEXIST123/fallback-series",
+                "title": "Fallback Series",
+                "extra": {
+                    "entries": [
+                        {"external_id": "FBVOL0001", "kind": "volume", "url": fb_vol1_url, "label": "Fallback Series Volume 1", "number": 1.0}
+                    ]
+                },
+            },
+        })
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # 1. Apply Series 1 with explicit mappings (9801 deliberately mapped to vol2 to prove saved URL preference later)
+            apply_res = await client.post(
+                f"/admin/api/mapping/queue/{q1['id']}/bookwalker-series-apply",
+                json={
+                    "mappings": [
+                        {"book_id": 9801, "url": vol2_url},
+                        {"book_id": 9802, "url": vol1_url},
+                        {"book_id": 9803, "url": None, "use_series_fallback": False},
+                    ],
+                    "apply_rules": False,
+                    "writeback": False,
+                },
+                headers=admin_headers,
+            )
+            assert apply_res.status_code == 200
+
+            # 2. Fetch Books overview — triggers local backfill for Series 2 & 3 without live HTTP
+            cat_res = await client.get(f"/admin/api/mapping/catalog?target_type=book&library_id={lib_id}&size=50", headers=admin_headers)
+            assert cat_res.status_code == 200
+            by_id = {row["target_id"]: row for row in cat_res.json()["items"]}
+
+            # Series 1 explicit mappings
+            assert by_id["9801"]["selected_url"] == vol2_url
+            assert by_id["9801"]["selected_provider"] == "bookwalker"
+            assert by_id["9801"]["queue_status"] == "applied"
+            assert by_id["9801"]["queue_id"] == q1["id"]
+            assert by_id["9801"]["mapped_via_series"] is True
+
+            assert by_id["9802"]["selected_url"] == vol1_url
+            assert by_id["9802"]["mapped_via_series"] is True
+
+            # Skipped book stays unmapped (not auto-filled by backfill)
+            assert by_id["9803"]["selected_url"] is None
+            assert by_id["9803"]["queue_status"] is None
+            assert by_id["9803"]["mapped_via_series"] is False
+
+            # Series 2 backfilled from local BW SQLite DB
+            assert by_id["9804"]["selected_url"] == vol1_url
+            assert by_id["9804"]["queue_id"] == q2["id"]
+            assert by_id["9804"]["mapped_via_series"] is True
+            assert by_id["9805"]["selected_url"] == vol2_url
+            assert by_id["9805"]["mapped_via_series"] is True
+
+            # Series 3 backfilled from proposed_metadata.extra.entries
+            assert by_id["9806"]["selected_url"] == fb_vol1_url
+            assert by_id["9806"]["queue_id"] == q3["id"]
+            assert by_id["9806"]["mapped_via_series"] is True
+
+            # unmapped_only excludes mapped books and keeps only 9803
+            unmapped_res = await client.get(
+                f"/admin/api/mapping/catalog?target_type=book&library_id={lib_id}&unmapped_only=true",
+                headers=admin_headers,
+            )
+            assert unmapped_res.status_code == 200
+            assert [r["target_id"] for r in unmapped_res.json()["items"]] == ["9803"]
+
+            # Restore fetch_series_entries for plan endpoint check
+            async def _fake_entries(url):
+                return {
+                    "entries": [
+                        {"external_id": "23D2B0KW0X50", "kind": "volume", "url": vol1_url, "label": "Volume 1", "number": 1.0},
+                        {"external_id": "NIAVOL0002", "kind": "volume", "url": vol2_url, "label": "Volume 2", "number": 2.0},
+                    ]
+                }
+
+            monkeypatch.setattr(
+                metadata_mapping_service.bookwalker_provider,
+                "fetch_series_entries",
+                _fake_entries,
+            )
+            plan_res = await client.get(f"/admin/api/mapping/queue/{q1['id']}/bookwalker-series-map", headers=admin_headers)
+            assert plan_res.status_code == 200
+            plan_by_id = {b["book_id"]: b for b in plan_res.json()["books"]}
+            assert plan_by_id[9801]["suggested_url"] == vol2_url
+            assert plan_by_id[9802]["suggested_url"] == vol1_url
+
+            # Re-applying with 9802 skipped clears its stale book_provider_mappings row
+            reapply_res = await client.post(
+                f"/admin/api/mapping/queue/{q1['id']}/bookwalker-series-apply",
+                json={
+                    "mappings": [
+                        {"book_id": 9801, "url": vol1_url},
+                        {"book_id": 9802, "url": None, "use_series_fallback": False},
+                    ],
+                    "apply_rules": False,
+                    "writeback": False,
+                },
+                headers=admin_headers,
+            )
+            assert reapply_res.status_code == 200
+            saved_after = await app_db.get_book_provider_mappings_for_series("980-nia", "bookwalker")
+            assert saved_after == {9801: vol1_url}
+
+            # Direct book manual-match overrides series-derived mapping
+            mm_res = await client.post(
+                "/admin/api/mapping/manual-match",
+                json={"target_type": "book", "target_id": "9804", "url": vol2_url, "auto_apply": True},
+                headers=admin_headers,
+            )
+            assert mm_res.status_code == 200
+            direct_qid = mm_res.json()["item"]["id"]
+            created_qids.append(direct_qid)
+
+            cat_after_override = await client.get(
+                f"/admin/api/mapping/catalog?target_type=book&library_id={lib_id}&size=50",
+                headers=admin_headers,
+            )
+            assert cat_after_override.status_code == 200
+            ov_by_id = {row["target_id"]: row for row in cat_after_override.json()["items"]}
+            assert ov_by_id["9804"]["selected_url"] == vol2_url
+            assert ov_by_id["9804"]["queue_id"] == direct_qid
+            assert ov_by_id["9804"]["mapped_via_series"] is False
+    finally:
+        metadata_mapping_service.bookwalker_manager = orig_bw_mgr
+        metadata_mapping_service.bookwalker_provider.dump_manager = orig_bw_prov_mgr
+        metadata_mapping_service._bw_backfill_db_sig = orig_db_sig
+        metadata_mapping_service._bw_backfill_checked = orig_checked
+        settings.mapping_writeback_enabled = orig_wb
+        settings.mapping_apply_rules = orig_rules
+        for qid in created_qids:
+            await app_db.delete_mapping_queue_item(qid)
+        async with app_db.write_db() as wdb:
+            await wdb.execute(f"DELETE FROM book_provider_mappings WHERE book_id IN ({','.join(map(str, book_ids))})")
+            await wdb.execute(f"DELETE FROM books WHERE id IN ({','.join(map(str, book_ids))})")
+            await wdb.execute("DELETE FROM series WHERE id IN ('980-nia', '981-legacy-db', '982-legacy-entries')")
+            await wdb.execute(f"DELETE FROM libraries WHERE id = {lib_id}")
+            await wdb.commit()

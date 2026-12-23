@@ -5,6 +5,7 @@ from typing import Dict, List
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
 
+from app.config import settings
 from app.models.internal import UserSession
 from app.models.komga import ApiKeyDto, ClaimStatusDto, OAuth2ClientDto, UserDto
 from app.services.auth import AuthService
@@ -82,6 +83,7 @@ def _set_session_cookies(response: Response, user: UserSession) -> None:
             key=name,
             value=cookie_val,
             httponly=True,
+            secure=bool(settings.cookie_secure),
             samesite="lax",
             max_age=86400 * 30,
         )

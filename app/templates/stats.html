@@ -579,6 +579,148 @@
       <p style="color: var(--color-text-muted); font-size: 0.85rem;">No mapped items yet.</p>
     {% endif %}
   </div>
+
+  <!-- Memory, GC & Runtime Caches -->
+  {% set mt = memory_telemetry or {} %}
+  {% set mt_caches = mt.get('caches') or {} %}
+  {% set mt_img = mt_caches.get('image_cache') or {} %}
+  {% set mt_pool = mt_caches.get('db_pool') or {} %}
+  {% set mt_last = mt.get('last_gc') or {} %}
+  <div class="panel-card" style="margin-bottom: 2rem;">
+    <div class="panel-header" style="flex-wrap: wrap; gap: 0.75rem;">
+      <div>
+        <div class="panel-title">Memory, GC &amp; Runtime Caches</div>
+        <p style="color: var(--color-text-muted); font-size: 0.8rem; margin-top: 0.2rem;">
+          Live process RSS, periodic GC schedule, and in-memory cache footprints.
+        </p>
+      </div>
+      <button type="button" id="btn-stats-reclaim-mem" class="btn btn-secondary btn-sm">Reclaim Memory</button>
+    </div>
+    <div id="stats-mem-status" style="display: none; margin-bottom: 0.75rem; font-size: 0.82rem; padding: 0.5rem 0.75rem; border-radius: 6px; background: var(--color-success-bg); border: 1px solid var(--color-success-border); color: #4ade80;"></div>
+    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 0.75rem;">
+      <div style="padding: 0.75rem; border: 1px solid var(--color-border); border-radius: 8px;">
+        <div style="font-size: 0.72rem; color: var(--color-text-muted); text-transform: uppercase;">Process RSS</div>
+        <div id="stats-rss-val" style="font-size: 1.25rem; font-weight: 700; color: var(--color-text-strong); margin-top: 0.2rem;">
+          {% if mt.get('rss_mb') is not none %}{{ mt.get('rss_mb') }} MiB{% else %}N/A{% endif %}
+        </div>
+      </div>
+      <div style="padding: 0.75rem; border: 1px solid var(--color-border); border-radius: 8px;">
+        <div style="font-size: 0.72rem; color: var(--color-text-muted); text-transform: uppercase;">GC Interval</div>
+        <div style="font-size: 1.25rem; font-weight: 700; color: var(--color-text-strong); margin-top: 0.2rem;">
+          {% if mt.get('gc_interval_minutes', 0) > 0 %}{{ mt.get('gc_interval_minutes') }} min{% else %}Off{% endif %}
+        </div>
+      </div>
+      <div style="padding: 0.75rem; border: 1px solid var(--color-border); border-radius: 8px;">
+        <div style="font-size: 0.72rem; color: var(--color-text-muted); text-transform: uppercase;">Page Cache</div>
+        <div id="stats-page-cache-val" style="font-size: 1.25rem; font-weight: 700; color: var(--color-text-strong); margin-top: 0.2rem;">
+          {{ mt_img.get('item_count', 0) }} / {{ "{:.1f}".format((mt_img.get('total_bytes', 0) or 0) / 1048576) }} MB
+        </div>
+        <div style="font-size: 0.7rem; color: var(--color-text-muted);">
+          Hits: {{ mt_img.get('hits', 0) }} · Misses: {{ mt_img.get('misses', 0) }}
+        </div>
+      </div>
+      <div style="padding: 0.75rem; border: 1px solid var(--color-border); border-radius: 8px;">
+        <div style="font-size: 0.72rem; color: var(--color-text-muted); text-transform: uppercase;">Sessions &amp; Caches</div>
+        <div style="font-size: 1.1rem; font-weight: 700; color: var(--color-text-strong); margin-top: 0.2rem;">
+          {{ mt_caches.get('active_sessions', 0) }} sess · {{ mt_caches.get('memory_cache_items', 0) }} meta
+        </div>
+        <div style="font-size: 0.7rem; color: var(--color-text-muted);">
+          Locks: {{ mt_caches.get('progress_locks', 0) }} · DB Pool: {{ mt_pool.get('idle', 0) }}/{{ mt_pool.get('max_size', 0) }}
+        </div>
+      </div>
+    </div>
+    <div id="stats-last-gc-line" style="margin-top: 0.75rem; font-size: 0.78rem; color: var(--color-text-muted);">
+      {% if mt_last.get('last_run_at') %}
+        Last GC: {{ mt_last.get('last_run_at')[:19].replace('T', ' ') }} UTC · collected {{ mt_last.get('collected', 0) }} object(s) · RSS {{ mt_last.get('rss_before_mb') }}→{{ mt_last.get('rss_after_mb') }} MiB
+      {% else %}
+        No GC cycle recorded yet in this process.
+      {% endif %}
+    </div>
+  </div>
+
+  <!-- Catalog Hygiene & Metadata Audit -->
+  {% set aud = catalog_audit or {} %}
+  {% set aud_sum = aud.get('summary') or {} %}
+  {% set aud_smp = aud.get('samples') or {} %}
+  <div class="panel-card" style="margin-bottom: 2rem;">
+    <div class="panel-header" style="flex-wrap: wrap; gap: 0.75rem;">
+      <div>
+        <div class="panel-title">Catalog Hygiene &amp; Metadata Audit</div>
+        <p style="color: var(--color-text-muted); font-size: 0.8rem; margin-top: 0.2rem;">
+          Detects missing metadata, mixed-language series, duplicate series names, and orphaned book mappings.
+        </p>
+      </div>
+      <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+        <a href="/mapping" class="btn btn-ghost btn-sm">Open Mapping</a>
+        <a href="/metadata" class="btn btn-ghost btn-sm">Open Rules</a>
+        <button type="button" id="btn-audit-clean-orphans" class="btn btn-secondary btn-sm">Clean Orphaned Mappings</button>
+      </div>
+    </div>
+    <div id="stats-audit-status" style="display: none; margin-bottom: 0.75rem; font-size: 0.82rem; padding: 0.5rem 0.75rem; border-radius: 6px; background: var(--color-success-bg); border: 1px solid var(--color-success-border); color: #4ade80;"></div>
+    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.65rem; margin-bottom: 1rem;">
+      <div style="padding: 0.65rem; border: 1px solid var(--color-border); border-radius: 8px;">
+        <div style="font-size: 0.7rem; color: var(--color-text-muted);">Missing Description</div>
+        <div style="font-size: 1.15rem; font-weight: 700; color: var(--color-text-strong);">{{ "{:,}".format(aud_sum.get('missing_description_books', 0)) }}</div>
+      </div>
+      <div style="padding: 0.65rem; border: 1px solid var(--color-border); border-radius: 8px;">
+        <div style="font-size: 0.7rem; color: var(--color-text-muted);">Missing Tags/Genres</div>
+        <div style="font-size: 1.15rem; font-weight: 700; color: var(--color-text-strong);">{{ "{:,}".format(aud_sum.get('missing_taxonomy_books', 0)) }}</div>
+      </div>
+      <div style="padding: 0.65rem; border: 1px solid var(--color-border); border-radius: 8px;">
+        <div style="font-size: 0.7rem; color: var(--color-text-muted);">Missing ISBN</div>
+        <div style="font-size: 1.15rem; font-weight: 700; color: var(--color-text-strong);">{{ "{:,}".format(aud_sum.get('missing_isbn_books', 0)) }}</div>
+      </div>
+      <div style="padding: 0.65rem; border: 1px solid var(--color-border); border-radius: 8px;">
+        <div style="font-size: 0.7rem; color: var(--color-text-muted);">Mixed Languages</div>
+        <div style="font-size: 1.15rem; font-weight: 700; color: var(--color-text-strong);">{{ "{:,}".format(aud_sum.get('mixed_language_series', 0)) }}</div>
+      </div>
+      <div style="padding: 0.65rem; border: 1px solid var(--color-border); border-radius: 8px;">
+        <div style="font-size: 0.7rem; color: var(--color-text-muted);">Duplicate Series</div>
+        <div style="font-size: 1.15rem; font-weight: 700; color: var(--color-text-strong);">{{ "{:,}".format(aud_sum.get('duplicate_series_names', 0)) }}</div>
+      </div>
+      <div style="padding: 0.65rem; border: 1px solid var(--color-border); border-radius: 8px;">
+        <div style="font-size: 0.7rem; color: var(--color-text-muted);">Orphaned Mappings</div>
+        <div id="stats-orphan-count" style="font-size: 1.15rem; font-weight: 700; color: var(--color-text-strong);">{{ "{:,}".format(aud_sum.get('orphaned_book_mappings', 0)) }}</div>
+      </div>
+    </div>
+
+    {% if aud_smp.get('mixed_language_series') %}
+      <details style="margin-bottom: 0.5rem;">
+        <summary style="cursor: pointer; font-weight: 600; font-size: 0.85rem; color: var(--color-text-strong);">
+          Mixed-Language Series ({{ aud_smp.get('mixed_language_series') | length }})
+        </summary>
+        <ul style="margin: 0.45rem 0 0 1.25rem; font-size: 0.8rem; color: var(--color-text-secondary);">
+          {% for ms in aud_smp.get('mixed_language_series') %}
+            <li><strong>{{ ms.name }}</strong> ({{ ms.library_name }}) — {{ ms.languages | join(', ') }}</li>
+          {% endfor %}
+        </ul>
+      </details>
+    {% endif %}
+    {% if aud_smp.get('duplicate_series_names') %}
+      <details style="margin-bottom: 0.5rem;">
+        <summary style="cursor: pointer; font-weight: 600; font-size: 0.85rem; color: var(--color-text-strong);">
+          Duplicate Series Names ({{ aud_smp.get('duplicate_series_names') | length }})
+        </summary>
+        <ul style="margin: 0.45rem 0 0 1.25rem; font-size: 0.8rem; color: var(--color-text-secondary);">
+          {% for ds in aud_smp.get('duplicate_series_names') %}
+            <li><strong>{{ ds.name }}</strong> — {{ ds.series_count }} entries ({{ ds.libraries | join(', ') }})</li>
+          {% endfor %}
+        </ul>
+      </details>
+    {% endif %}
+    {% if aud_smp.get('missing_metadata_series') %}
+      <details>
+        <summary style="cursor: pointer; font-weight: 600; font-size: 0.85rem; color: var(--color-text-strong);">
+          Top Series Missing Description or Tags/Genres ({{ aud_smp.get('missing_metadata_series') | length }})
+        </summary>
+        <ul style="margin: 0.45rem 0 0 1.25rem; font-size: 0.8rem; color: var(--color-text-secondary);">
+          {% for ms in aud_smp.get('missing_metadata_series') %}
+            <li><strong>{{ ms.name }}</strong> ({{ ms.library_name }}) — {{ ms.missing_books }}/{{ ms.total_books }} books</li>
+          {% endfor %}
+        </ul>
+      </details>
+    {% endif %}
+  </div>
 </div>
 {% endblock %}
 
@@ -641,6 +783,59 @@ document.addEventListener("DOMContentLoaded", () => {
       renderTopTaxonomy(btn.dataset.kind);
     });
   });
+
+  const reclaimBtn = document.getElementById("btn-stats-reclaim-mem");
+  if (reclaimBtn) {
+    reclaimBtn.addEventListener("click", async () => {
+      reclaimBtn.disabled = true;
+      const statusBox = document.getElementById("stats-mem-status");
+      try {
+        const res = await fetch("/admin/api/optimize-storage", { method: "POST" });
+        const data = await res.json();
+        const mem = data.memory || {};
+        if (statusBox) {
+          statusBox.style.display = "block";
+          statusBox.textContent = `Reclaimed memory: collected ${mem.collected ?? 0} object(s), RSS ${mem.rss_before_mb ?? "?"}→${mem.rss_after_mb ?? "?"} MiB.`;
+        }
+        const rssEl = document.getElementById("stats-rss-val");
+        if (rssEl && mem.rss_after_mb !== null && mem.rss_after_mb !== undefined) {
+          rssEl.textContent = `${mem.rss_after_mb} MiB`;
+        }
+      } catch (err) {
+        if (statusBox) {
+          statusBox.style.display = "block";
+          statusBox.textContent = `Error reclaiming memory: ${err.message}`;
+        }
+      } finally {
+        reclaimBtn.disabled = false;
+      }
+    });
+  }
+
+  const cleanOrphansBtn = document.getElementById("btn-audit-clean-orphans");
+  if (cleanOrphansBtn) {
+    cleanOrphansBtn.addEventListener("click", async () => {
+      cleanOrphansBtn.disabled = true;
+      const statusBox = document.getElementById("stats-audit-status");
+      try {
+        const res = await fetch("/admin/api/audit/cleanup-orphans", { method: "POST" });
+        const data = await res.json();
+        if (statusBox) {
+          statusBox.style.display = "block";
+          statusBox.textContent = `Cleaned ${data.removed ?? 0} orphaned book mapping(s).`;
+        }
+        const cntEl = document.getElementById("stats-orphan-count");
+        if (cntEl) cntEl.textContent = "0";
+      } catch (err) {
+        if (statusBox) {
+          statusBox.style.display = "block";
+          statusBox.textContent = `Error cleaning orphans: ${err.message}`;
+        }
+      } finally {
+        cleanOrphansBtn.disabled = false;
+      }
+    });
+  }
 });
 </script>
 {% endblock %}

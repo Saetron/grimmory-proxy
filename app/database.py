@@ -461,6 +461,78 @@ class Database:
         self.db_path = db_path
         self._pool: Optional[aiosqlite.Connection] = None
         self._write_lock: Optional[asyncio.Lock] = None
+        self._pool_enabled: bool = False
+        self._pool_max_size: int = 4
+        self._pool_conns: List[aiosqlite.Connection] = []
+        self._pool_loop = None
+        self._pool_db_path: Optional[str] = None
+
+    def enable_pool(self, max_size: int = 4) -> None:
+        self._pool_enabled = True
+        self._pool_max_size = max(1, int(max_size))
+
+    async def close(self) -> None:
+        self._pool_enabled = False
+        conns = list(self._pool_conns)
+        self._pool_conns.clear()
+        for conn in conns:
+            try:
+                await conn.close()
+            except Exception:
+                pass
+
+    def get_pool_stats(self) -> Dict[str, Any]:
+        return {
+            "enabled": self._pool_enabled,
+            "idle": len(self._pool_conns),
+            "max_size": self._pool_max_size,
+        }
+
+    async def _open_configured_connection(self) -> aiosqlite.Connection:
+        conn = await aiosqlite.connect(self.db_path, timeout=60.0)
+        await conn.execute("PRAGMA busy_timeout = 60000")
+        await conn.execute("PRAGMA synchronous = NORMAL")
+        await conn.execute(f"PRAGMA cache_size = {settings.sqlite_cache_size}")
+        await conn.execute(f"PRAGMA mmap_size = {settings.sqlite_mmap_size}")
+        await conn.execute("PRAGMA temp_store = MEMORY")
+        return conn
+
+    async def shrink_pool_memory(self) -> None:
+        if not self._pool_enabled or not self._pool_conns:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._pool_loop != loop or self._pool_db_path != self.db_path:
+            return
+        # Pop idle connections out before awaiting so concurrent get_db() calls
+        # cannot reuse the same aiosqlite connection simultaneously.
+        conns = list(self._pool_conns)
+        self._pool_conns.clear()
+        for conn in conns:
+            healthy = True
+            try:
+                if not getattr(conn, "_running", True):
+                    healthy = False
+                else:
+                    await conn.execute("PRAGMA shrink_memory")
+            except Exception:
+                healthy = False
+            finally:
+                if (
+                    healthy
+                    and self._pool_enabled
+                    and self._pool_loop == loop
+                    and self._pool_db_path == self.db_path
+                    and len(self._pool_conns) < self._pool_max_size
+                ):
+                    self._pool_conns.append(conn)
+                else:
+                    try:
+                        await conn.close()
+                    except Exception:
+                        pass
 
     @property
     def write_lock(self) -> asyncio.Lock:
@@ -475,13 +547,79 @@ class Database:
 
     @asynccontextmanager
     async def get_db(self):
-        async with aiosqlite.connect(self.db_path, timeout=60.0) as db:
-            await db.execute("PRAGMA busy_timeout = 60000")
-            await db.execute("PRAGMA synchronous = NORMAL")
-            await db.execute(f"PRAGMA cache_size = {settings.sqlite_cache_size}")
-            await db.execute(f"PRAGMA mmap_size = {settings.sqlite_mmap_size}")
-            await db.execute("PRAGMA temp_store = MEMORY")
-            yield db
+        if not self._pool_enabled:
+            async with aiosqlite.connect(self.db_path, timeout=60.0) as db:
+                await db.execute("PRAGMA busy_timeout = 60000")
+                await db.execute("PRAGMA synchronous = NORMAL")
+                await db.execute(f"PRAGMA cache_size = {settings.sqlite_cache_size}")
+                await db.execute(f"PRAGMA mmap_size = {settings.sqlite_mmap_size}")
+                await db.execute("PRAGMA temp_store = MEMORY")
+                yield db
+            return
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if self._pool_loop != loop or self._pool_db_path != self.db_path:
+            stale = list(self._pool_conns)
+            same_loop = self._pool_loop == loop
+            self._pool_conns.clear()
+            self._pool_loop = loop
+            self._pool_db_path = self.db_path
+            if same_loop:
+                for stale_conn in stale:
+                    try:
+                        await stale_conn.close()
+                    except Exception:
+                        pass
+
+        conn: Optional[aiosqlite.Connection] = None
+        while self._pool_conns:
+            cand = self._pool_conns.pop()
+            if getattr(cand, "_running", True):
+                conn = cand
+                break
+            try:
+                await cand.close()
+            except Exception:
+                pass
+
+        if conn is None:
+            conn = await self._open_configured_connection()
+
+        had_error = False
+        try:
+            yield conn
+        except Exception:
+            had_error = True
+            raise
+        finally:
+            try:
+                conn.row_factory = None
+            except Exception:
+                pass
+            if had_error:
+                try:
+                    await conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    await conn.close()
+                except Exception:
+                    pass
+            elif (
+                self._pool_enabled
+                and self._pool_loop == loop
+                and self._pool_db_path == self.db_path
+                and len(self._pool_conns) < self._pool_max_size
+            ):
+                self._pool_conns.append(conn)
+            else:
+                try:
+                    await conn.close()
+                except Exception:
+                    pass
 
     @asynccontextmanager
     async def write_db(self):
@@ -515,6 +653,7 @@ class Database:
             async with self.write_db() as db:
                 await db.execute(f"PRAGMA wal_checkpoint({mode})")
                 await db.execute("PRAGMA shrink_memory")
+            await self.shrink_pool_memory()
         except Exception as e:
             logger.debug(f"WAL checkpoint ({mode}) exception: {e}")
 
@@ -1044,6 +1183,7 @@ class Database:
         self,
         library_id: Optional[int] = None,
         library_ids: Optional[List[int]] = None,
+        series_ids: Optional[List[str]] = None,
         search: Optional[str] = None,
         genres: Optional[List[str]] = None,
         tags: Optional[List[str]] = None,
@@ -1062,6 +1202,23 @@ class Database:
             placeholders = ",".join("?" for _ in target_libs)
             conditions.append(f"library_id IN ({placeholders})")
             params.extend(target_libs)
+
+        if series_ids:
+            expanded_ids: List[str] = []
+            seen_ids = set()
+            for raw_sid in series_ids:
+                sid = str(raw_sid).strip()
+                if not sid:
+                    continue
+                for cand in ([sid, sid[7:]] if sid.startswith("series-") and len(sid) > 7 else [sid]):
+                    if cand not in seen_ids:
+                        seen_ids.add(cand)
+                        expanded_ids.append(cand)
+            if expanded_ids:
+                sid_ph = ",".join("?" for _ in expanded_ids)
+                conditions.append(f"(id IN ({sid_ph}) OR slug IN ({sid_ph}))")
+                params.extend(expanded_ids)
+                params.extend(expanded_ids)
 
         if search:
             conditions.append("name LIKE ?")
@@ -1155,6 +1312,7 @@ class Database:
         self,
         library_id: Optional[int] = None,
         library_ids: Optional[List[int]] = None,
+        series_ids: Optional[List[str]] = None,
         search: Optional[str] = None,
         genres: Optional[List[str]] = None,
         tags: Optional[List[str]] = None,
@@ -1172,6 +1330,7 @@ class Database:
         built = self._build_series_where_clause(
             library_id=library_id,
             library_ids=library_ids,
+            series_ids=series_ids,
             search=search,
             genres=genres,
             tags=tags,
@@ -1375,6 +1534,25 @@ class Database:
             cursor = await db.execute(query, params)
             row = await cursor.fetchone()
             return row[0] if row else 0
+
+    async def count_books_by_series_for_book_ids(self, book_ids: List[int]) -> Dict[str, int]:
+        """Returns {series_id: count} for non-deleted books matching book_ids in batched queries."""
+        counts: Dict[str, int] = {}
+        if not book_ids:
+            return counts
+        unique_ids = list(dict.fromkeys(book_ids))
+        async with self.get_db() as db:
+            for i in range(0, len(unique_ids), 500):
+                chunk = unique_ids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                cursor = await db.execute(
+                    f"SELECT series_id, COUNT(*) AS cnt FROM books WHERE deleted = 0 AND id IN ({placeholders}) GROUP BY series_id",
+                    chunk,
+                )
+                for row in await cursor.fetchall():
+                    if row[0]:
+                        counts[row[0]] = counts.get(row[0], 0) + int(row[1])
+        return counts
 
     async def get_series_for_books(
         self,
@@ -2399,8 +2577,14 @@ class Database:
         if tags:
             tag_clauses = []
             for t in tags:
-                tag_clauses.append("(EXISTS (SELECT 1 FROM json_each(b.raw_json, '$.metadata.tags') WHERE LOWER(CASE WHEN type = 'object' THEN json_extract(value, '$.name') ELSE value END) = LOWER(?)) OR EXISTS (SELECT 1 FROM json_each(b.raw_json, '$.tags') WHERE LOWER(CASE WHEN type = 'object' THEN json_extract(value, '$.name') ELSE value END) = LOWER(?)))")
-                params.extend([t, t])
+                like_t = f"%{t}%"
+                tag_clauses.append(
+                    "(b.raw_json LIKE ? AND ("
+                    "EXISTS (SELECT 1 FROM json_each(b.raw_json, '$.metadata.tags') WHERE LOWER(CASE WHEN type = 'object' THEN json_extract(value, '$.name') ELSE value END) = LOWER(?)) "
+                    "OR EXISTS (SELECT 1 FROM json_each(b.raw_json, '$.tags') WHERE LOWER(CASE WHEN type = 'object' THEN json_extract(value, '$.name') ELSE value END) = LOWER(?))"
+                    "))"
+                )
+                params.extend([like_t, t, t])
             if tag_clauses:
                 conditions.append(f"({' OR '.join(tag_clauses)})")
 
@@ -2420,23 +2604,27 @@ class Database:
         if genres:
             genre_clauses = []
             for g in genres:
+                like_g = f"%{g}%"
                 genre_clauses.append(
-                    "("
+                    "(b.raw_json LIKE ? AND ("
                     "EXISTS (SELECT 1 FROM json_each(b.raw_json, '$.metadata.genres') WHERE LOWER(CASE WHEN type = 'object' THEN json_extract(value, '$.name') ELSE value END) = LOWER(?)) "
                     "OR EXISTS (SELECT 1 FROM json_each(b.raw_json, '$.genres') WHERE LOWER(CASE WHEN type = 'object' THEN json_extract(value, '$.name') ELSE value END) = LOWER(?)) "
                     "OR EXISTS (SELECT 1 FROM json_each(b.raw_json, '$.metadata.categories') WHERE LOWER(CASE WHEN type = 'object' THEN json_extract(value, '$.name') ELSE value END) = LOWER(?)) "
                     "OR EXISTS (SELECT 1 FROM json_each(b.raw_json, '$.categories') WHERE LOWER(CASE WHEN type = 'object' THEN json_extract(value, '$.name') ELSE value END) = LOWER(?))"
-                    ")"
+                    "))"
                 )
-                params.extend([g, g, g, g])
+                params.extend([like_g, g, g, g, g])
             if genre_clauses:
                 conditions.append(f"({' OR '.join(genre_clauses)})")
 
         if publishers:
             pub_clauses = []
             for p in publishers:
-                pub_clauses.append("LOWER(COALESCE(json_extract(b.raw_json, '$.metadata.publisher.name'), json_extract(b.raw_json, '$.metadata.publisher'), json_extract(b.raw_json, '$.publisher.name'), json_extract(b.raw_json, '$.publisher'))) = LOWER(?)")
-                params.append(p)
+                like_p = f"%{p}%"
+                pub_clauses.append(
+                    "(b.raw_json LIKE ? AND LOWER(COALESCE(json_extract(b.raw_json, '$.metadata.publisher.name'), json_extract(b.raw_json, '$.metadata.publisher'), json_extract(b.raw_json, '$.publisher.name'), json_extract(b.raw_json, '$.publisher'))) = LOWER(?))"
+                )
+                params.extend([like_p, p])
             if pub_clauses:
                 conditions.append(f"({' OR '.join(pub_clauses)})")
 
@@ -5008,7 +5196,12 @@ class Database:
                 clauses.append("(b.name LIKE ? OR COALESCE(s.name, '') LIKE ?)")
                 params.extend([like, like])
             if unmapped_only:
-                clauses.append("(mq.status IS NULL OR mq.status NOT IN ('pending_review', 'applied'))")
+                clauses.append(
+                    "("
+                    "(mq.status IS NULL OR mq.status NOT IN ('pending_review', 'applied')) "
+                    "AND COALESCE(NULLIF(TRIM(bpm.url), ''), '') = ''"
+                    ")"
+                )
             if missing_only:
                 clauses.append(
                     "("
@@ -5029,6 +5222,13 @@ class Database:
                 LEFT JOIN libraries l ON l.id = b.library_id
                 LEFT JOIN metadata_mapping_queue mq
                     ON mq.target_type = 'book' AND mq.target_id = CAST(b.id AS TEXT)
+                LEFT JOIN book_provider_mappings bpm
+                    ON bpm.book_id = b.id AND bpm.provider = 'bookwalker'
+                LEFT JOIN metadata_mapping_queue smq
+                    ON smq.target_type = 'series'
+                   AND smq.target_id = b.series_id
+                   AND smq.selected_provider = 'bookwalker'
+                   AND smq.status IN ('applied', 'pending_review')
             """
             count_q = f"SELECT COUNT(*) {from_sql} {where_sql}"
             data_q = f"""
@@ -5047,7 +5247,11 @@ class Database:
                     mq.selected_provider AS selected_provider,
                     mq.selected_url AS selected_url,
                     mq.confidence AS confidence,
-                    mq.error_message AS error_message
+                    mq.error_message AS error_message,
+                    bpm.provider AS bpm_provider,
+                    bpm.url AS bpm_url,
+                    smq.id AS series_queue_id,
+                    smq.status AS series_queue_status
                 {from_sql}
                 {where_sql}
                 ORDER BY COALESCE(s.name, b.name) COLLATE NOCASE ASC, b.number ASC, b.id ASC
@@ -5070,6 +5274,33 @@ class Database:
             tags = extract_tags(raw)
             genres = extract_genres(raw)
             summary = extract_summary(raw)
+
+            queue_id = r["queue_id"]
+            queue_status = r["queue_status"]
+            selected_provider = r["selected_provider"]
+            selected_url = r["selected_url"]
+            confidence = r["confidence"]
+            error_message = r["error_message"]
+            mapped_via_series = False
+
+            if not is_series:
+                direct_wins = (
+                    queue_id is not None
+                    and (
+                        bool(str(selected_url or "").strip())
+                        or queue_status in ("fetching", "applying", "error", "rejected")
+                    )
+                )
+                bpm_url = str(r["bpm_url"] or "").strip()
+                if not direct_wins and bpm_url:
+                    queue_id = r["series_queue_id"]
+                    queue_status = r["series_queue_status"] or "applied"
+                    selected_provider = r["bpm_provider"] or "bookwalker"
+                    selected_url = bpm_url
+                    confidence = 1.0
+                    error_message = None
+                    mapped_via_series = True
+
             results.append({
                 "target_type": "series" if is_series else "book",
                 "target_id": str(r["target_id"]),
@@ -5086,12 +5317,13 @@ class Database:
                 "tags_count": len(tags),
                 "genres_count": len(genres),
                 "has_description": bool(summary),
-                "queue_id": r["queue_id"],
-                "queue_status": r["queue_status"],
-                "selected_provider": r["selected_provider"],
-                "selected_url": r["selected_url"],
-                "confidence": r["confidence"],
-                "error_message": r["error_message"],
+                "queue_id": queue_id,
+                "queue_status": queue_status,
+                "selected_provider": selected_provider,
+                "selected_url": selected_url,
+                "confidence": confidence,
+                "error_message": error_message,
+                "mapped_via_series": mapped_via_series,
             })
         return results, total
 
@@ -5547,6 +5779,105 @@ class Database:
 
         await self._execute_write_with_retry(_op, "upsert_book_provider_mappings")
 
+    async def delete_book_provider_mappings(self, book_ids: List[int], provider: str = "bookwalker") -> None:
+        clean_ids = sorted({int(bid) for bid in book_ids if bid is not None})
+        if not clean_ids:
+            return
+        prov = str(provider or "bookwalker").strip().lower()
+
+        async def _op(db):
+            for i in range(0, len(clean_ids), 500):
+                chunk = clean_ids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                await db.execute(
+                    f"DELETE FROM book_provider_mappings WHERE provider = ? AND book_id IN ({placeholders})",
+                    [prov, *chunk],
+                )
+
+        await self._execute_write_with_retry(_op, "delete_book_provider_mappings")
+
+    async def get_book_provider_mappings_for_series(
+        self,
+        series_id: str,
+        provider: str = "bookwalker",
+    ) -> Dict[int, str]:
+        async with self.get_db() as db:
+            cur = await db.execute(
+                """
+                SELECT m.book_id, m.url FROM book_provider_mappings m
+                JOIN books b ON b.id = m.book_id
+                WHERE b.series_id = ? AND b.deleted = 0 AND m.provider = ?
+                """,
+                (str(series_id), provider),
+            )
+            return {int(r[0]): str(r[1]) for r in await cur.fetchall() if r[1]}
+
+    async def get_bookwalker_series_needing_book_backfill(
+        self,
+        series_ids: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses = [
+            "q.target_type = 'series'",
+            "q.selected_provider = 'bookwalker'",
+            "q.status = 'applied'",
+            "LOWER(COALESCE(q.selected_url, '')) LIKE '%/series/%'",
+            "EXISTS (SELECT 1 FROM books b WHERE b.series_id = q.target_id AND b.deleted = 0)",
+            (
+                "NOT EXISTS ("
+                "SELECT 1 FROM books b "
+                "JOIN book_provider_mappings bpm ON bpm.book_id = b.id AND bpm.provider = 'bookwalker' "
+                "WHERE b.series_id = q.target_id AND b.deleted = 0"
+                ")"
+            ),
+        ]
+        params: List[Any] = []
+        if series_ids is not None:
+            clean_sids = [str(s) for s in series_ids if str(s or "").strip()]
+            if not clean_sids:
+                return []
+            placeholders = ",".join("?" for _ in clean_sids)
+            clauses.append(f"q.target_id IN ({placeholders})")
+            params.extend(clean_sids)
+
+        sql = f"""
+            SELECT q.target_id AS series_id, q.selected_url, q.updated_at, q.proposed_metadata_json
+            FROM metadata_mapping_queue q
+            WHERE {' AND '.join(clauses)}
+        """
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            rows = await (await db.execute(sql, params)).fetchall()
+            return [dict(r) for r in rows]
+
+    async def get_active_books_for_series_ids(
+        self,
+        series_ids: List[str],
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        clean_sids = sorted({str(s) for s in series_ids if str(s or "").strip()})
+        if not clean_sids:
+            return {}
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            for i in range(0, len(clean_sids), 500):
+                chunk = clean_sids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = await (
+                    await db.execute(
+                        f"""
+                        SELECT id, series_id, name, number
+                        FROM books
+                        WHERE deleted = 0 AND series_id IN ({placeholders})
+                        ORDER BY series_id ASC, number ASC, id ASC
+                        """,
+                        chunk,
+                    )
+                ).fetchall()
+                for r in rows:
+                    sid = str(r["series_id"])
+                    grouped.setdefault(sid, []).append(dict(r))
+        return grouped
+
     async def get_book_provider_mapping_urls(self, series_id: str, provider: str = "bookwalker") -> List[str]:
         async with self.get_db() as db:
             cur = await db.execute(
@@ -5575,3 +5906,464 @@ class Database:
                 """
             )
             return [dict(r) for r in await cur.fetchall()]
+
+    async def get_applied_bookwalker_series_by_ids(
+        self,
+        series_ids: List[str],
+    ) -> Dict[str, Dict[str, Any]]:
+        clean_sids = sorted({str(s) for s in series_ids if str(s or "").strip()})
+        if not clean_sids:
+            return {}
+        out: Dict[str, Dict[str, Any]] = {}
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            for i in range(0, len(clean_sids), 500):
+                chunk = clean_sids[i : i + 500]
+                ph = ",".join("?" for _ in chunk)
+                rows = await (
+                    await db.execute(
+                        f"""
+                        SELECT target_id, library_id, target_name, selected_url, proposed_metadata_json
+                        FROM metadata_mapping_queue
+                        WHERE target_type = 'series'
+                          AND selected_provider = 'bookwalker'
+                          AND status = 'applied'
+                          AND LOWER(COALESCE(selected_url, '')) LIKE '%/series/%'
+                          AND target_id IN ({ph})
+                        """,
+                        chunk,
+                    )
+                ).fetchall()
+                for r in rows:
+                    out[str(r["target_id"])] = dict(r)
+        return out
+
+    async def get_books_by_ids_for_mapping(self, book_ids: List[int]) -> List[Dict[str, Any]]:
+        clean_ids = sorted({int(bid) for bid in book_ids if bid is not None})
+        if not clean_ids:
+            return []
+        out: List[Dict[str, Any]] = []
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            for i in range(0, len(clean_ids), 500):
+                chunk = clean_ids[i : i + 500]
+                ph = ",".join("?" for _ in chunk)
+                rows = await (
+                    await db.execute(
+                        f"""
+                        SELECT b.id, b.series_id, b.library_id, b.name, b.number
+                        FROM books b
+                        WHERE b.deleted = 0
+                          AND b.id IN ({ph})
+                          AND NOT EXISTS (
+                              SELECT 1 FROM metadata_mapping_queue mq
+                              WHERE mq.target_type = 'book' AND mq.target_id = CAST(b.id AS TEXT)
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM book_provider_mappings bpm
+                              WHERE bpm.book_id = b.id AND bpm.provider = 'bookwalker'
+                          )
+                        ORDER BY b.series_id ASC, b.number ASC, b.id ASC
+                        """,
+                        chunk,
+                    )
+                ).fetchall()
+                out.extend(dict(r) for r in rows)
+        return out
+
+    async def get_active_missing_book_keys(self) -> Set[Tuple[str, str, str]]:
+        async with self.get_db() as db:
+            rows = await (
+                await db.execute(
+                    """
+                    SELECT series_id, provider, external_id
+                    FROM missing_series_books
+                    WHERE dismissed = 0
+                    """
+                )
+            ).fetchall()
+            return {(str(r[0]), str(r[1]), str(r[2])) for r in rows}
+
+    async def get_missing_books_by_keys(
+        self,
+        keys: List[Tuple[str, str, str]],
+    ) -> List[Dict[str, Any]]:
+        if not keys:
+            return []
+        wanted = set(keys)
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            rows = await (
+                await db.execute(
+                    """
+                    SELECT series_id, series_name, provider, external_id, kind, title, number, url, published_date, isbn
+                    FROM missing_series_books
+                    WHERE dismissed = 0
+                    ORDER BY series_name COLLATE NOCASE ASC, number ASC
+                    """
+                )
+            ).fetchall()
+            out: List[Dict[str, Any]] = []
+            seen_ext: Set[Tuple[str, str]] = set()
+            for r in rows:
+                k = (str(r["series_id"]), str(r["provider"]), str(r["external_id"]))
+                if k in wanted:
+                    ext_key = (str(r["provider"]), str(r["external_id"]))
+                    if ext_key in seen_ext:
+                        continue
+                    seen_ext.add(ext_key)
+                    out.append(dict(r))
+            return out
+
+    async def get_catalog_audit(self, limit: int = 50) -> Dict[str, Any]:
+        cap = max(1, min(int(limit or 50), 200))
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+
+            # 1. Missing description
+            r_desc = await (
+                await db.execute(
+                    """
+                    SELECT COUNT(*) FROM books b
+                    WHERE b.deleted = 0 AND (
+                        NOT json_valid(COALESCE(b.raw_json, '{}'))
+                        OR COALESCE(
+                            NULLIF(TRIM(json_extract(b.raw_json, '$.metadata.description')), ''),
+                            NULLIF(TRIM(json_extract(b.raw_json, '$.description')), ''),
+                            NULLIF(TRIM(json_extract(b.raw_json, '$.metadata.summary')), ''),
+                            ''
+                        ) = ''
+                    )
+                    """
+                )
+            ).fetchone()
+            missing_desc = int(r_desc[0]) if r_desc else 0
+
+            # 2. Missing taxonomy (no tags and no genres)
+            r_tax = await (
+                await db.execute(
+                    """
+                    SELECT COUNT(*) FROM books b
+                    WHERE b.deleted = 0
+                      AND NOT EXISTS (SELECT 1 FROM book_tags bt WHERE bt.book_id = b.id)
+                      AND NOT EXISTS (SELECT 1 FROM book_genres bg WHERE bg.book_id = b.id)
+                    """
+                )
+            ).fetchone()
+            missing_tax = int(r_tax[0]) if r_tax else 0
+
+            # 3. Missing ISBN
+            r_isbn = await (
+                await db.execute(
+                    """
+                    SELECT COUNT(*) FROM books b
+                    WHERE b.deleted = 0 AND (
+                        NOT json_valid(COALESCE(b.raw_json, '{}'))
+                        OR COALESCE(
+                            NULLIF(TRIM(json_extract(b.raw_json, '$.metadata.isbn13')), ''),
+                            NULLIF(TRIM(json_extract(b.raw_json, '$.metadata.isbn10')), ''),
+                            NULLIF(TRIM(json_extract(b.raw_json, '$.isbn13')), ''),
+                            NULLIF(TRIM(json_extract(b.raw_json, '$.isbn10')), ''),
+                            NULLIF(TRIM(json_extract(b.raw_json, '$.isbn')), ''),
+                            ''
+                        ) = ''
+                    )
+                    """
+                )
+            ).fetchone()
+            missing_isbn = int(r_isbn[0]) if r_isbn else 0
+
+            # 4. Mixed languages within a single series
+            mixed_rows = await (
+                await db.execute(
+                    """
+                    SELECT
+                        s.id AS series_id,
+                        s.name AS name,
+                        COALESCE(l.name, '') AS library_name,
+                        COUNT(DISTINCT LOWER(bl.name)) AS lang_count,
+                        GROUP_CONCAT(DISTINCT LOWER(bl.name)) AS langs,
+                        (SELECT COUNT(*) FROM books b2 WHERE b2.series_id = s.id AND b2.deleted = 0) AS books_count
+                    FROM series s
+                    JOIN books b ON b.series_id = s.id AND b.deleted = 0
+                    JOIN book_languages bl ON bl.book_id = b.id
+                    LEFT JOIN libraries l ON l.id = s.library_id
+                    GROUP BY s.id
+                    HAVING COUNT(DISTINCT LOWER(bl.name)) > 1
+                    ORDER BY lang_count DESC, s.name COLLATE NOCASE ASC
+                    """
+                )
+            ).fetchall()
+            mixed_samples = [
+                {
+                    "series_id": str(r["series_id"]),
+                    "name": r["name"],
+                    "library_name": r["library_name"] or "",
+                    "languages": sorted({x.strip() for x in str(r["langs"] or "").split(",") if x.strip()}),
+                    "books_count": int(r["books_count"] or 0),
+                }
+                for r in mixed_rows[:cap]
+            ]
+
+            # 5. Duplicate series names across/within libraries
+            dup_rows = await (
+                await db.execute(
+                    """
+                    SELECT
+                        LOWER(TRIM(s.name)) AS norm_name,
+                        MIN(s.name) AS display_name,
+                        COUNT(*) AS series_count,
+                        GROUP_CONCAT(DISTINCT COALESCE(l.name, '')) AS libs,
+                        GROUP_CONCAT(s.id, ',') AS sids
+                    FROM series s
+                    LEFT JOIN libraries l ON l.id = s.library_id
+                    WHERE EXISTS (SELECT 1 FROM books b WHERE b.series_id = s.id AND b.deleted = 0)
+                      AND TRIM(COALESCE(s.name, '')) != ''
+                    GROUP BY LOWER(TRIM(s.name))
+                    HAVING COUNT(*) > 1
+                    ORDER BY series_count DESC, display_name COLLATE NOCASE ASC
+                    """
+                )
+            ).fetchall()
+            dup_samples = [
+                {
+                    "name": r["display_name"],
+                    "series_count": int(r["series_count"] or 0),
+                    "libraries": sorted({x.strip() for x in str(r["libs"] or "").split(",") if x.strip()}),
+                    "series_ids": [x for x in str(r["sids"] or "").split(",") if x],
+                }
+                for r in dup_rows[:cap]
+            ]
+
+            # 6. Orphaned book_provider_mappings
+            orphan_cnt_row = await (
+                await db.execute(
+                    """
+                    SELECT COUNT(*) FROM book_provider_mappings m
+                    WHERE NOT EXISTS (SELECT 1 FROM books b WHERE b.id = m.book_id AND b.deleted = 0)
+                    """
+                )
+            ).fetchone()
+            orphan_count = int(orphan_cnt_row[0]) if orphan_cnt_row else 0
+            orphan_rows = await (
+                await db.execute(
+                    """
+                    SELECT m.book_id, m.provider, m.url
+                    FROM book_provider_mappings m
+                    WHERE NOT EXISTS (SELECT 1 FROM books b WHERE b.id = m.book_id AND b.deleted = 0)
+                    ORDER BY m.book_id ASC
+                    LIMIT ?
+                    """,
+                    (cap,),
+                )
+            ).fetchall()
+            orphan_samples = [dict(r) for r in orphan_rows]
+
+            # 7. Top series missing description or taxonomy
+            miss_ser_rows = await (
+                await db.execute(
+                    """
+                    SELECT
+                        s.id AS series_id,
+                        s.name AS name,
+                        COALESCE(l.name, '') AS library_name,
+                        COUNT(b.id) AS total_books,
+                        SUM(CASE WHEN (
+                            NOT json_valid(COALESCE(b.raw_json, '{}'))
+                            OR COALESCE(
+                                NULLIF(TRIM(json_extract(b.raw_json, '$.metadata.description')), ''),
+                                NULLIF(TRIM(json_extract(b.raw_json, '$.description')), ''),
+                                NULLIF(TRIM(json_extract(b.raw_json, '$.metadata.summary')), ''),
+                                ''
+                            ) = ''
+                            OR (
+                                NOT EXISTS (SELECT 1 FROM book_tags bt WHERE bt.book_id = b.id)
+                                AND NOT EXISTS (SELECT 1 FROM book_genres bg WHERE bg.book_id = b.id)
+                            )
+                        ) THEN 1 ELSE 0 END) AS missing_books
+                    FROM series s
+                    JOIN books b ON b.series_id = s.id AND b.deleted = 0
+                    LEFT JOIN libraries l ON l.id = s.library_id
+                    GROUP BY s.id
+                    HAVING missing_books > 0
+                    ORDER BY missing_books DESC, s.name COLLATE NOCASE ASC
+                    LIMIT ?
+                    """,
+                    (cap,),
+                )
+            ).fetchall()
+            miss_ser_samples = [
+                {
+                    "series_id": str(r["series_id"]),
+                    "name": r["name"],
+                    "library_name": r["library_name"] or "",
+                    "missing_books": int(r["missing_books"] or 0),
+                    "total_books": int(r["total_books"] or 0),
+                }
+                for r in miss_ser_rows
+            ]
+
+        return {
+            "summary": {
+                "missing_description_books": missing_desc,
+                "missing_taxonomy_books": missing_tax,
+                "missing_isbn_books": missing_isbn,
+                "mixed_language_series": len(mixed_rows),
+                "duplicate_series_names": len(dup_rows),
+                "orphaned_book_mappings": orphan_count,
+            },
+            "samples": {
+                "mixed_language_series": mixed_samples,
+                "duplicate_series_names": dup_samples,
+                "missing_metadata_series": miss_ser_samples,
+                "orphaned_book_mappings": orphan_samples,
+            },
+        }
+
+    async def cleanup_orphaned_book_mappings(self) -> int:
+        deleted = 0
+
+        async def _op(db):
+            nonlocal deleted
+            cur = await db.execute(
+                """
+                DELETE FROM book_provider_mappings
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM books b WHERE b.id = book_provider_mappings.book_id AND b.deleted = 0
+                )
+                """
+            )
+            deleted = int(cur.rowcount or 0)
+
+        await self._execute_write_with_retry(_op, "cleanup_orphaned_book_mappings")
+        return deleted
+
+    async def export_mapping_backup(self) -> Dict[str, Any]:
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            q_rows = await (
+                await db.execute(
+                    """
+                    SELECT
+                        target_type, target_id, library_id, target_name, series_name, volume_number,
+                        status, providers_json, candidates_json, selected_provider, selected_external_id,
+                        selected_url, confidence, proposed_metadata_json, merge_mode, selected_fields_json,
+                        error_message
+                    FROM metadata_mapping_queue
+                    ORDER BY id ASC
+                    """
+                )
+            ).fetchall()
+            m_rows = await (
+                await db.execute(
+                    """
+                    SELECT book_id, provider, url
+                    FROM book_provider_mappings
+                    ORDER BY book_id ASC, provider ASC
+                    """
+                )
+            ).fetchall()
+            return {
+                "mapping_queue": [dict(r) for r in q_rows],
+                "book_provider_mappings": [dict(r) for r in m_rows],
+            }
+
+    async def import_mapping_backup(
+        self,
+        queue_items: List[Dict[str, Any]],
+        book_mappings: List[Dict[str, Any]],
+        mode: str = "merge",
+    ) -> Dict[str, int]:
+        imported_q = 0
+        imported_m = 0
+
+        async def _op(db):
+            nonlocal imported_q, imported_m
+            if mode == "replace":
+                await db.execute("DELETE FROM metadata_mapping_queue")
+                await db.execute("DELETE FROM book_provider_mappings")
+
+            for it in queue_items:
+                if not isinstance(it, dict):
+                    continue
+                ttype = str(it.get("target_type") or "").strip()
+                tid = str(it.get("target_id") or "").strip()
+                tname = str(it.get("target_name") or "").strip()
+                if ttype not in ("series", "book") or not tid or not tname:
+                    continue
+                await db.execute(
+                    """
+                    INSERT INTO metadata_mapping_queue (
+                        target_type, target_id, library_id, target_name, series_name, volume_number,
+                        status, providers_json, candidates_json, selected_provider, selected_external_id,
+                        selected_url, confidence, proposed_metadata_json, merge_mode, selected_fields_json,
+                        error_message
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(target_type, target_id) DO UPDATE SET
+                        library_id = excluded.library_id,
+                        target_name = excluded.target_name,
+                        series_name = excluded.series_name,
+                        volume_number = excluded.volume_number,
+                        status = excluded.status,
+                        providers_json = excluded.providers_json,
+                        candidates_json = excluded.candidates_json,
+                        selected_provider = excluded.selected_provider,
+                        selected_external_id = excluded.selected_external_id,
+                        selected_url = excluded.selected_url,
+                        confidence = excluded.confidence,
+                        proposed_metadata_json = excluded.proposed_metadata_json,
+                        merge_mode = excluded.merge_mode,
+                        selected_fields_json = excluded.selected_fields_json,
+                        error_message = excluded.error_message,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (
+                        ttype,
+                        tid,
+                        int(it.get("library_id") or 1),
+                        tname,
+                        it.get("series_name"),
+                        it.get("volume_number"),
+                        str(it.get("status") or "pending_review"),
+                        it.get("providers_json"),
+                        it.get("candidates_json"),
+                        it.get("selected_provider"),
+                        it.get("selected_external_id"),
+                        it.get("selected_url"),
+                        float(it.get("confidence") or 0.0),
+                        it.get("proposed_metadata_json"),
+                        str(it.get("merge_mode") or "fill_missing"),
+                        it.get("selected_fields_json"),
+                        it.get("error_message"),
+                    ),
+                )
+                imported_q += 1
+
+            for bm in book_mappings:
+                if not isinstance(bm, dict):
+                    continue
+                if bm.get("book_id") is None or not bm.get("url"):
+                    continue
+                try:
+                    bid = int(bm["book_id"])
+                except (TypeError, ValueError):
+                    continue
+                prov = str(bm.get("provider") or "bookwalker").strip().lower()
+                url = str(bm["url"]).strip()
+                if not url:
+                    continue
+                await db.execute(
+                    """
+                    INSERT INTO book_provider_mappings (book_id, provider, url)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(book_id, provider) DO UPDATE SET
+                        url = excluded.url,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (bid, prov, url),
+                )
+                imported_m += 1
+
+        await self._execute_write_with_retry(_op, "import_mapping_backup")
+        return {"mapping_queue": imported_q, "book_provider_mappings": imported_m}

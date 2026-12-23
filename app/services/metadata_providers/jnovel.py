@@ -45,11 +45,6 @@ class JNovelClubProvider(BaseMetadataProvider):
         self._last_req_ts = 0.0
         self._rate_lock: Optional[asyncio.Lock] = None
 
-    def _get_lock(self) -> asyncio.Lock:
-        if self._rate_lock is None:
-            self._rate_lock = asyncio.Lock()
-        return self._rate_lock
-
     def _ensure_client(self) -> httpx.AsyncClient:
         if self._client is None:
             self._client = httpx.AsyncClient(
@@ -70,7 +65,7 @@ class JNovelClubProvider(BaseMetadataProvider):
         query_params = dict(params or {})
         query_params["format"] = "json"
         client = self._ensure_client()
-        async with self._get_lock():
+        async with self._get_rate_lock():
             elapsed = time.monotonic() - self._last_req_ts
             if elapsed < self._min_interval:
                 await asyncio.sleep(self._min_interval - elapsed)

@@ -54,6 +54,15 @@ class MemoryCache:
         async with self._lock:
             self._cache.clear()
 
+    def prune_expired_sync(self) -> int:
+        now = time.time()
+        removed = 0
+        for k, (exp, _) in list(self._cache.items()):
+            if now > exp:
+                self._cache.pop(k, None)
+                removed += 1
+        return removed
+
 
 class DiskThumbnailCache:
     def __init__(self, base_dir: str):

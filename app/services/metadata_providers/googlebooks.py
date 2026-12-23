@@ -11,6 +11,7 @@ from app.config import settings
 from app.services.metadata_providers.base import (
     BaseMetadataProvider,
     MetadataCandidate,
+    clean_isbn as _clean_isbn,
     clean_search_title,
     compute_title_similarity,
     strip_html_text,
@@ -23,14 +24,6 @@ _GB_SHORTHAND_RE = re.compile(r"^googlebooks:([A-Za-z0-9_-]+)$", re.IGNORECASE)
 _GB_EDITION_PATH_RE = re.compile(r"/books/edition/[^/]+/([A-Za-z0-9_-]+)(?:/|$)", re.IGNORECASE)
 _GB_API_PATH_RE = re.compile(r"/books/v1/volumes/([A-Za-z0-9_-]+)(?:/|$)", re.IGNORECASE)
 _GB_HOST_RE = re.compile(r"^(?:books|www)\.google\.[a-z.]+$", re.IGNORECASE)
-_PURE_ISBN_RE = re.compile(r"^[0-9]{9}[0-9Xx]$|^(?:978|979)[0-9]{10}$")
-
-
-def _clean_isbn(raw: str) -> str:
-    cleaned = "".join(ch for ch in str(raw or "") if ch.isdigit() or ch in ("x", "X")).upper()
-    if _PURE_ISBN_RE.match(cleaned):
-        return cleaned
-    return ""
 
 
 def _pick_industry_isbn(identifiers: Any) -> str:
@@ -100,11 +93,6 @@ class GoogleBooksProvider(BaseMetadataProvider):
     def _resolve_api_key(self) -> str:
         raw = self._api_key if self._api_key is not None else settings.google_books_api_key
         return str(raw or "").strip()
-
-    def _get_rate_lock(self) -> asyncio.Lock:
-        if self._rate_lock is None:
-            self._rate_lock = asyncio.Lock()
-        return self._rate_lock
 
     def _ensure_client(self) -> httpx.AsyncClient:
         if self._client is None:

@@ -39,6 +39,7 @@ from app.services.metadata_rules import (
 from app.services.page_calculator import PageCalculator
 
 if TYPE_CHECKING:
+    from app.services.metadata_mapping import MetadataMappingService
     from app.services.metadata_rules import MetadataRuleService
 
 logger = logging.getLogger("grimmory_proxy.sync")
@@ -203,10 +204,12 @@ class SyncService:
         db: Database,
         page_calculator: PageCalculator,
         metadata_rule_service: Optional["MetadataRuleService"] = None,
+        metadata_mapping_service: Optional["MetadataMappingService"] = None,
     ):
         self.db = db
         self.page_calculator = page_calculator
         self.metadata_rule_service = metadata_rule_service
+        self.metadata_mapping_service = metadata_mapping_service
         self.status = SyncStatus()
         self._background_task: asyncio.Task | None = None
         self._lock = asyncio.Lock()
@@ -303,6 +306,7 @@ class SyncService:
             changed_upstream_snapshots: Dict[int, str] = {}
             writeback_queue: List[Tuple[int, Dict[str, Any], Dict[str, bool], Dict[str, Any]]] = []
             new_books_missing_pages: List[int] = []
+            newly_added_book_ids: List[int] = []
             total_upserted_books = 0
 
             enabled_rules = (
@@ -506,8 +510,10 @@ class SyncService:
                 bid_int = int(b["id"])
                 p_count = meta.get("pageCount") or 0
                 is_del = 1 if b.get("deleted") else 0
-                if bid_int not in active_db_set and not is_del and p_count <= 0:
-                    new_books_missing_pages.append(bid_int)
+                if bid_int not in active_db_set and not is_del:
+                    newly_added_book_ids.append(bid_int)
+                    if p_count <= 0:
+                        new_books_missing_pages.append(bid_int)
 
                 book_records.append({
                     "id": b["id"],
@@ -570,6 +576,22 @@ class SyncService:
 
             # Rebuild normalized taxonomy summary counts (authors, tags, genres, moods)
             await self.db.rebuild_taxonomy_tables(from_books_raw=False)
+
+            # Queue newly arrived books in already-mapped BOOK☆WALKER series for review
+            if not was_database_empty and newly_added_book_ids and self.metadata_mapping_service is not None:
+                try:
+                    auto_q = await self.metadata_mapping_service.queue_new_books_for_mapped_bookwalker_series(
+                        newly_added_book_ids
+                    )
+                    if auto_q.get("queued", 0) > 0:
+                        self._log(
+                            f"Queued {auto_q['queued']} new book(s) from mapped BOOK☆WALKER series into Ready for Review"
+                        )
+                        logger.info(
+                            f"Queued {auto_q['queued']} new book(s) from mapped BOOK☆WALKER series into Ready for Review"
+                        )
+                except Exception as exc:
+                    logger.warning(f"New-volume BOOK☆WALKER auto-match queueing failed: {exc}")
 
             # Optional Grimmory metadata writeback when enabled
             if settings.metadata_rules_writeback_enabled and (
@@ -656,6 +678,11 @@ class SyncService:
             self.status.error_message = err_msg
             self.status.current_phase = "failed"
             await self.db.set_state("sync_status", "idle")
+            try:
+                from app.services.notifications import notification_service
+                await notification_service.notify_sync_error(err_msg)
+            except Exception:
+                pass
         finally:
             release_memory()
 

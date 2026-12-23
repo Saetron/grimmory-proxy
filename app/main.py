@@ -48,7 +48,12 @@ user_sync_service.set_db(db)
 page_calculator = PageCalculator(db=db)
 metadata_rule_service = MetadataRuleService(db=db)
 metadata_mapping_service = MetadataMappingService(db=db, metadata_rule_service=metadata_rule_service)
-sync_service = SyncService(db=db, page_calculator=page_calculator, metadata_rule_service=metadata_rule_service)
+sync_service = SyncService(
+    db=db,
+    page_calculator=page_calculator,
+    metadata_rule_service=metadata_rule_service,
+    metadata_mapping_service=metadata_mapping_service,
+)
 
 
 @asynccontextmanager
@@ -56,10 +61,29 @@ async def lifespan(app: FastAPI):
     logger.info("Initializing Grimmory Proxy (Komga API Bridge)...")
     settings.ensure_directories()
     await db.connect()
+    db.enable_pool(max_size=4)
+    try:
+        from app.services.metadata_rules import restore_rules_file_if_empty
+        await restore_rules_file_if_empty(db)
+    except Exception as exc:
+        logger.warning(f"Metadata rules auto-restore skipped: {exc}")
+    try:
+        from app.services.metadata_mapping import restore_mappings_file_if_empty
+        await restore_mappings_file_if_empty(db)
+    except Exception as exc:
+        logger.warning(f"Metadata mappings auto-restore skipped: {exc}")
     await db.cleanup_stale_page_calc_jobs()
     await db.reset_stale_fetching_mapping_items()
+    try:
+        from app.services.metadata_mapping import save_mappings_file
+        existing_map = await db.export_mapping_backup()
+        if existing_map["mapping_queue"] or existing_map["book_provider_mappings"]:
+            await save_mappings_file(db)
+    except Exception as exc:
+        logger.warning(f"Shutdown mappings backup skipped: {exc}")
     await db.checkpoint("TRUNCATE")
-    from app.services.memory import release_memory
+    from app.services.memory import configure_gc, release_memory, start_memory_gc_loop
+    configure_gc()
     release_memory()
 
     # Start background sync tasks
@@ -67,6 +91,8 @@ async def lifespan(app: FastAPI):
     user_sync_task = asyncio.create_task(user_sync_service.start_background_loop())
     metadata_rules_task = asyncio.create_task(metadata_rule_service.start_background_loop())
     mapping_db_update_task = asyncio.create_task(metadata_mapping_service.start_db_update_loop())
+    mappings_backup_task = asyncio.create_task(metadata_mapping_service.start_mappings_backup_loop())
+    memory_gc_task = asyncio.create_task(start_memory_gc_loop(db))
 
     yield
 
@@ -75,11 +101,26 @@ async def lifespan(app: FastAPI):
     user_sync_task.cancel()
     metadata_rules_task.cancel()
     mapping_db_update_task.cancel()
+    mappings_backup_task.cancel()
+    memory_gc_task.cancel()
     from app.services.reading_sessions import reading_session_tracker
     await reading_session_tracker.flush_all()
+    try:
+        from app.services.image_compressor import image_compressor
+        image_compressor.cancel_prefetches()
+    except Exception:
+        pass
+    try:
+        from app.services.metadata_mapping import save_mappings_file
+        existing_map = await db.export_mapping_backup()
+        if existing_map["mapping_queue"] or existing_map["book_provider_mappings"]:
+            await save_mappings_file(db)
+    except Exception as exc:
+        logger.warning(f"Shutdown mappings backup skipped: {exc}")
     await db.checkpoint("TRUNCATE")
     await metadata_mapping_service.close()
     await grimmory_client.close()
+    await db.close()
 
 
 app = FastAPI(
