@@ -29,6 +29,9 @@ class CatalogManualSearchRequest(BaseModel):
     query: str
     volume_number: Optional[float] = None
     library_id: Optional[int] = None
+    library_name: Optional[str] = None
+    genres: Optional[List[str]] = None
+    media_type: Optional[str] = None
     providers: Optional[List[str]] = None
     limit: int = Field(default=15, ge=1, le=30)
 
@@ -82,6 +85,7 @@ class ManualMatchRequest(BaseModel):
 
 class MappingPreferencesRequest(BaseModel):
     mapping_auto_apply_manual_url: Optional[bool] = None
+    mapping_auto_link_koakuma_weblink: Optional[bool] = None
     mapping_auto_crossmatch_bookwalker_mangabaka: Optional[bool] = None
     mapping_auto_apply_bookwalker_mangabaka_url: Optional[bool] = None
     mapping_writeback_enabled: Optional[bool] = None
@@ -225,6 +229,8 @@ def get_admin_mapping_router(
         updates: Dict[str, Any] = {}
         if body.mapping_auto_apply_manual_url is not None:
             updates["mapping_auto_apply_manual_url"] = body.mapping_auto_apply_manual_url
+        if body.mapping_auto_link_koakuma_weblink is not None:
+            updates["mapping_auto_link_koakuma_weblink"] = body.mapping_auto_link_koakuma_weblink
         if body.mapping_auto_crossmatch_bookwalker_mangabaka is not None:
             updates["mapping_auto_crossmatch_bookwalker_mangabaka"] = body.mapping_auto_crossmatch_bookwalker_mangabaka
         if body.mapping_auto_apply_bookwalker_mangabaka_url is not None:
@@ -522,6 +528,15 @@ def get_admin_mapping_router(
         counts = await db.get_mapping_queue_counts()
         return {**res, "counts": counts}
 
+    @router.post("/admin/api/mapping/scan-koakuma-weblinks")
+    async def scan_koakuma_weblinks_endpoint(request: Request) -> Dict[str, Any]:
+        await require_admin_session(request)
+        if not str(settings.koakuma_api_key or "").strip():
+            raise HTTPException(status_code=400, detail="KOAKUMA_API_KEY is not configured in Settings.")
+        res = await mapping_service.queue_koakuma_weblink_books(auto_start_worker=True, force=True)
+        counts = await db.get_mapping_queue_counts()
+        return {**res, "counts": counts, "worker_status": mapping_service.get_worker_status()}
+
     @router.delete("/admin/api/mapping/queue/{queue_id}")
     async def delete_mapping_item(queue_id: int, request: Request) -> Dict[str, Any]:
         await require_admin_session(request)
@@ -614,6 +629,9 @@ def get_admin_mapping_router(
                 volume_number=body.volume_number,
                 providers=body.providers,
                 library_id=body.library_id,
+                library_name=body.library_name,
+                genres=body.genres,
+                media_type=body.media_type,
                 limit=body.limit,
             )
         except ValueError as exc:

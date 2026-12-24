@@ -158,11 +158,28 @@ class KoakumaProvider(BaseMetadataProvider):
             return m_short.group(1)
 
         parsed = urlparse(raw)
+        if not parsed.scheme and "/" in raw and "." in raw.split("/", 1)[0]:
+            parsed = urlparse(f"https://{raw}")
         if parsed.scheme.lower() in ("http", "https") and self._is_koakuma_host(parsed.netloc):
             m_path = _KOAKUMA_PATH_RE.search(parsed.path or "")
             if m_path:
                 return m_path.group(1)
         return None
+
+    def normalize_gallery_url(self, url: str) -> Optional[str]:
+        raw = str(url or "").strip()
+        gid = self.extract_gallery_id_from_url(raw)
+        if not gid:
+            return None
+        if _KOAKUMA_SHORTHAND_RE.match(raw):
+            return f"{self._resolve_base_url()}/g/{gid}"
+        parsed = urlparse(raw)
+        if not parsed.scheme and "/" in raw and "." in raw.split("/", 1)[0]:
+            parsed = urlparse(f"https://{raw}")
+        scheme = parsed.scheme.lower() if parsed.scheme.lower() in ("http", "https") else "https"
+        if parsed.netloc and self._is_koakuma_host(parsed.netloc):
+            return f"{scheme}://{parsed.netloc}/g/{gid}"
+        return f"{self._resolve_base_url()}/g/{gid}"
 
     def supports_url(self, url: str) -> bool:
         return self.extract_gallery_id_from_url(url) is not None
@@ -478,7 +495,8 @@ class KoakumaProvider(BaseMetadataProvider):
             return None
 
         base_url_override: Optional[str] = None
-        parsed = urlparse(str(url or "").strip())
+        norm_url = self.normalize_gallery_url(url) or str(url or "").strip()
+        parsed = urlparse(norm_url)
         if parsed.scheme.lower() in ("http", "https") and parsed.netloc and self._is_koakuma_host(parsed.netloc):
             base_url_override = f"{parsed.scheme.lower()}://{parsed.netloc}".rstrip("/")
 
@@ -503,3 +521,39 @@ class KoakumaProvider(BaseMetadataProvider):
             confidence=1.0,
             has_api_key=bool(self._resolve_api_key()),
         )
+
+
+def extract_koakuma_url_from_book_raw(raw: Any, provider: KoakumaProvider) -> Optional[str]:
+    """
+    Extracts and normalizes a Koakuma gallery URL from a Grimmory book's ComicInfo.xml
+    Web Link (`metadata.comicMetadata.webLink`) or related web/external URL fields.
+    """
+    if not isinstance(raw, dict):
+        return None
+    meta = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else raw
+    if not isinstance(meta, dict):
+        return None
+    comic_meta = meta.get("comicMetadata") if isinstance(meta.get("comicMetadata"), dict) else {}
+    comic_info = meta.get("comicInfo") if isinstance(meta.get("comicInfo"), dict) else {}
+
+    candidates = [
+        comic_meta.get("webLink"),
+        comic_info.get("web"),
+        meta.get("webLink"),
+        meta.get("web"),
+        meta.get("externalUrl"),
+    ]
+    for raw_val in candidates:
+        if not raw_val:
+            continue
+        text = str(raw_val).strip()
+        if not text:
+            continue
+        for tok in re.split(r"[\s,;]+", text):
+            cleaned = tok.strip("<>[]()'\"")
+            if not cleaned:
+                continue
+            norm = provider.normalize_gallery_url(cleaned)
+            if norm:
+                return norm
+    return None

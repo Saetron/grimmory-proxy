@@ -1300,6 +1300,22 @@ def get_admin_router(
                     )
                     for br in await b_cur.fetchall():
                         bpm_series_map[f"{br['series_id']}|{str(br['provider']).lower()}"] = str(br["sample_url"] or "")
+                    t_cur = await conn.execute(
+                        f"""
+                        SELECT b.series_id, tpl.provider, MIN(tpl.url) AS sample_url
+                        FROM books b
+                        JOIN target_provider_links tpl
+                          ON tpl.target_type = 'book' AND tpl.target_id = CAST(b.id AS TEXT)
+                        WHERE b.deleted = 0 AND b.series_id IN ({ph})
+                        GROUP BY b.series_id, tpl.provider
+                        """,
+                        chunk,
+                    )
+                    for tr in await t_cur.fetchall():
+                        bpm_series_map.setdefault(
+                            f"{tr['series_id']}|{str(tr['provider']).lower()}",
+                            str(tr["sample_url"] or ""),
+                        )
 
         links_map = await db.get_target_provider_links_batch("series", sids, include_metadata=False)
         series_out: List[Dict[str, Any]] = []

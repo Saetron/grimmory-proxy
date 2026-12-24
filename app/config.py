@@ -68,6 +68,7 @@ CONFIG_FIELDS: List[str] = [
     "mapping_library_providers",
     "mapping_provider_field_modes",
     "mapping_auto_apply_manual_url",
+    "mapping_auto_link_koakuma_weblink",
     "mapping_auto_crossmatch_bookwalker_mangabaka",
     "mapping_auto_apply_bookwalker_mangabaka_url",
     "mapping_writeback_enabled",
@@ -409,6 +410,10 @@ class Settings(BaseSettings):
     mapping_auto_apply_manual_url: bool = Field(
         default=True,
         description="Automatically apply pulled metadata (using default field policies) when manually dropping or pasting a non-series provider URL",
+    )
+    mapping_auto_link_koakuma_weblink: bool = Field(
+        default=True,
+        description="Automatically link books whose Grimmory ComicInfo Web Link points to Koakuma when KOAKUMA_API_KEY is configured",
     )
     mapping_auto_crossmatch_bookwalker_mangabaka: bool = Field(
         default=True,

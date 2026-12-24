@@ -92,11 +92,28 @@
   const SERIES_TYPE_LABELS = {
     novel: "Light Novel",
     "light novel": "Light Novel",
+    light_novel: "Light Novel",
     manga: "Manga",
     manhwa: "Manhwa",
     manhua: "Manhua",
+    comic: "Comic",
+    doujinshi: "Doujinshi",
     oel: "OEL",
     audiobook: "Audiobook",
+    artbook: "Artbook",
+    book: "Book",
+  };
+
+  const MEDIA_TYPE_LABELS = {
+    light_novel: "Light Novel",
+    manga: "Manga",
+    manhwa: "Manhwa",
+    manhua: "Manhua",
+    comic: "Comic",
+    doujinshi: "Doujinshi",
+    audiobook: "Audiobook",
+    artbook: "Artbook",
+    book: "Book",
   };
 
   function formatSeriesTypeLabel(cand) {
@@ -492,6 +509,8 @@
       const xsrc = item.proposed_metadata?.extra?.crossmatch_source;
       if (item.status === "pending_review" && xsrc === "url_match") {
         metaRow.appendChild(el("span", "chip-pill chip-pill-success", "URL Match"));
+      } else if (item.status === "pending_review" && xsrc === "weblink") {
+        metaRow.appendChild(el("span", "chip-pill chip-pill-success", "Web Link"));
       } else if (item.status === "pending_review" && xsrc === "title_fallback") {
         metaRow.appendChild(el("span", "chip-pill", "Title Fallback"));
       }
@@ -1332,6 +1351,7 @@
           method: "POST",
           body: {
             mapping_auto_apply_manual_url: Boolean(document.getElementById("pref-auto-apply")?.checked),
+            mapping_auto_link_koakuma_weblink: Boolean(document.getElementById("pref-auto-link-koakuma-weblink")?.checked),
             mapping_auto_crossmatch_bookwalker_mangabaka: Boolean(document.getElementById("pref-auto-crossmatch-bw-mb")?.checked),
             mapping_auto_apply_bookwalker_mangabaka_url: Boolean(document.getElementById("pref-auto-apply-bw-mb")?.checked),
             mapping_writeback_enabled: Boolean(document.getElementById("pref-writeback")?.checked),
@@ -1344,6 +1364,8 @@
         state.preferences = res.mapping_preferences || state.preferences;
         const manualAuto = document.getElementById("manual-auto-apply");
         if (manualAuto) manualAuto.checked = Boolean(state.preferences.mapping_auto_apply_manual_url);
+        const koaWeblink = document.getElementById("pref-auto-link-koakuma-weblink");
+        if (koaWeblink) koaWeblink.checked = Boolean(state.preferences.mapping_auto_link_koakuma_weblink);
         const bwMbCross = document.getElementById("pref-auto-crossmatch-bw-mb");
         if (bwMbCross) bwMbCross.checked = Boolean(state.preferences.mapping_auto_crossmatch_bookwalker_mangabaka);
         const bwMbAuto = document.getElementById("pref-auto-apply-bw-mb");
@@ -1381,6 +1403,33 @@
         if (btn) {
           btn.disabled = false;
           btn.textContent = orig || "Cross-Match MangaBaka";
+        }
+      }
+    });
+
+    document.getElementById("btn-scan-koakuma-weblinks")?.addEventListener("click", async () => {
+      const btn = document.getElementById("btn-scan-koakuma-weblinks");
+      const orig = btn ? btn.textContent : "";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Scanning...";
+      }
+      try {
+        const res = await apiJson("/admin/api/mapping/scan-koakuma-weblinks", { method: "POST" });
+        if (res.counts) updateCounts(res.counts);
+        showBanner(
+          `Scanned ${res.scanned || 0} candidate book(s): ` +
+          `${res.matched || 0} Koakuma Web Link(s) found — ` +
+          `${res.queued || 0} queued${res.worker_started ? " (worker started)" : ""}, ${res.skipped_existing || 0} skipped.`
+        );
+        await loadQueue(false);
+        if (state.manualLoaded) await loadManualCatalog(true);
+      } catch (err) {
+        showBanner(`Koakuma Web Link scan failed: ${err.message}`, true);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = orig || "Link Koakuma Web Links";
         }
       }
     });
@@ -2034,14 +2083,19 @@
 
   async function openManualSearchModal(row, uiRefs) {
     state.manualSearchCtx = { row, uiRefs };
+    state.manualSearchTypeFilter = "auto";
+    state.manualSearchUserPinnedType = false;
+    state.manualSearchLastData = null;
     const modal = document.getElementById("manual-search-modal");
     const badge = document.getElementById("ms-modal-type-badge");
     const titleEl = document.getElementById("ms-modal-title");
     const subEl = document.getElementById("ms-modal-subtitle");
     const queryInput = document.getElementById("ms-modal-query");
     const provWrap = document.getElementById("ms-modal-providers");
+    const typeWrap = document.getElementById("ms-modal-type-filters");
     const resultsEl = document.getElementById("ms-modal-results");
     if (!modal || !queryInput || !provWrap || !resultsEl) return;
+    if (typeWrap) clearNode(typeWrap);
 
     const isSeries = row.target_type === "series";
     const libMap = state.preferences?.mapping_library_providers || {};
@@ -2099,10 +2153,226 @@
     await runManualSearchModalQuery();
   }
 
+  function renderManualSearchResults() {
+    const ctx = state.manualSearchCtx;
+    const data = state.manualSearchLastData;
+    const resultsEl = document.getElementById("ms-modal-results");
+    const typeWrap = document.getElementById("ms-modal-type-filters");
+    if (!ctx || !data || !resultsEl) return;
+    const { row, uiRefs } = ctx;
+
+    const allResults = Array.isArray(data.all_results)
+      ? data.all_results
+      : (Array.isArray(data.results) ? data.results : []);
+    const warnings = Array.isArray(data.warnings) ? data.warnings : [];
+    const detectedType = data.detected_media_type || "";
+    const activeType = state.manualSearchUserPinnedType
+      ? (state.manualSearchTypeFilter || "all")
+      : (data.media_type || "all");
+    const typeCounts = (data.type_counts && typeof data.type_counts === "object")
+      ? data.type_counts
+      : {};
+
+    // Render media-type filter pills (All + detected/present types)
+    if (typeWrap) {
+      clearNode(typeWrap);
+      const pillKeys = [];
+      const addKey = (k) => {
+        if (k && MEDIA_TYPE_LABELS[k] && !pillKeys.includes(k)) pillKeys.push(k);
+      };
+      if (detectedType) addKey(detectedType);
+      if (activeType !== "all") addKey(activeType);
+      Object.keys(typeCounts).sort((a, b) => (typeCounts[b] || 0) - (typeCounts[a] || 0)).forEach(addKey);
+
+      if (pillKeys.length > 0) {
+        typeWrap.appendChild(el("span", null, "Type:"));
+        const makePill = (key, label, isActive) => {
+          const btn = el("button", isActive ? "chip-pill chip-pill-primary" : "chip-pill", label);
+          btn.type = "button";
+          btn.style.cursor = "pointer";
+          btn.style.border = isActive ? "1px solid var(--color-primary)" : "1px solid var(--color-border)";
+          btn.addEventListener("click", () => {
+            state.manualSearchTypeFilter = key;
+            state.manualSearchUserPinnedType = true;
+            renderManualSearchResults();
+          });
+          return btn;
+        };
+        typeWrap.appendChild(makePill("all", `All (${allResults.length})`, activeType === "all"));
+        pillKeys.forEach((k) => {
+          const cnt = typeCounts[k] || 0;
+          const autoTag = (!state.manualSearchUserPinnedType && detectedType === k && activeType === k) ? " • auto" : "";
+          typeWrap.appendChild(makePill(k, `${MEDIA_TYPE_LABELS[k] || k} (${cnt})${autoTag}`, activeType === k));
+        });
+      }
+    }
+
+    const filtered = activeType === "all"
+      ? allResults
+      : allResults.filter((cand) => (cand.media_type || "") === activeType);
+    const hiddenCount = Math.max(0, allResults.length - filtered.length);
+    const activeLabel = MEDIA_TYPE_LABELS[activeType] || activeType;
+
+    if (warnings.length) {
+      const prefix = filtered.length ? `Found ${filtered.length} result(s). ` : "";
+      setManualSearchStatus(`${prefix}${warnings.join(" • ")}`, filtered.length ? "info" : "danger");
+    } else if (filtered.length) {
+      const filterNote = activeType !== "all"
+        ? ` matching ${activeLabel}${hiddenCount > 0 ? ` (${hiddenCount} other type${hiddenCount === 1 ? "" : "s"} hidden)` : ""}`
+        : "";
+      setManualSearchStatus(`Found ${filtered.length} match${filtered.length === 1 ? "" : "es"}${filterNote}.`, "success");
+    } else if (hiddenCount > 0 && activeType !== "all") {
+      setManualSearchStatus(`No ${activeLabel} matches found (${hiddenCount} other type${hiddenCount === 1 ? "" : "s"} hidden).`, "info");
+    } else {
+      setManualSearchStatus("No matches found. Try shortening or simplifying the title.", "info");
+    }
+
+    clearNode(resultsEl);
+    if (!filtered.length) {
+      const empty = el("div", null, hiddenCount > 0 && activeType !== "all"
+        ? `No ${activeLabel} results returned, but ${hiddenCount} match${hiddenCount === 1 ? "" : "es"} exist under other types.`
+        : "No matching results returned.");
+      empty.style.padding = "1.5rem 0.75rem";
+      empty.style.textAlign = "center";
+      empty.style.color = "var(--color-text-muted)";
+      empty.style.fontSize = "0.84rem";
+      if (hiddenCount > 0 && activeType !== "all") {
+        const showAllWrap = document.createElement("div");
+        showAllWrap.style.marginTop = "0.7rem";
+        const showAllBtn = el("button", "btn btn-secondary btn-sm", `Show All Types (${allResults.length})`);
+        showAllBtn.type = "button";
+        showAllBtn.addEventListener("click", () => {
+          state.manualSearchTypeFilter = "all";
+          state.manualSearchUserPinnedType = true;
+          renderManualSearchResults();
+        });
+        showAllWrap.appendChild(showAllBtn);
+        empty.appendChild(showAllWrap);
+      }
+      resultsEl.appendChild(empty);
+      return;
+    }
+
+    filtered.forEach((cand) => {
+      const card = el("div", "manual-search-card");
+
+      const header = el("div", "manual-search-card-header");
+      const left = el("div");
+      left.style.display = "flex";
+      left.style.flexDirection = "column";
+      left.style.gap = "0.25rem";
+      left.style.minWidth = "0";
+
+      const badgeRow = el("div");
+      badgeRow.style.display = "flex";
+      badgeRow.style.gap = "0.35rem";
+      badgeRow.style.flexWrap = "wrap";
+      badgeRow.style.alignItems = "center";
+
+      badgeRow.appendChild(el("span", "chip-pill chip-pill-primary", PROVIDER_LABELS[cand.provider] || cand.provider));
+
+      const seriesTypeLabel = formatSeriesTypeLabel(cand) || (cand.media_type ? MEDIA_TYPE_LABELS[cand.media_type] : "");
+      if (seriesTypeLabel) {
+        badgeRow.appendChild(el("span", "chip-pill chip-pill-type", seriesTypeLabel));
+      }
+
+      const itemKind = cand.extra?.item_kind;
+      if (itemKind === "volume") {
+        badgeRow.appendChild(el("span", "chip-pill", "Vol"));
+      } else if (itemKind === "chapter") {
+        badgeRow.appendChild(el("span", "chip-pill", "Ch"));
+      } else if (cand.match_type === "series") {
+        badgeRow.appendChild(el("span", "chip-pill", "Series"));
+      }
+
+      if (cand.confidence) {
+        badgeRow.appendChild(el("span", "chip-pill", `${Math.round(cand.confidence * 100)}%`));
+      }
+      if (cand.extra?.volume_count) {
+        badgeRow.appendChild(el("span", "chip-pill", `${cand.extra.volume_count} vol(s)`));
+      }
+      if (cand.extra?.chapter_count) {
+        badgeRow.appendChild(el("span", "chip-pill", `${cand.extra.chapter_count} ch(s)`));
+      }
+
+      const titleEl = el("div", null, cand.title || cand.external_id || "Untitled");
+      titleEl.style.fontWeight = "700";
+      titleEl.style.fontSize = "0.9rem";
+      titleEl.style.color = "var(--color-text-strong)";
+      titleEl.style.wordBreak = "break-word";
+      left.append(badgeRow, titleEl);
+
+      if (cand.series_name && cand.match_type !== "series" && cand.series_name !== cand.title) {
+        const serLine = el("div", null, `Series: ${cand.series_name}`);
+        serLine.style.fontSize = "0.75rem";
+        serLine.style.color = "var(--color-text-muted)";
+        left.appendChild(serLine);
+      }
+
+      const actions = el("div");
+      actions.style.display = "flex";
+      actions.style.gap = "0.4rem";
+      actions.style.flexShrink = "0";
+      actions.style.alignItems = "flex-start";
+
+      const selectBtn = el("button", "btn btn-primary btn-sm", "Select & Match");
+      selectBtn.type = "button";
+      selectBtn.addEventListener("click", async () => {
+        const chosenUrl = cand.url;
+        closeManualSearchModal();
+        if (uiRefs.input) uiRefs.input.value = chosenUrl;
+        await submitManualMatch(row, chosenUrl, uiRefs);
+      });
+      actions.appendChild(selectBtn);
+
+      const safeHref = toSafeHttpUrl(cand.url);
+      if (safeHref) {
+        const openLink = el("a", "btn btn-ghost btn-sm", "Open");
+        openLink.href = safeHref;
+        openLink.target = "_blank";
+        openLink.rel = "noopener noreferrer";
+        actions.appendChild(openLink);
+      }
+
+      header.append(left, actions);
+      card.appendChild(header);
+
+      const metaParts = [];
+      if (Array.isArray(cand.authors) && cand.authors.length) metaParts.push(cand.authors.join(", "));
+      if (cand.publisher) metaParts.push(cand.publisher);
+      if (cand.published_date) metaParts.push(cand.published_date);
+      if (cand.isbn) metaParts.push(`ISBN ${cand.isbn}`);
+      if (metaParts.length) {
+        card.appendChild(el("div", "manual-search-card-meta", metaParts.join(" • ")));
+      }
+
+      const chipItems = []
+        .concat(Array.isArray(cand.genres) ? cand.genres : [])
+        .concat(Array.isArray(cand.tags) ? cand.tags.slice(0, 6) : []);
+      if (chipItems.length) {
+        const chipsWrap = el("div");
+        chipsWrap.style.display = "flex";
+        chipsWrap.style.gap = "0.3rem";
+        chipsWrap.style.flexWrap = "wrap";
+        chipsWrap.style.marginTop = "0.4rem";
+        chipItems.forEach((lbl) => chipsWrap.appendChild(el("span", "chip-pill", lbl)));
+        card.appendChild(chipsWrap);
+      }
+
+      if (cand.description) {
+        const rawDesc = String(cand.description).replace(/\s+/g, " ").trim();
+        const snippet = rawDesc.length > 260 ? `${rawDesc.slice(0, 260)}…` : rawDesc;
+        card.appendChild(el("div", "manual-search-card-desc", snippet));
+      }
+
+      resultsEl.appendChild(card);
+    });
+  }
+
   async function runManualSearchModalQuery() {
     const ctx = state.manualSearchCtx;
     if (!ctx) return;
-    const { row, uiRefs } = ctx;
+    const { row } = ctx;
     const queryInput = document.getElementById("ms-modal-query");
     const searchBtn = document.getElementById("btn-ms-modal-search");
     const resultsEl = document.getElementById("ms-modal-results");
@@ -2134,148 +2404,16 @@
           query,
           volume_number: row.volume_number !== undefined ? row.volume_number : null,
           library_id: row.library_id !== undefined && row.library_id !== null ? Number(row.library_id) : null,
+          library_name: row.library_name || null,
+          genres: Array.isArray(row.genres) ? row.genres : null,
+          media_type: state.manualSearchUserPinnedType ? state.manualSearchTypeFilter : "auto",
           providers: selectedProvs,
           limit: 15,
         },
       });
       if (state.manualSearchCtx !== ctx) return;
-
-      const results = Array.isArray(data.results) ? data.results : [];
-      const warnings = Array.isArray(data.warnings) ? data.warnings : [];
-
-      if (warnings.length) {
-        const prefix = results.length ? `Found ${results.length} result(s). ` : "";
-        setManualSearchStatus(`${prefix}${warnings.join(" • ")}`, results.length ? "info" : "danger");
-      } else if (results.length) {
-        setManualSearchStatus(`Found ${results.length} match${results.length === 1 ? "" : "es"}.`, "success");
-      } else {
-        setManualSearchStatus("No matches found. Try shortening or simplifying the title.", "info");
-      }
-
-      if (!results.length) {
-        const empty = el("div", null, "No matching results returned.");
-        empty.style.padding = "1.5rem 0.75rem";
-        empty.style.textAlign = "center";
-        empty.style.color = "var(--color-text-muted)";
-        empty.style.fontSize = "0.84rem";
-        resultsEl.appendChild(empty);
-        return;
-      }
-
-      results.forEach((cand) => {
-        const card = el("div", "manual-search-card");
-
-        const header = el("div", "manual-search-card-header");
-        const left = el("div");
-        left.style.display = "flex";
-        left.style.flexDirection = "column";
-        left.style.gap = "0.25rem";
-        left.style.minWidth = "0";
-
-        const badgeRow = el("div");
-        badgeRow.style.display = "flex";
-        badgeRow.style.gap = "0.35rem";
-        badgeRow.style.flexWrap = "wrap";
-        badgeRow.style.alignItems = "center";
-
-        badgeRow.appendChild(el("span", "chip-pill chip-pill-primary", PROVIDER_LABELS[cand.provider] || cand.provider));
-
-        const seriesTypeLabel = formatSeriesTypeLabel(cand);
-        if (seriesTypeLabel) {
-          badgeRow.appendChild(el("span", "chip-pill chip-pill-type", seriesTypeLabel));
-        }
-
-        const itemKind = cand.extra?.item_kind;
-        if (itemKind === "volume") {
-          badgeRow.appendChild(el("span", "chip-pill", "Vol"));
-        } else if (itemKind === "chapter") {
-          badgeRow.appendChild(el("span", "chip-pill", "Ch"));
-        } else if (cand.match_type === "series") {
-          badgeRow.appendChild(el("span", "chip-pill", "Series"));
-        }
-
-        if (cand.confidence) {
-          badgeRow.appendChild(el("span", "chip-pill", `${Math.round(cand.confidence * 100)}%`));
-        }
-        if (cand.extra?.volume_count) {
-          badgeRow.appendChild(el("span", "chip-pill", `${cand.extra.volume_count} vol(s)`));
-        }
-        if (cand.extra?.chapter_count) {
-          badgeRow.appendChild(el("span", "chip-pill", `${cand.extra.chapter_count} ch(s)`));
-        }
-
-        const titleEl = el("div", null, cand.title || cand.external_id || "Untitled");
-        titleEl.style.fontWeight = "700";
-        titleEl.style.fontSize = "0.9rem";
-        titleEl.style.color = "var(--color-text-strong)";
-        titleEl.style.wordBreak = "break-word";
-        left.append(badgeRow, titleEl);
-
-        if (cand.series_name && cand.match_type !== "series" && cand.series_name !== cand.title) {
-          const serLine = el("div", null, `Series: ${cand.series_name}`);
-          serLine.style.fontSize = "0.75rem";
-          serLine.style.color = "var(--color-text-muted)";
-          left.appendChild(serLine);
-        }
-
-        const actions = el("div");
-        actions.style.display = "flex";
-        actions.style.gap = "0.4rem";
-        actions.style.flexShrink = "0";
-        actions.style.alignItems = "flex-start";
-
-        const selectBtn = el("button", "btn btn-primary btn-sm", "Select & Match");
-        selectBtn.type = "button";
-        selectBtn.addEventListener("click", async () => {
-          const chosenUrl = cand.url;
-          closeManualSearchModal();
-          if (uiRefs.input) uiRefs.input.value = chosenUrl;
-          await submitManualMatch(row, chosenUrl, uiRefs);
-        });
-        actions.appendChild(selectBtn);
-
-        const safeHref = toSafeHttpUrl(cand.url);
-        if (safeHref) {
-          const openLink = el("a", "btn btn-ghost btn-sm", "Open");
-          openLink.href = safeHref;
-          openLink.target = "_blank";
-          openLink.rel = "noopener noreferrer";
-          actions.appendChild(openLink);
-        }
-
-        header.append(left, actions);
-        card.appendChild(header);
-
-        const metaParts = [];
-        if (Array.isArray(cand.authors) && cand.authors.length) metaParts.push(cand.authors.join(", "));
-        if (cand.publisher) metaParts.push(cand.publisher);
-        if (cand.published_date) metaParts.push(cand.published_date);
-        if (cand.isbn) metaParts.push(`ISBN ${cand.isbn}`);
-        if (metaParts.length) {
-          card.appendChild(el("div", "manual-search-card-meta", metaParts.join(" • ")));
-        }
-
-        const chipItems = []
-          .concat(Array.isArray(cand.genres) ? cand.genres : [])
-          .concat(Array.isArray(cand.tags) ? cand.tags.slice(0, 6) : []);
-        if (chipItems.length) {
-          const chipsWrap = el("div");
-          chipsWrap.style.display = "flex";
-          chipsWrap.style.gap = "0.3rem";
-          chipsWrap.style.flexWrap = "wrap";
-          chipsWrap.style.marginTop = "0.4rem";
-          chipItems.forEach((lbl) => chipsWrap.appendChild(el("span", "chip-pill", lbl)));
-          card.appendChild(chipsWrap);
-        }
-
-        if (cand.description) {
-          const rawDesc = String(cand.description).replace(/\s+/g, " ").trim();
-          const snippet = rawDesc.length > 260 ? `${rawDesc.slice(0, 260)}…` : rawDesc;
-          card.appendChild(el("div", "manual-search-card-desc", snippet));
-        }
-
-        resultsEl.appendChild(card);
-      });
+      state.manualSearchLastData = data;
+      renderManualSearchResults();
     } catch (err) {
       setManualSearchStatus(`Search failed: ${err.message}`, "danger");
     } finally {

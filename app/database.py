@@ -5188,6 +5188,42 @@ class Database:
                     result.setdefault(str(item["target_id"]), []).append(item)
         return result
 
+    async def get_books_with_koakuma_weblink_candidates(
+        self,
+        host_patterns: List[str],
+        book_ids: Optional[List[int]] = None,
+    ) -> List[Dict[str, Any]]:
+        clean_patterns = list(dict.fromkeys(str(p).strip() for p in (host_patterns or []) if str(p).strip()))
+        if not clean_patterns:
+            return []
+        like_clauses = " OR ".join("b.raw_json LIKE ?" for _ in clean_patterns)
+        params: List[Any] = [f"%{p}%" for p in clean_patterns]
+        where_parts = [
+            "b.deleted = 0",
+            f"({like_clauses})",
+            "NOT EXISTS (SELECT 1 FROM target_provider_links tpl WHERE tpl.target_type = 'book' AND tpl.target_id = CAST(b.id AS TEXT) AND tpl.provider = 'koakuma')",
+        ]
+        if book_ids is not None:
+            clean_ids = [int(bid) for bid in book_ids]
+            if not clean_ids:
+                return []
+            ph = ",".join("?" for _ in clean_ids)
+            where_parts.append(f"b.id IN ({ph})")
+            params.extend(clean_ids)
+
+        sql = f"""
+            SELECT b.id, b.series_id, b.library_id, b.name, b.number, b.raw_json, s.name AS series_name
+            FROM books b
+            LEFT JOIN series s ON s.id = b.series_id
+            WHERE {' AND '.join(where_parts)}
+            ORDER BY b.id ASC
+        """
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(sql, params)
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+
     async def get_target_provider_links_by_provider(
         self,
         provider: str,
@@ -5749,6 +5785,7 @@ class Database:
                 "language": extract_language(raw),
                 "tags_count": len(tags),
                 "genres_count": len(genres),
+                "genres": genres[:8],
                 "has_description": bool(summary),
                 "queue_id": queue_id,
                 "queue_status": queue_status,

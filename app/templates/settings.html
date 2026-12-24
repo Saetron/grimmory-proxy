@@ -366,6 +366,13 @@
             </select>
           </div>
           <div class="form-group" style="margin-bottom: 0;">
+            <label for="mapping_auto_link_koakuma_weblink">Auto-Link Koakuma Web Links</label>
+            <select id="mapping_auto_link_koakuma_weblink" name="mapping_auto_link_koakuma_weblink" class="form-control">
+              <option value="true" {% if settings.mapping_auto_link_koakuma_weblink %}selected{% endif %}>Enabled</option>
+              <option value="false" {% if not settings.mapping_auto_link_koakuma_weblink %}selected{% endif %}>Disabled</option>
+            </select>
+          </div>
+          <div class="form-group" style="margin-bottom: 0;">
             <label for="mapping_auto_crossmatch_bookwalker_mangabaka">Auto-Backlink BOOK☆WALKER ↔ MangaBaka</label>
             <select id="mapping_auto_crossmatch_bookwalker_mangabaka" name="mapping_auto_crossmatch_bookwalker_mangabaka" class="form-control">
               <option value="true" {% if settings.mapping_auto_crossmatch_bookwalker_mangabaka %}selected{% endif %}>Enabled</option>

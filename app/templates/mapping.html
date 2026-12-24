@@ -214,6 +214,7 @@
         <button type="button" id="btn-worker-stop" class="btn btn-secondary btn-sm">Stop Worker</button>
         <button type="button" id="btn-clear-finished" class="btn btn-ghost btn-sm" title="Clear applied and rejected queue items">Clear Finished</button>
         <button type="button" id="btn-crossmatch-bw-mb" class="btn btn-secondary btn-sm" title="Cross-match all BOOK☆WALKER-linked series and books to MangaBaka offline">Cross-Match MangaBaka</button>
+        <button type="button" id="btn-scan-koakuma-weblinks" class="btn btn-secondary btn-sm" title="Scan books for Koakuma URLs in Grimmory ComicInfo Web Link (requires Koakuma API key)">Link Koakuma Web Links</button>
       </div>
   </div>
 
@@ -231,6 +232,10 @@
         <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
           <input type="checkbox" id="pref-auto-apply" {% if prefs.get('mapping_auto_apply_manual_url', True) %}checked{% endif %}>
           <span>Auto-apply when pasting or dropping a link</span>
+        </label>
+        <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
+          <input type="checkbox" id="pref-auto-link-koakuma-weblink" {% if prefs.get('mapping_auto_link_koakuma_weblink', True) %}checked{% endif %}>
+          <span>Auto-link books with Koakuma Web Link (requires API key)</span>
         </label>
         <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
           <input type="checkbox" id="pref-auto-crossmatch-bw-mb" {% if prefs.get('mapping_auto_crossmatch_bookwalker_mangabaka', True) %}checked{% endif %}>
@@ -744,7 +749,9 @@
         <button type="button" id="btn-ms-modal-search" class="btn btn-primary btn-sm">Search</button>
       </div>
 
-      <div id="ms-modal-providers" style="display: flex; gap: 0.85rem; flex-wrap: wrap; align-items: center; font-size: 0.8rem; margin-bottom: 0.7rem;"></div>
+      <div id="ms-modal-providers" style="display: flex; gap: 0.85rem; flex-wrap: wrap; align-items: center; font-size: 0.8rem; margin-bottom: 0.5rem;"></div>
+
+      <div id="ms-modal-type-filters" style="display: flex; gap: 0.4rem; flex-wrap: wrap; align-items: center; font-size: 0.78rem; margin-bottom: 0.7rem;"></div>
 
       <div id="ms-modal-status" class="alert" style="display: none; margin-bottom: 0.7rem;"></div>
 

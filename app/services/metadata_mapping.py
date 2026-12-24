@@ -47,6 +47,7 @@ from app.services.metadata_providers import (
     compute_title_similarity,
     extract_volume_number,
 )
+from app.services.metadata_providers.koakuma import extract_koakuma_url_from_book_raw
 from app.services.metadata_rules import (
     MetadataRuleService,
     VALID_TAXONOMY_FIELDS,
@@ -100,6 +101,163 @@ def _description_force_fields(
     if "\n" in desc_val or "\r" in desc_val:
         return {"description"}
     return set()
+
+
+MEDIA_TYPE_LABELS: Dict[str, str] = {
+    "light_novel": "Light Novel",
+    "manga": "Manga",
+    "manhwa": "Manhwa",
+    "manhua": "Manhua",
+    "comic": "Comic",
+    "doujinshi": "Doujinshi",
+    "audiobook": "Audiobook",
+    "artbook": "Artbook",
+    "book": "Book",
+}
+
+_MEDIA_TYPE_ALIASES: Dict[str, str] = {
+    "novel": "light_novel",
+    "novels": "light_novel",
+    "light novel": "light_novel",
+    "light novels": "light_novel",
+    "light_novel": "light_novel",
+    "light-novel": "light_novel",
+    "ln": "light_novel",
+    "ranobe": "light_novel",
+    "web novel": "light_novel",
+    "web novel(s)": "light_novel",
+    "manga": "manga",
+    "mangas": "manga",
+    "manhwa": "manhwa",
+    "webtoon": "manhwa",
+    "webtoons": "manhwa",
+    "manhua": "manhua",
+    "comic": "comic",
+    "comics": "comic",
+    "oel": "comic",
+    "graphic novel": "comic",
+    "graphic novels": "comic",
+    "doujin": "doujinshi",
+    "doujinshi": "doujinshi",
+    "artistcg": "doujinshi",
+    "cosplay": "doujinshi",
+    "audiobook": "audiobook",
+    "audiobooks": "audiobook",
+    "audio book": "audiobook",
+    "artbook": "artbook",
+    "artbooks": "artbook",
+    "art book": "artbook",
+    "book": "book",
+    "books": "book",
+}
+
+_LABEL_MEDIA_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:light\s*novels?|ranobe|web\s*novels?|ln)\b", re.IGNORECASE), "light_novel"),
+    (re.compile(r"\b(?:manhwa|webtoons?)\b", re.IGNORECASE), "manhwa"),
+    (re.compile(r"\bmanhua\b", re.IGNORECASE), "manhua"),
+    (re.compile(r"\b(?:doujinshi|doujins?|hentai|koakuma|artist\s*cg)\b", re.IGNORECASE), "doujinshi"),
+    (re.compile(r"\baudiobooks?\b", re.IGNORECASE), "audiobook"),
+    (re.compile(r"\bart\s*books?\b", re.IGNORECASE), "artbook"),
+    (re.compile(r"\b(?:comics?|graphic\s*novels?|oel)\b", re.IGNORECASE), "comic"),
+    (re.compile(r"\bmangas?\b", re.IGNORECASE), "manga"),
+)
+
+_BRACKET_FORMAT_TAG_RE = re.compile(r"[\(\[]([^\)\]]+)[\)\]]")
+
+
+def normalize_media_type_filter(raw: Optional[str]) -> str:
+    """Normalizes a requested media-type filter value (`all`, `auto`, or canonical key)."""
+    s = str(raw or "").strip().lower()
+    if not s or s == "all":
+        return "all"
+    if s == "auto":
+        return "auto"
+    return _MEDIA_TYPE_ALIASES.get(s, "all")
+
+
+def infer_media_type_from_label(text: Optional[str]) -> str:
+    """Infers a canonical media type from a library/label string; returns '' for generic labels."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return ""
+    for pat, mtype in _LABEL_MEDIA_PATTERNS:
+        if pat.search(cleaned):
+            return mtype
+    return ""
+
+
+def infer_media_type_from_context(
+    library_name: Optional[str] = None,
+    genres: Optional[Sequence[str]] = None,
+    query: Optional[str] = None,
+) -> str:
+    """Infers media type from library name, unambiguous item genres, or explicit title format tags."""
+    by_lib = infer_media_type_from_label(library_name)
+    if by_lib:
+        return by_lib
+
+    if genres:
+        found = set()
+        for g in genres:
+            gl = str(g or "").strip().lower()
+            mapped = _MEDIA_TYPE_ALIASES.get(gl, "")
+            if mapped and mapped != "book":
+                found.add(mapped)
+        if len(found) == 1:
+            return next(iter(found))
+
+    if query:
+        for m in _BRACKET_FORMAT_TAG_RE.finditer(str(query)):
+            inferred = infer_media_type_from_label(m.group(1))
+            if inferred:
+                return inferred
+
+    return ""
+
+
+def classify_candidate_media_type(cand: Any) -> str:
+    """Classifies a MetadataCandidate (or serialized dict) into a canonical media-type key."""
+    if cand is None:
+        return ""
+    if isinstance(cand, dict):
+        extra = cand.get("extra") if isinstance(cand.get("extra"), dict) else {}
+        genres = cand.get("genres") if isinstance(cand.get("genres"), list) else []
+        title = str(cand.get("title") or "")
+        provider = str(cand.get("provider") or "").lower()
+    else:
+        extra = getattr(cand, "extra", None) or {}
+        if not isinstance(extra, dict):
+            extra = {}
+        genres = list(getattr(cand, "genres", None) or [])
+        title = str(getattr(cand, "title", "") or "")
+        provider = str(getattr(cand, "provider", "") or "").lower()
+
+    raw_series_type = str(extra.get("series_type") or "").strip().lower()
+    if raw_series_type in _MEDIA_TYPE_ALIASES:
+        mapped = _MEDIA_TYPE_ALIASES[raw_series_type]
+        if mapped != "book":
+            return mapped
+
+    cat_slug = str(extra.get("category_slug") or "").strip().lower()
+    if cat_slug in ("doujinshi", "artistcg", "cosplay"):
+        return "doujinshi"
+    if cat_slug == "manga" and provider == "koakuma":
+        return "doujinshi"
+
+    for g in genres:
+        gl = str(g or "").strip().lower()
+        mapped = _MEDIA_TYPE_ALIASES.get(gl, "")
+        if mapped and mapped != "book":
+            return mapped
+
+    for m in _BRACKET_FORMAT_TAG_RE.finditer(title):
+        inferred = infer_media_type_from_label(m.group(1))
+        if inferred:
+            return inferred
+
+    if raw_series_type == "book":
+        return "book"
+    return ""
 
 
 def _normalize_isbn(raw: Any) -> str:
@@ -844,6 +1002,7 @@ class MetadataMappingService:
     def get_mapping_preferences() -> Dict[str, Any]:
         return {
             "mapping_auto_apply_manual_url": bool(settings.mapping_auto_apply_manual_url),
+            "mapping_auto_link_koakuma_weblink": bool(settings.mapping_auto_link_koakuma_weblink),
             "mapping_auto_crossmatch_bookwalker_mangabaka": bool(settings.mapping_auto_crossmatch_bookwalker_mangabaka),
             "mapping_auto_apply_bookwalker_mangabaka_url": bool(settings.mapping_auto_apply_bookwalker_mangabaka_url),
             "mapping_writeback_enabled": bool(settings.mapping_writeback_enabled),
@@ -875,6 +1034,9 @@ class MetadataMappingService:
         providers: Optional[Sequence[str]] = None,
         library_id: Optional[int] = None,
         limit: int = 15,
+        media_type: Optional[str] = None,
+        library_name: Optional[str] = None,
+        genres: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         cleaned_query = str(query or "").strip()
         if not cleaned_query:
@@ -888,6 +1050,25 @@ class MetadataMappingService:
                 prov_names = default_provs
         else:
             prov_names = default_provs
+
+        effective_lib_name = str(library_name or "").strip()
+        if not effective_lib_name and library_id is not None:
+            try:
+                libs = await self.db.get_libraries()
+                for lib in libs:
+                    if int(lib.get("id", -1)) == int(library_id):
+                        effective_lib_name = str(lib.get("name") or "").strip()
+                        break
+            except Exception:
+                pass
+
+        detected_media_type = infer_media_type_from_context(
+            library_name=effective_lib_name,
+            genres=genres,
+            query=cleaned_query,
+        )
+        requested_filter = normalize_media_type_filter(media_type)
+        active_filter = (detected_media_type or "all") if requested_filter == "auto" else requested_filter
 
         warnings: List[str] = []
         if "bookwalker" in prov_names and not self.bookwalker_manager.is_available():
@@ -907,6 +1088,7 @@ class MetadataMappingService:
                 "Google Books API key is not set in Settings — searches may be rate-limited."
             )
 
+        fetch_limit = min(max(limit * 2, 20), 40) if active_filter != "all" else limit
         candidates: List[MetadataCandidate] = []
         for pname in prov_names:
             prov = self.providers.get(pname)
@@ -917,7 +1099,7 @@ class MetadataMappingService:
                     cleaned_query,
                     target_type=target_type,
                     volume_number=volume_number,
-                    limit=limit,
+                    limit=fetch_limit,
                 )
                 candidates.extend(found)
             except Exception as exc:
@@ -925,7 +1107,8 @@ class MetadataMappingService:
                 logger.warning(f"Direct manual search failed for provider '{pname}' query='{cleaned_query}': {exc}")
 
         candidates.sort(key=lambda c: (-c.confidence, c.title.lower()))
-        deduped: List[Dict[str, Any]] = []
+        all_deduped: List[Dict[str, Any]] = []
+        type_counts: Dict[str, int] = {}
         seen_keys = set()
         cap = max(1, min(limit * max(1, len(prov_names)), 40))
         for c in candidates:
@@ -933,15 +1116,34 @@ class MetadataMappingService:
             if key in seen_keys:
                 continue
             seen_keys.add(key)
-            deduped.append(c.to_dict())
-            if len(deduped) >= cap:
-                break
+            d = c.to_dict()
+            mtype = classify_candidate_media_type(c)
+            d["media_type"] = mtype
+            if mtype:
+                type_counts[mtype] = type_counts.get(mtype, 0) + 1
+            all_deduped.append(d)
+
+        if active_filter == "all":
+            results = all_deduped[:cap]
+            all_results = results
+            hidden_count = 0
+        else:
+            matching = [d for d in all_deduped if d.get("media_type") == active_filter]
+            others = [d for d in all_deduped if d.get("media_type") != active_filter]
+            results = matching[:cap]
+            all_results = (matching[:cap] + others[:cap])[: max(cap, 40)]
+            hidden_count = len(others)
 
         return {
             "query": cleaned_query,
             "target_type": target_type,
             "providers": prov_names,
-            "results": deduped,
+            "results": results,
+            "all_results": all_results,
+            "media_type": active_filter,
+            "detected_media_type": detected_media_type,
+            "hidden_count": hidden_count,
+            "type_counts": type_counts,
             "warnings": warnings,
         }
 
@@ -1051,13 +1253,24 @@ class MetadataMappingService:
 
         target_type = str(item.get("target_type") or "series")
         vol_num = item.get("volume_number")
-        query_text = (
-            custom_query.strip()
-            if isinstance(custom_query, str) and custom_query.strip()
-            else (item.get("series_name") or item.get("target_name") or "")
+        has_custom_query = isinstance(custom_query, str) and bool(custom_query.strip())
+        raw_pm = item.get("proposed_metadata")
+        is_weblink_fetch = (
+            (not has_custom_query)
+            and isinstance(raw_pm, dict)
+            and bool(raw_pm.get("auto_weblink"))
+            and bool(item.get("selected_url"))
         )
-        if target_type == "book" and not (isinstance(custom_query, str) and custom_query.strip()):
-            query_text = item.get("target_name") or query_text
+        if is_weblink_fetch:
+            query_text = str(item["selected_url"]).strip()
+        else:
+            query_text = (
+                custom_query.strip()
+                if has_custom_query
+                else (item.get("series_name") or item.get("target_name") or "")
+            )
+            if target_type == "book" and not has_custom_query:
+                query_text = item.get("target_name") or query_text
 
         prov_names = self._normalize_providers(providers or item.get("providers"))
         candidates: List[MetadataCandidate] = []
@@ -1082,6 +1295,10 @@ class MetadataMappingService:
                     query_text, target_type=target_type, volume_number=vol_num
                 )
                 if cand:
+                    if is_weblink_fetch:
+                        cand.extra = dict(cand.extra or {})
+                        cand.extra["crossmatch_source"] = "weblink"
+                        cand.extra["auto_weblink"] = True
                     candidates.append(cand)
             else:
                 for pname in prov_names:
@@ -1176,6 +1393,10 @@ class MetadataMappingService:
                     if not item:
                         break
                     qid = int(item["id"])
+                    is_auto_weblink = (
+                        isinstance(item.get("proposed_metadata"), dict)
+                        and bool(item["proposed_metadata"].get("auto_weblink"))
+                    )
                     self.worker_status["current_item"] = item.get("target_name") or f"Item #{qid}"
                     res = await self.fetch_item(qid)
                     self.worker_status["processed_count"] += 1
@@ -1185,9 +1406,28 @@ class MetadataMappingService:
                             f"Matched '{item['target_name']}' -> {res.get('selected_provider')} "
                             f"({int((res.get('confidence') or 0) * 100)}%)"
                         )
+                        if is_auto_weblink and bool(settings.mapping_auto_apply_manual_url):
+                            try:
+                                prefs = self.get_mapping_preferences()
+                                await self.approve_item(
+                                    qid,
+                                    merge_mode="fill_missing",
+                                    field_modes=prefs["mapping_field_modes"],
+                                    apply_rules=bool(prefs["mapping_apply_rules"]),
+                                    writeback=bool(prefs["mapping_writeback_enabled"]),
+                                )
+                                self._log(f"Auto-applied Koakuma Web Link for '{item['target_name']}'")
+                            except Exception as apply_exc:
+                                self._log(f"ERROR auto-applying Koakuma Web Link '{item['target_name']}': {apply_exc}")
+                                logger.warning(f"Failed auto-applying Koakuma Web Link item {qid}: {apply_exc}")
                     elif res and res.get("status") == "error":
                         self.worker_status["error_count"] += 1
-                        self._log(f"ERROR '{item['target_name']}': {res.get('error_message')}")
+                        err_msg = str(res.get("error_message") or "")
+                        self._log(f"ERROR '{item['target_name']}': {err_msg}")
+                        if is_auto_weblink and ("HTTP 401" in err_msg or "HTTP 403" in err_msg):
+                            self._log("Stopping worker due to Koakuma authentication/access error.")
+                            logger.warning(f"Stopping mapping worker after Koakuma auth error: {err_msg}")
+                            break
                     else:
                         self._log(f"No match found for '{item['target_name']}'")
                     await asyncio.sleep(0.05)
@@ -1493,6 +1733,8 @@ class MetadataMappingService:
                     m_source = "auto_url"
                 elif xsrc == "title_fallback":
                     m_source = "auto_title_fallback"
+                elif xsrc == "weblink":
+                    m_source = "auto_weblink"
                 else:
                     m_source = "manual"
                 await self.db.upsert_target_provider_link(
@@ -3017,6 +3259,114 @@ class MetadataMappingService:
             "auto_applied": auto_applied,
             "skipped": skipped,
             "no_match": no_match,
+        }
+
+    async def queue_koakuma_weblink_books(
+        self,
+        book_ids: Optional[List[int]] = None,
+        auto_start_worker: bool = True,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Scans Grimmory books for Koakuma gallery URLs stored in ComicInfo Web Link
+        (`metadata.comicMetadata.webLink`) and queues unlinked books for Koakuma fetch.
+        Strictly requires `KOAKUMA_API_KEY` to be configured.
+        """
+        if not str(settings.koakuma_api_key or "").strip():
+            return {
+                "scanned": 0,
+                "matched": 0,
+                "queued": 0,
+                "skipped_existing": 0,
+                "worker_started": False,
+                "skipped_reason": "no_api_key",
+            }
+        if not force and not bool(settings.mapping_auto_link_koakuma_weblink):
+            return {
+                "scanned": 0,
+                "matched": 0,
+                "queued": 0,
+                "skipped_existing": 0,
+                "worker_started": False,
+                "skipped_reason": "disabled",
+            }
+
+        from urllib.parse import urlparse
+
+        host_patterns = ["koakuma"]
+        base_host = (urlparse(self.koakuma_provider._resolve_base_url()).hostname or "").strip().lower()
+        if base_host and "koakuma" not in base_host:
+            host_patterns.append(base_host)
+
+        rows = await self.db.get_books_with_koakuma_weblink_candidates(
+            host_patterns, book_ids=book_ids
+        )
+        matched = 0
+        queued = 0
+        skipped_existing = 0
+
+        for row in rows:
+            raw = parse_raw_json(row.get("raw_json"))
+            koakuma_url = extract_koakuma_url_from_book_raw(raw, self.koakuma_provider)
+            if not koakuma_url:
+                continue
+            gid = self.koakuma_provider.extract_gallery_id_from_url(koakuma_url)
+            if not gid:
+                continue
+            matched += 1
+
+            bid_str = str(row["id"])
+            existing_q = await self.db.get_mapping_queue_item_by_target("book", bid_str)
+            if existing_q:
+                ex_status = str(existing_q.get("status") or "")
+                ex_prov = str(existing_q.get("selected_provider") or "").lower()
+                ex_ext = str(existing_q.get("selected_external_id") or "")
+                if ex_status in ("pending_fetch", "fetching", "pending_review") or (
+                    ex_status == "rejected" and ex_prov == "koakuma" and ex_ext == str(gid)
+                ):
+                    skipped_existing += 1
+                    continue
+
+            q_item = await self.db.upsert_manual_mapping_item(
+                {
+                    "target_type": "book",
+                    "target_id": bid_str,
+                    "library_id": int(row.get("library_id") or 1),
+                    "target_name": str(row.get("name") or f"Book {bid_str}"),
+                    "series_name": row.get("series_name"),
+                    "volume_number": row.get("number"),
+                    "providers": ["koakuma"],
+                }
+            )
+            await self.db.update_mapping_queue_item(
+                int(q_item["id"]),
+                {
+                    "status": "pending_fetch",
+                    "selected_provider": "koakuma",
+                    "selected_external_id": str(gid),
+                    "selected_url": koakuma_url,
+                    "confidence": 1.0,
+                    "proposed_metadata": {
+                        "auto_weblink": True,
+                        "provider": "koakuma",
+                        "url": koakuma_url,
+                    },
+                    "error_message": None,
+                },
+            )
+            queued += 1
+
+        worker_started = False
+        if queued > 0 and auto_start_worker:
+            self.start_worker()
+            worker_started = True
+
+        return {
+            "scanned": len(rows),
+            "matched": matched,
+            "queued": queued,
+            "skipped_existing": skipped_existing,
+            "worker_started": worker_started,
         }
 
     async def reapply_queue(

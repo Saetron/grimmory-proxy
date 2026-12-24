@@ -645,3 +645,265 @@ async def test_bidirectional_auto_backlink_toggle(tmp_path, monkeypatch):
             assert json.loads(cfg_path.read_text())["mapping_auto_crossmatch_bookwalker_mangabaka"] is False
 
     await db.close()
+
+
+def test_koakuma_weblink_extraction_and_normalization(monkeypatch):
+    from app.services.metadata_providers.koakuma import KoakumaProvider, extract_koakuma_url_from_book_raw
+
+    monkeypatch.setattr(settings, "koakuma_url", "https://koakuma.moe")
+    prov = KoakumaProvider()
+
+    assert prov.extract_gallery_id_from_url("koakuma.moe/g/92511") == "92511"
+    assert prov.normalize_gallery_url("koakuma.moe/g/92511") == "https://koakuma.moe/g/92511"
+    assert prov.normalize_gallery_url("https://koakuma.moe/g/92511/") == "https://koakuma.moe/g/92511"
+    assert prov.normalize_gallery_url("koakuma:92511") == "https://koakuma.moe/g/92511"
+    assert prov.normalize_gallery_url("https://example.com/g/92511") is None
+
+    # comicMetadata.webLink with multiple URLs
+    raw_multi = {
+        "metadata": {
+            "comicMetadata": {
+                "webLink": "https://example.com/other, koakuma.moe/g/92511"
+            }
+        }
+    }
+    assert extract_koakuma_url_from_book_raw(raw_multi, prov) == "https://koakuma.moe/g/92511"
+
+    # Custom koakuma_url host
+    monkeypatch.setattr(settings, "koakuma_url", "https://mirror.example.org")
+    custom_prov = KoakumaProvider()
+    assert (
+        extract_koakuma_url_from_book_raw(
+            {"metadata": {"comicMetadata": {"webLink": "mirror.example.org/g/12345"}}},
+            custom_prov,
+        )
+        == "https://mirror.example.org/g/12345"
+    )
+    assert extract_koakuma_url_from_book_raw({"metadata": {"comicMetadata": {"webLink": "https://other.org/book/1"}}}, custom_prov) is None
+
+
+@pytest.mark.asyncio
+async def test_koakuma_weblink_auto_link_and_api_endpoint(tmp_path, monkeypatch):
+    from app.services.metadata_providers.base import MetadataCandidate
+
+    db = Database(str(tmp_path / "koakuma_wl.db"))
+    await db.connect()
+    await db.upsert_libraries([{"id": 1, "name": "Doujin", "paths": []}])
+    await db.upsert_series_batch([
+        {"id": "1-k1", "library_id": 1, "name": "Sample Series", "slug": "sample", "books_count": 2},
+    ])
+    await db.upsert_books_batch([
+        {
+            "id": 5001,
+            "series_id": "1-k1",
+            "library_id": 1,
+            "name": "Sample Book 1",
+            "number": 1.0,
+            "book_type": "CBZ",
+            "raw_json": json.dumps({
+                "id": 5001,
+                "metadata": {
+                    "title": "Sample Book 1",
+                    "comicMetadata": {"webLink": "koakuma.moe/g/92511"},
+                },
+            }),
+        },
+        {
+            "id": 5002,
+            "series_id": "1-k1",
+            "library_id": 1,
+            "name": "Sample Book 2",
+            "number": 2.0,
+            "book_type": "CBZ",
+            "raw_json": json.dumps({
+                "id": 5002,
+                "metadata": {
+                    "title": "Sample Book 2",
+                    "comicMetadata": {"webLink": "https://koakuma.moe/g/92512/"},
+                },
+            }),
+        },
+    ])
+
+    rules_svc = MetadataRuleService(db)
+    svc = MetadataMappingService(db, rules_svc)
+
+    # 1. Without API key: skips cleanly
+    monkeypatch.setattr(settings, "koakuma_api_key", "")
+    monkeypatch.setattr(settings, "mapping_auto_link_koakuma_weblink", True)
+    res_no_key = await svc.queue_koakuma_weblink_books(auto_start_worker=False)
+    assert res_no_key["skipped_reason"] == "no_api_key"
+    assert res_no_key["queued"] == 0
+
+    # API endpoint returns 400 without API key
+    app = FastAPI()
+    app.include_router(get_admin_router(db, None, None, None))
+    app.include_router(get_admin_mapping_router(db, svc))
+    with (
+        patch("app.routers.admin_mapping.require_admin_session", new=AsyncMock(return_value=_admin_user())),
+        patch("app.routers.admin_webui.require_admin_session", new=AsyncMock(return_value=_admin_user())),
+    ):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            r400 = await client.post("/admin/api/mapping/scan-koakuma-weblinks")
+            assert r400.status_code == 400
+
+    # 2. With API key but toggle disabled: skips unless force=True
+    monkeypatch.setattr(settings, "koakuma_api_key", "test-key-123")
+    monkeypatch.setattr(settings, "mapping_auto_link_koakuma_weblink", False)
+    res_disabled = await svc.queue_koakuma_weblink_books(auto_start_worker=False)
+    assert res_disabled["skipped_reason"] == "disabled"
+    assert res_disabled["queued"] == 0
+
+    # 3. Enabled + API key: queues both, fetches via fetch_by_url, respects auto_apply & rejected
+    monkeypatch.setattr(settings, "mapping_auto_link_koakuma_weblink", True)
+    monkeypatch.setattr(settings, "mapping_auto_apply_manual_url", True)
+
+    async def _fake_fetch(url, target_type="book", volume_number=None):
+        gid = "92511" if "92511" in url else "92512"
+        return MetadataCandidate(
+            provider="koakuma",
+            external_id=gid,
+            url=f"https://koakuma.moe/g/{gid}",
+            title=f"Gallery {gid}",
+            authors=["Artist A"],
+            tags=["tag1"],
+            confidence=1.0,
+            match_type="book",
+        )
+
+    res_q = await svc.queue_koakuma_weblink_books(auto_start_worker=False)
+    assert res_q["matched"] == 2
+    assert res_q["queued"] == 2
+
+    q1 = await db.get_mapping_queue_item_by_target("book", "5001")
+    q2 = await db.get_mapping_queue_item_by_target("book", "5002")
+    assert q1 is not None and q1["status"] == "pending_fetch"
+    assert q2 is not None and q2["status"] == "pending_fetch"
+
+    # Reject q2 for 92512 -> subsequent scan must skip it
+    await db.update_mapping_queue_item(int(q2["id"]), {"status": "rejected"})
+    res_re = await svc.queue_koakuma_weblink_books(auto_start_worker=False)
+    assert res_re["skipped_existing"] == 2
+    assert res_re["queued"] == 0
+
+    # Fetch q1 and approve (simulating auto-apply)
+    with patch.object(svc.koakuma_provider, "fetch_by_url", side_effect=_fake_fetch):
+        fetched = await svc.fetch_item(int(q1["id"]))
+        assert fetched["status"] == "pending_review"
+        assert fetched["proposed_metadata"]["extra"]["crossmatch_source"] == "weblink"
+        approval = await svc.approve_item(int(q1["id"]), merge_mode="fill_missing", apply_rules=False, writeback=False)
+        assert approval["status"] == "applied"
+
+    links = await db.get_target_provider_links("book", "5001")
+    assert len(links) == 1
+    assert links[0]["provider"] == "koakuma"
+    assert links[0]["match_source"] == "auto_weblink"
+
+    # Homepage series search surfaces the book-level koakuma badge!
+    with (
+        patch("app.routers.admin_mapping.require_admin_session", new=AsyncMock(return_value=_admin_user())),
+        patch("app.routers.admin_webui.require_admin_session", new=AsyncMock(return_value=_admin_user())),
+    ):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            rs = await client.get("/admin/api/series/search")
+            assert rs.status_code == 200
+            provs = [p["provider"] for p in rs.json()["series"][0]["mapped_providers"]]
+            assert "koakuma" in provs
+
+            # Manual scan endpoint returns 200 with API key
+            with patch.object(svc, "start_worker", return_value={"status": "started"}):
+                r200 = await client.post("/admin/api/mapping/scan-koakuma-weblinks")
+                assert r200.status_code == 200
+
+    await db.close()
+
+
+def test_media_type_inference_and_classification():
+    from app.services.metadata_mapping import (
+        classify_candidate_media_type,
+        infer_media_type_from_context,
+        infer_media_type_from_label,
+    )
+    from app.services.metadata_providers.base import MetadataCandidate
+
+    assert infer_media_type_from_label("Light Novels") == "light_novel"
+    assert infer_media_type_from_label("English LN") == "light_novel"
+    assert infer_media_type_from_label("Manga") == "manga"
+    assert infer_media_type_from_label("Webtoons") == "manhwa"
+    assert infer_media_type_from_label("Doujinshi") == "doujinshi"
+    assert infer_media_type_from_label("Books") == ""
+    assert infer_media_type_from_label("My Library") == ""
+
+    assert infer_media_type_from_context(library_name="Light Novels", genres=["Manga"]) == "light_novel"
+    assert infer_media_type_from_context(library_name="Books", genres=["Fantasy", "Light Novel"]) == "light_novel"
+    assert infer_media_type_from_context(library_name="Books", genres=["Light Novel", "Manga"]) == ""
+    assert infer_media_type_from_context(library_name="Books", query="Overlord (Manga)") == "manga"
+
+    c_ln = MetadataCandidate(provider="bookwalker", external_id="1", url="https://bookwalker.com/series/1", title="Foo", extra={"series_type": "Light Novel"})
+    c_mg = MetadataCandidate(provider="mangabaka", external_id="2", url="https://mangabaka.org/manga/2", title="Foo", extra={"series_type": "manga"})
+    c_dj = MetadataCandidate(provider="koakuma", external_id="3", url="https://koakuma.moe/g/3", title="Bar", extra={"category_slug": "doujinshi"})
+    assert classify_candidate_media_type(c_ln) == "light_novel"
+    assert classify_candidate_media_type(c_mg) == "manga"
+    assert classify_candidate_media_type(c_dj) == "doujinshi"
+
+
+@pytest.mark.asyncio
+async def test_manual_search_auto_media_type_filtering(tmp_path):
+    from app.services.metadata_providers.base import MetadataCandidate
+
+    db = Database(str(tmp_path / "mtype_filter.db"))
+    await db.connect()
+    await db.upsert_libraries([{"id": 1, "name": "Light Novels", "paths": []}])
+
+    rules_svc = MetadataRuleService(db)
+    svc = MetadataMappingService(db, rules_svc)
+
+    mixed_results = [
+        MetadataCandidate(provider="bookwalker", external_id="LN1", url="https://bookwalker.com/series/LN1", title="Ascendance (Light Novel)", genres=["Light Novel"], confidence=0.95, extra={"series_type": "Light Novel"}),
+        MetadataCandidate(provider="bookwalker", external_id="MG1", url="https://bookwalker.com/series/MG1", title="Ascendance (Manga)", genres=["Manga"], confidence=0.94, extra={"series_type": "Manga"}),
+        MetadataCandidate(provider="bookwalker", external_id="LN2", url="https://bookwalker.com/series/LN2", title="Ascendance Side Story", genres=["Light Novel"], confidence=0.80, extra={"series_type": "Light Novel"}),
+    ]
+
+    app = FastAPI()
+    app.include_router(get_admin_mapping_router(db, svc))
+
+    with (
+        patch("app.routers.admin_mapping.require_admin_session", new=AsyncMock(return_value=_admin_user())),
+        patch.object(svc.providers["bookwalker"], "search", new=AsyncMock(return_value=mixed_results)),
+    ):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # auto detects "Light Novels" library -> filters to light_novel only
+            r_auto = await client.post(
+                "/admin/api/mapping/manual-search",
+                json={
+                    "target_type": "series",
+                    "query": "Ascendance",
+                    "library_id": 1,
+                    "providers": ["bookwalker"],
+                    "media_type": "auto",
+                },
+            )
+            assert r_auto.status_code == 200
+            body = r_auto.json()
+            assert body["detected_media_type"] == "light_novel"
+            assert body["media_type"] == "light_novel"
+            assert [c["external_id"] for c in body["results"]] == ["LN1", "LN2"]
+            assert body["hidden_count"] == 1
+            assert body["type_counts"] == {"light_novel": 2, "manga": 1}
+            assert len(body["all_results"]) == 3
+
+            # explicit all (or omitted media_type) returns all results
+            r_all = await client.post(
+                "/admin/api/mapping/manual-search",
+                json={
+                    "target_type": "series",
+                    "query": "Ascendance",
+                    "library_id": 1,
+                    "providers": ["bookwalker"],
+                    "media_type": "all",
+                },
+            )
+            assert r_all.status_code == 200
+            assert len(r_all.json()["results"]) == 3
+
+    await db.close()
