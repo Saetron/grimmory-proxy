@@ -8,6 +8,7 @@ from app.services.metadata_providers.base import (
 )
 from app.services.metadata_providers.bookwalker import BookWalkerDumpManager, BookWalkerProvider
 from app.services.metadata_providers.googlebooks import GoogleBooksProvider
+from app.services.metadata_providers.hanashi import HanashiMediaProvider
 from app.services.metadata_providers.jnovel import JNovelClubProvider
 from app.services.metadata_providers.koakuma import KoakumaProvider
 from app.services.metadata_providers.mangabaka import MangaBakaDumpManager, MangaBakaProvider
@@ -19,6 +20,7 @@ __all__ = [
     "BookWalkerDumpManager",
     "BookWalkerProvider",
     "GoogleBooksProvider",
+    "HanashiMediaProvider",
     "JNovelClubProvider",
     "KoakumaProvider",
     "MangaBakaDumpManager",

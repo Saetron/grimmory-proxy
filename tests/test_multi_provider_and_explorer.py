@@ -907,3 +907,251 @@ async def test_manual_search_auto_media_type_filtering(tmp_path):
             assert len(r_all.json()["results"]) == 3
 
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_hanashi_provider_volume_mapping_and_isbn_dash_stripping(tmp_path):
+    import httpx
+    from app.services.mapper import KomgaMapper
+    from app.services.metadata_mapping import _apply_extra_writeback_fields, merge_candidate_into_book_raw
+    from app.services.metadata_providers.base import MetadataCandidate
+    from app.services.metadata_providers.hanashi import HanashiMediaProvider
+
+    # 1. URL parsing & shorthand
+    prov = HanashiMediaProvider()
+    assert prov.parse_url_info("https://hanashi.media/series/tsukimichi") == ("series", "tsukimichi")
+    assert prov.parse_url_info("hanashi.media/ebooks/tsukimichi-vol-1") == ("volume", "tsukimichi-vol-1")
+    assert prov.parse_url_info("hanashi:series:tsukimichi") == ("series", "tsukimichi")
+    assert prov.parse_url_info("hanashi:ebook:tsukimichi-vol-1") == ("volume", "tsukimichi-vol-1")
+    assert prov.parse_url_info("https://hanashi.media/ebooks/cover?id=123") is None
+
+    # 2. Mock SvelteKit __data.json payloads (series + vol-1 + sitemap)
+    series_data_json = {
+        "type": "data",
+        "nodes": [
+            {"type": "data", "data": [{"loginURL": 1}, "https://example.com"]},
+            {
+                "type": "data",
+                "data": [
+                    {"initial": 1},
+                    {"title": 2, "description": 3, "entries": 4, "seriesStatus": 5},
+                    "Tsukimichi",
+                    "Makoto Misumi synopsis",
+                    [6, 13],
+                    "ongoing",
+                    {"order": 7, "vol": 7, "ebook": 8},
+                    1,
+                    {"at": 9, "title": 10, "release": 11, "authors": 12, "categories": 19, "nsfw": 20},
+                    "tsukimichi-vol-1",
+                    "Tsukimichi - Vol. 1",
+                    ["Date", "2024-03-30T00:00:00.000Z"],
+                    [18],
+                    {"order": 14, "vol": 14, "ebook": 15},
+                    2,
+                    {"at": 16, "title": 17, "release": 11, "authors": 12, "categories": 19, "nsfw": 20},
+                    "tsukimichi-vol-2",
+                    "Tsukimichi - Vol. 2",
+                    "Kei Azumi",
+                    [21],
+                    False,
+                    "isekai",
+                ],
+            },
+        ],
+    }
+    vol1_data_json = {
+        "type": "data",
+        "nodes": [
+            {"type": "data", "data": [{"loginURL": 1}, "https://example.com"]},
+            {
+                "type": "data",
+                "data": [
+                    {"initial": 1},
+                    {
+                        "title": 2,
+                        "isbn": 3,
+                        "description": 4,
+                        "language": 5,
+                        "authors": 6,
+                        "categories": 7,
+                        "keywords": 8,
+                        "release": 9,
+                        "nsfw": 10,
+                        "credits": 11,
+                        "series": 12,
+                    },
+                    "Tsukimichi - Vol. 1",
+                    "978-1-961788-14-5",
+                    "Volume 1 description",
+                    "en",
+                    [13],
+                    [14],
+                    [15],
+                    ["Date", "2024-03-30T00:00:00.000Z"],
+                    False,
+                    [16],
+                    {"at": 17, "title": 18},
+                    "Kei Azumi",
+                    "isekai",
+                    "magic",
+                    {"contribution": 19, "contributor": 20},
+                    "tsukimichi",
+                    "Tsukimichi",
+                    "illustrator",
+                    "Mitsuaki Matsumoto",
+                ],
+            },
+        ],
+    }
+    sitemap_xml = (
+        '<?xml version="1.0"?><urlset>'
+        "<url><loc>https://hanashi.media/series/tsukimichi</loc></url>"
+        "<url><loc>https://hanashi.media/ebooks/tsukimichi-vol-1</loc></url>"
+        "</urlset>"
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p == "/series/tsukimichi/__data.json":
+            return httpx.Response(200, json=series_data_json)
+        if p == "/ebooks/tsukimichi-vol-1/__data.json":
+            return httpx.Response(200, json=vol1_data_json)
+        if p == "/sitemap.xml":
+            return httpx.Response(200, text=sitemap_xml)
+        return httpx.Response(404)
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler), base_url="https://hanashi.media")
+    prov = HanashiMediaProvider(http_client=mock_client, min_request_interval=0.0)
+
+    # 3. Direct volume & series fetch strips dashes from ISBN
+    vol_cand = await prov.fetch_by_url("https://hanashi.media/ebooks/tsukimichi-vol-1")
+    assert vol_cand is not None
+    assert vol_cand.isbn == "9781961788145"
+    assert vol_cand.publisher == "Hanashi Media"
+    assert "Kei Azumi" in vol_cand.authors and "Mitsuaki Matsumoto" in vol_cand.authors
+    assert "Light Novel" in vol_cand.genres and "Isekai" in vol_cand.genres
+    assert vol_cand.published_date == "2024-03-30"
+
+    hits = await prov.search("Tsukimichi", target_type="series", limit=3)
+    assert len(hits) == 1 and hits[0].external_id == "tsukimichi"
+
+    # 4. Global ISBN dash stripping (MetadataCandidate + merge + writeback + Komga mapper)
+    dashed_cand = MetadataCandidate(
+        provider="hanashi",
+        external_id="x",
+        url="https://hanashi.media/ebooks/x",
+        title="X",
+        isbn="978-1-961788-14-5",
+    )
+    assert dashed_cand.isbn == "9781961788145"
+
+    existing_dashed = {"id": 1, "metadata": {"title": "Old", "isbn13": "978-1-961788-14-5"}}
+    merged = merge_candidate_into_book_raw(existing_dashed, dashed_cand.to_dict(), merge_mode="overwrite")
+    assert merged["metadata"]["isbn13"] == "9781961788145"
+    wb_meta = {}
+    _apply_extra_writeback_fields(
+        wb_meta,
+        {"published_date": "", "isbn": "9781961788145"},
+        {"published_date": "", "isbn": "9781961788145"},
+        baseline_raw=existing_dashed,
+    )
+    assert wb_meta["isbn13"] == "9781961788145"
+
+    mapped_dto = KomgaMapper.to_book_dto(
+        {
+            "id": 1,
+            "series_id": "s1",
+            "library_id": 1,
+            "name": "Old",
+            "raw_json": json.dumps(existing_dashed),
+        }
+    )
+    assert mapped_dto.metadata.isbn == "9781961788145"
+
+    # 5. End-to-end Hanashi series -> volume mapping plan & apply
+    db = Database(str(tmp_path / "hanashi.db"))
+    await db.connect()
+    await db.upsert_libraries([{"id": 1, "name": "Light Novels", "paths": []}])
+    await db.upsert_series_batch([
+        {"id": "1-tsu", "library_id": 1, "name": "Tsukimichi", "slug": "tsukimichi", "books_count": 1},
+    ])
+    await db.upsert_books_batch([
+        {
+            "id": 7001,
+            "series_id": "1-tsu",
+            "library_id": 1,
+            "name": "Tsukimichi, Vol. 01",
+            "number": 1.0,
+            "book_type": "EPUB",
+            "raw_json": json.dumps({"id": 7001, "metadata": {"title": "Tsukimichi, Vol. 01"}}),
+        }
+    ])
+
+    svc = MetadataMappingService(db, MetadataRuleService(db))
+    svc.hanashi_provider = prov
+    svc.providers["hanashi"] = prov
+
+    mm = await svc.manual_match_by_url("series", "1-tsu", "https://hanashi.media/series/tsukimichi")
+    assert mm["needs_bookwalker_series_mapping"] is True
+    qid = int(mm["item"]["id"])
+
+    plan = await svc.get_bookwalker_series_mapping_plan(qid)
+    assert plan["provider"] == "hanashi"
+    assert plan["books"][0]["suggested_url"] == "https://hanashi.media/ebooks/tsukimichi-vol-1"
+
+    applied = await svc.apply_bookwalker_series_mapping(
+        queue_id=qid,
+        mappings=[{"book_id": 7001, "url": "https://hanashi.media/ebooks/tsukimichi-vol-1"}],
+        merge_mode="fill_missing",
+        apply_rules=False,
+        writeback=False,
+    )
+    assert applied["status"] == "applied"
+    saved_map = await db.get_book_provider_mappings_for_series("1-tsu", "hanashi")
+    assert saved_map[7001] == "https://hanashi.media/ebooks/tsukimichi-vol-1"
+    b7001 = await db.get_book_by_id(7001)
+    assert json.loads(b7001["raw_json"])["metadata"]["isbn13"] == "9781961788145"
+
+    await mock_client.aclose()
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_manual_catalog_publisher_filter(tmp_path):
+    db = Database(str(tmp_path / "pub_filter.db"))
+    await db.connect()
+    await db.upsert_libraries([{"id": 1, "name": "Light Novels", "paths": []}])
+    await db.upsert_series_batch([
+        {"id": "1-p1", "library_id": 1, "name": "Hanashi Title", "slug": "p1", "books_count": 1, "raw_json": json.dumps({"publisher": "Hanashi Media"})},
+        {"id": "1-p2", "library_id": 1, "name": "JNC Title", "slug": "p2", "books_count": 1, "raw_json": json.dumps({"publisher": "J-Novel Club"})},
+        {"id": "1-p3", "library_id": 1, "name": "No Pub Title", "slug": "p3", "books_count": 1, "raw_json": json.dumps({})},
+    ])
+    await db.upsert_books_batch([
+        {"id": 1, "series_id": "1-p1", "library_id": 1, "name": "Hanashi Vol 1", "number": 1.0, "raw_json": json.dumps({"metadata": {"publisher": "Hanashi Media"}})},
+        {"id": 2, "series_id": "1-p2", "library_id": 1, "name": "JNC Vol 1", "number": 1.0, "raw_json": json.dumps({"metadata": {"publisher": "J-Novel Club"}})},
+        {"id": 3, "series_id": "1-p3", "library_id": 1, "name": "No Pub Vol 1", "number": 1.0, "raw_json": json.dumps({"metadata": {}})},
+    ])
+
+    app = FastAPI()
+    svc = MetadataMappingService(db, MetadataRuleService(db))
+    app.include_router(get_admin_mapping_router(db, svc))
+
+    with patch("app.routers.admin_mapping.require_admin_session", new=AsyncMock(return_value=_admin_user())):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            r_s = await client.get("/admin/api/mapping/catalog?target_type=series&publisher=Hanashi+Media")
+            assert r_s.status_code == 200
+            assert [i["target_id"] for i in r_s.json()["items"]] == ["1-p1"]
+
+            r_sn = await client.get("/admin/api/mapping/catalog?target_type=series&publisher=__none__")
+            assert r_sn.status_code == 200
+            assert [i["target_id"] for i in r_sn.json()["items"]] == ["1-p3"]
+
+            r_b = await client.get("/admin/api/mapping/catalog?target_type=book&publisher=J-Novel+Club")
+            assert r_b.status_code == 200
+            assert [i["target_id"] for i in r_b.json()["items"]] == ["2"]
+
+            r_bn = await client.get("/admin/api/mapping/catalog?target_type=book&publisher=__none__")
+            assert r_bn.status_code == 200
+            assert [i["target_id"] for i in r_bn.json()["items"]] == ["3"]
+
+    await db.close()

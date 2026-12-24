@@ -10,6 +10,7 @@ import httpx
 from app.services.metadata_providers.base import (
     BaseMetadataProvider,
     MetadataCandidate,
+    clean_isbn,
     clean_search_title,
     compute_title_similarity,
     strip_html_text,
@@ -191,7 +192,7 @@ class JNovelClubProvider(BaseMetadataProvider):
             tags=tags,
             genres=genres,
             published_date=pub_date,
-            isbn=str((matched_vol or {}).get("isbn") or ""),
+            isbn=clean_isbn((matched_vol or {}).get("isbn")),
             age_rating=age_rating,
             confidence=confidence,
             match_type="book" if matched_vol else "series",

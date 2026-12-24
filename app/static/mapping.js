@@ -6,6 +6,7 @@
     mangabaka: "MangaBaka",
     jnovel: "J-Novel Club",
     bookwalker: "BOOK☆WALKER",
+    hanashi: "Hanashi Media",
     mangapassion: "Manga Passion",
     openlibrary: "Open Library",
     googlebooks: "Google Books",
@@ -407,7 +408,7 @@
     return Boolean(
       item &&
       item.target_type === "series" &&
-      item.selected_provider === "bookwalker" &&
+      (item.selected_provider === "bookwalker" || item.selected_provider === "hanashi") &&
       typeof item.selected_url === "string" &&
       item.selected_url.toLowerCase().includes("/series/")
     );
@@ -880,9 +881,10 @@
     const confirmBtn = document.getElementById("btn-bw-modal-confirm");
     if (!modal || !tbody) return;
 
-    if (titleEl) titleEl.textContent = `Map BookWalker Volumes / Chapters — ${item.target_name || item.series_name || ""}`;
+    const provLabel = PROVIDER_LABELS[item.selected_provider] || "BOOK☆WALKER";
+    if (titleEl) titleEl.textContent = `Map ${provLabel} Volumes / Chapters — ${item.target_name || item.series_name || ""}`;
     clearNode(tbody);
-    setBwModalStatus("Loading volumes and chapters from BookWalker...");
+    setBwModalStatus(`Loading volumes and chapters from ${provLabel}...`);
     if (confirmBtn) confirmBtn.disabled = true;
     modal.style.display = "flex";
 
@@ -1527,7 +1529,7 @@
     });
 
     // Manual Match Table controls & infinite scroll
-    ["manual-target-type", "manual-library-select", "manual-language-select", "manual-missing-only", "manual-unmapped-only"].forEach((id) => {
+    ["manual-target-type", "manual-library-select", "manual-language-select", "manual-publisher-select", "manual-missing-only", "manual-unmapped-only"].forEach((id) => {
       document.getElementById(id)?.addEventListener("change", () => loadManualCatalog(true));
     });
     document.getElementById("manual-search-input")?.addEventListener("input", () => {
@@ -1976,7 +1978,7 @@
   }
 
   function looksLikeDirectLink(text) {
-    return /^(https?:\/\/|mangabaka:|mangapassion:|koakuma:|openlibrary:|googlebooks:)/i.test(String(text || "").trim());
+    return /^(https?:\/\/|mangabaka:|mangapassion:|hanashi:|koakuma:|openlibrary:|googlebooks:)/i.test(String(text || "").trim());
   }
 
   async function openItemInReviewQueue(item) {
@@ -2119,8 +2121,8 @@
     clearNode(provWrap);
     provWrap.appendChild(el("span", null, "Sources:"));
     const allowedProviders = isSeries
-      ? ["bookwalker", "mangabaka", "mangapassion", "jnovel", "openlibrary", "googlebooks", "koakuma"]
-      : ["bookwalker", "mangapassion", "openlibrary", "googlebooks", "jnovel", "koakuma"];
+      ? ["bookwalker", "hanashi", "mangabaka", "mangapassion", "jnovel", "openlibrary", "googlebooks", "koakuma"]
+      : ["bookwalker", "hanashi", "mangapassion", "openlibrary", "googlebooks", "jnovel", "koakuma"];
     if (libConfigured) {
       libConfigured.forEach((pKey) => {
         if (!allowedProviders.includes(pKey)) allowedProviders.push(pKey);
@@ -2747,6 +2749,7 @@
       const targetType = document.getElementById("manual-target-type")?.value || "series";
       const libVal = document.getElementById("manual-library-select")?.value || "";
       const langVal = document.getElementById("manual-language-select")?.value || "";
+      const pubVal = document.getElementById("manual-publisher-select")?.value || "";
       const searchVal = document.getElementById("manual-search-input")?.value?.trim() || "";
       const missingOnly = Boolean(document.getElementById("manual-missing-only")?.checked);
       const unmappedOnly = Boolean(document.getElementById("manual-unmapped-only")?.checked);
@@ -2760,6 +2763,7 @@
       });
       if (libVal) params.set("library_id", libVal);
       if (langVal) params.set("language", langVal);
+      if (pubVal) params.set("publisher", pubVal);
       if (searchVal) params.set("search", searchVal);
 
       const data = await apiJson(`/admin/api/mapping/catalog?${params.toString()}`);

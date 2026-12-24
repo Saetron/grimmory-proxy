@@ -345,7 +345,8 @@ class KomgaMapper:
         )
         release_date = normalize_release_date(raw_released)
 
-        isbn = metadata_obj.get("isbn13") or metadata_obj.get("isbn10") or raw.get("isbn13") or raw.get("isbn10") or raw.get("isbn")
+        raw_isbn = metadata_obj.get("isbn13") or metadata_obj.get("isbn10") or metadata_obj.get("isbn") or raw.get("isbn13") or raw.get("isbn10") or raw.get("isbn")
+        isbn = str(raw_isbn).replace("-", "").strip() if raw_isbn else ""
 
         authors_list: List[AuthorDto] = extract_authors(raw)
         tags_list: List[str] = extract_tags(raw)

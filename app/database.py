@@ -5498,6 +5498,7 @@ class Database:
         target_type: str = "book",
         library_id: Optional[int] = None,
         language: Optional[str] = None,
+        publisher: Optional[str] = None,
         search: Optional[str] = None,
         missing_only: bool = False,
         unmapped_only: bool = False,
@@ -5518,6 +5519,7 @@ class Database:
         clauses: List[str] = []
         params: List[Any] = []
         lang_clean = language.strip() if isinstance(language, str) else ""
+        pub_clean = publisher.strip() if isinstance(publisher, str) else ""
 
         if is_series:
             clauses.append("EXISTS (SELECT 1 FROM books b WHERE b.series_id = s.id AND b.deleted = 0)")
@@ -5542,6 +5544,24 @@ class Database:
                         ")"
                     )
                     params.extend([lang_clean, lang_clean])
+            if pub_clean:
+                if pub_clean == "__none__":
+                    clauses.append(
+                        "("
+                        "COALESCE(NULLIF(TRIM(json_extract(CASE WHEN json_valid(COALESCE(s.raw_json, '{}')) THEN s.raw_json ELSE '{}' END, '$.publisher')), ''), "
+                        "NULLIF(TRIM(json_extract(CASE WHEN json_valid(COALESCE(s.raw_json, '{}')) THEN s.raw_json ELSE '{}' END, '$.metadata.publisher')), ''), '') = '' "
+                        "AND NOT EXISTS (SELECT 1 FROM books b2 JOIN book_publishers bp ON bp.book_id = b2.id WHERE b2.series_id = s.id AND b2.deleted = 0)"
+                        ")"
+                    )
+                else:
+                    clauses.append(
+                        "("
+                        "EXISTS (SELECT 1 FROM books b2 JOIN book_publishers bp ON bp.book_id = b2.id WHERE b2.series_id = s.id AND b2.deleted = 0 AND LOWER(bp.name) = LOWER(?)) "
+                        "OR LOWER(COALESCE(NULLIF(TRIM(json_extract(CASE WHEN json_valid(COALESCE(s.raw_json, '{}')) THEN s.raw_json ELSE '{}' END, '$.publisher')), ''), "
+                        "NULLIF(TRIM(json_extract(CASE WHEN json_valid(COALESCE(s.raw_json, '{}')) THEN s.raw_json ELSE '{}' END, '$.metadata.publisher')), ''), '')) = LOWER(?)"
+                        ")"
+                    )
+                    params.extend([pub_clean, pub_clean])
             if search and search.strip():
                 clauses.append("s.name LIKE ?")
                 params.append(f"%{search.strip()}%")
@@ -5619,6 +5639,24 @@ class Database:
                         ")"
                     )
                     params.extend([lang_clean, lang_clean])
+            if pub_clean:
+                if pub_clean == "__none__":
+                    clauses.append(
+                        "("
+                        "COALESCE(NULLIF(TRIM(json_extract(CASE WHEN json_valid(COALESCE(b.raw_json, '{}')) THEN b.raw_json ELSE '{}' END, '$.metadata.publisher')), ''), "
+                        "NULLIF(TRIM(json_extract(CASE WHEN json_valid(COALESCE(b.raw_json, '{}')) THEN b.raw_json ELSE '{}' END, '$.publisher')), ''), '') = '' "
+                        "AND NOT EXISTS (SELECT 1 FROM book_publishers bp WHERE bp.book_id = b.id)"
+                        ")"
+                    )
+                else:
+                    clauses.append(
+                        "("
+                        "EXISTS (SELECT 1 FROM book_publishers bp WHERE bp.book_id = b.id AND LOWER(bp.name) = LOWER(?)) "
+                        "OR LOWER(COALESCE(NULLIF(TRIM(json_extract(CASE WHEN json_valid(COALESCE(b.raw_json, '{}')) THEN b.raw_json ELSE '{}' END, '$.metadata.publisher')), ''), "
+                        "NULLIF(TRIM(json_extract(CASE WHEN json_valid(COALESCE(b.raw_json, '{}')) THEN b.raw_json ELSE '{}' END, '$.publisher')), ''), '')) = LOWER(?)"
+                        ")"
+                    )
+                    params.extend([pub_clean, pub_clean])
             if search and search.strip():
                 like = f"%{search.strip()}%"
                 clauses.append("(b.name LIKE ? OR COALESCE(s.name, '') LIKE ?)")

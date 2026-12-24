@@ -176,6 +176,17 @@ def get_admin_mapping_router(
         except Exception:
             languages = []
 
+        try:
+            pub_rows = await db.get_all_taxonomy_counts(kind="publisher")
+            seen_pubs = {}
+            for r in pub_rows:
+                name = str(r.get("name") or "").strip()
+                if name and name.lower() not in seen_pubs:
+                    seen_pubs[name.lower()] = name
+            publishers = sorted(seen_pubs.values(), key=str.lower)
+        except Exception:
+            publishers = []
+
         return templates.TemplateResponse(
             request=request,
             name="mapping.html",
@@ -185,6 +196,7 @@ def get_admin_mapping_router(
                 "app_version": settings.app_version,
                 "libraries": libraries,
                 "languages": languages,
+                "publishers": publishers,
                 "counts": counts,
                 "missing_count": missing_count,
                 "mangabaka_status": mapping_service.get_mangabaka_status(),
@@ -586,6 +598,7 @@ def get_admin_mapping_router(
         target_type: Literal["book", "series"] = Query(default="series"),
         library_id: Optional[int] = Query(default=None),
         language: Optional[str] = Query(default=None),
+        publisher: Optional[str] = Query(default=None),
         search: Optional[str] = Query(default=None),
         missing_only: bool = Query(default=False),
         unmapped_only: bool = Query(default=False),
@@ -602,6 +615,7 @@ def get_admin_mapping_router(
             target_type=target_type,
             library_id=library_id,
             language=language or None,
+            publisher=publisher or None,
             search=search,
             missing_only=missing_only,
             unmapped_only=unmapped_only,

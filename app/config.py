@@ -78,7 +78,7 @@ CONFIG_FIELDS: List[str] = [
 ]
 
 VALID_FIELD_MODES = ("merge", "fill_missing", "overwrite", "ignore")
-VALID_MAPPING_PROVIDERS = ("mangabaka", "jnovel", "bookwalker", "openlibrary", "googlebooks", "mangapassion", "koakuma")
+VALID_MAPPING_PROVIDERS = ("mangabaka", "jnovel", "bookwalker", "hanashi", "openlibrary", "googlebooks", "mangapassion", "koakuma")
 
 DEFAULT_MAPPING_FIELD_MODES: Dict[str, str] = {
     "authors": "fill_missing",

@@ -1423,7 +1423,7 @@ def get_admin_router(
                 or raw.get("isbn10")
                 or raw.get("isbn")
                 or ""
-            ).strip()
+            ).replace("-", "").strip()
 
             merged_links: List[Dict[str, Any]] = []
             seen_provs = set()

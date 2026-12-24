@@ -37,6 +37,7 @@ from app.services.metadata_providers import (
     BookWalkerDumpManager,
     BookWalkerProvider,
     GoogleBooksProvider,
+    HanashiMediaProvider,
     JNovelClubProvider,
     KoakumaProvider,
     MangaBakaDumpManager,
@@ -82,7 +83,7 @@ MAPPING_FIELDS = (
 )
 
 DEFAULT_PROVIDERS = ("mangabaka", "jnovel", "bookwalker")
-ALL_PROVIDERS = ("mangabaka", "jnovel", "bookwalker", "mangapassion", "openlibrary", "googlebooks", "koakuma")
+ALL_PROVIDERS = ("mangabaka", "jnovel", "bookwalker", "hanashi", "mangapassion", "openlibrary", "googlebooks", "koakuma")
 
 
 def _description_force_fields(
@@ -318,17 +319,37 @@ def _norm_bw_url(url: str) -> str:
     return str(url or "").strip().split("?")[0].rstrip("/").lower()
 
 
+def _raw_isbn_has_dashes(raw_book: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(raw_book, dict):
+        return False
+    meta = raw_book.get("metadata") if isinstance(raw_book.get("metadata"), dict) else {}
+    for val in (
+        meta.get("isbn13"),
+        meta.get("isbn10"),
+        meta.get("isbn"),
+        raw_book.get("isbn13"),
+        raw_book.get("isbn10"),
+        raw_book.get("isbn"),
+    ):
+        if val and "-" in str(val):
+            return True
+    return False
+
+
 def _apply_extra_writeback_fields(
     wb_meta: Dict[str, Any],
     baseline_snap: Dict[str, Any],
     final_snap: Dict[str, Any],
+    baseline_raw: Optional[Dict[str, Any]] = None,
 ) -> None:
     if final_snap["published_date"] != baseline_snap["published_date"] and final_snap["published_date"]:
         wb_meta["publishedDate"] = final_snap["published_date"]
-    if final_snap.get("isbn") != baseline_snap.get("isbn") and final_snap.get("isbn"):
-        isbn_val = final_snap["isbn"]
-        wb_key = "isbn10" if len(isbn_val) == 10 else "isbn13"
-        wb_meta[wb_key] = isbn_val
+    final_isbn = str(final_snap.get("isbn") or "").replace("-", "").strip()
+    if final_isbn and (
+        final_isbn != baseline_snap.get("isbn") or _raw_isbn_has_dashes(baseline_raw)
+    ):
+        wb_key = "isbn10" if len(final_isbn) == 10 else "isbn13"
+        wb_meta[wb_key] = final_isbn
 
 
 def _extract_book_snapshot(raw_book: Dict[str, Any]) -> Dict[str, Any]:
@@ -497,21 +518,28 @@ def merge_candidate_into_book_raw(
             elif cr_mode == "merge":
                 meta["contentRating"] = pick_higher_content_rating(cur["content_rating"], cand_cr)
 
-    # ISBN (respects ignore / fill_missing / overwrite)
+    # ISBN (respects ignore / fill_missing / overwrite; always removes dashes)
     isbn_mode = _mode_for("isbn")
     if isbn_mode != "ignore":
         cand_isbn = _normalize_isbn(candidate.get("isbn"))
-        if cand_isbn and (isbn_mode == "overwrite" or not cur["isbn"]):
+        raw_has_dash = _raw_isbn_has_dashes(updated)
+        if cand_isbn and (isbn_mode == "overwrite" or not cur["isbn"] or raw_has_dash):
             if len(cand_isbn) == 13:
                 meta["isbn13"] = cand_isbn
-                if isbn_mode == "overwrite":
+                if isbn_mode == "overwrite" or raw_has_dash:
                     meta.pop("isbn10", None)
                     meta.pop("isbn", None)
             elif len(cand_isbn) == 10:
                 meta["isbn10"] = cand_isbn
-                if isbn_mode == "overwrite":
+                if isbn_mode == "overwrite" or raw_has_dash:
                     meta.pop("isbn13", None)
                     meta.pop("isbn", None)
+        elif raw_has_dash:
+            for ik in ("isbn13", "isbn10", "isbn"):
+                if meta.get(ik):
+                    meta[ik] = str(meta[ik]).replace("-", "").strip()
+                if updated.get(ik):
+                    updated[ik] = str(updated[ik]).replace("-", "").strip()
 
     return updated
 
@@ -540,6 +568,7 @@ class MetadataMappingService:
             dump_manager=self.bookwalker_manager,
         )
         self.koakuma_provider = KoakumaProvider()
+        self.hanashi_provider = HanashiMediaProvider()
         self.mangapassion_provider = MangaPassionProvider()
         self.openlibrary_provider = OpenLibraryProvider()
         self.googlebooks_provider = GoogleBooksProvider()
@@ -547,6 +576,7 @@ class MetadataMappingService:
             "mangabaka": self.mangabaka_provider,
             "jnovel": self.jnovel_provider,
             "bookwalker": self.bookwalker_provider,
+            "hanashi": self.hanashi_provider,
             "mangapassion": self.mangapassion_provider,
             "openlibrary": self.openlibrary_provider,
             "googlebooks": self.googlebooks_provider,
@@ -922,6 +952,7 @@ class MetadataMappingService:
         self.bookwalker_manager.cancel_download()
         await self.jnovel_provider.close()
         await self.bookwalker_provider.close()
+        await self.hanashi_provider.close()
         await self.mangapassion_provider.close()
         await self.openlibrary_provider.close()
         await self.googlebooks_provider.close()
@@ -1201,7 +1232,7 @@ class MetadataMappingService:
         sel_url = str(fetched.get("selected_url") or "")
         is_bw_series = bool(
             fetched.get("target_type") == "series"
-            and fetched.get("selected_provider") == "bookwalker"
+            and fetched.get("selected_provider") in ("bookwalker", "hanashi")
             and fetched.get("status") == "pending_review"
             and "/series/" in sel_url.lower()
         )
@@ -1278,7 +1309,7 @@ class MetadataMappingService:
 
         try:
             is_direct_url = query_text.lower().startswith(
-                ("http://", "https://", "mangabaka:", "mangapassion:", "koakuma:", "openlibrary:", "googlebooks:")
+                ("http://", "https://", "mangabaka:", "mangapassion:", "hanashi:", "koakuma:", "openlibrary:", "googlebooks:")
             )
             if is_direct_url:
                 matched_provider: Optional[BaseMetadataProvider] = None
@@ -1289,7 +1320,7 @@ class MetadataMappingService:
                         break
                 if matched_provider is None:
                     raise ValueError(
-                        "URL is not from a supported provider (bookwalker.com, j-novel.club, mangabaka.org, manga-passion.de, openlibrary.org, books.google.com, koakuma)"
+                        "URL is not from a supported provider (bookwalker.com, hanashi.media, j-novel.club, mangabaka.org, manga-passion.de, openlibrary.org, books.google.com, koakuma)"
                     )
                 cand = await matched_provider.fetch_by_url(
                     query_text, target_type=target_type, volume_number=vol_num
@@ -1567,7 +1598,7 @@ class MetadataMappingService:
         wb_meta, wb_clear = build_grimmory_writeback_payload(
             sample_raw, baseline_snap, final_snap, force_fields=desc_force
         )
-        _apply_extra_writeback_fields(wb_meta, baseline_snap, final_snap)
+        _apply_extra_writeback_fields(wb_meta, baseline_snap, final_snap, baseline_raw=sample_raw)
 
         preview_after = dict(final_snap)
         desc_ignored = (
@@ -1667,7 +1698,7 @@ class MetadataMappingService:
             wb_meta, wb_clear = build_grimmory_writeback_payload(
                 baseline_dict, baseline_snap, final_snap, force_fields=desc_force
             )
-            _apply_extra_writeback_fields(wb_meta, baseline_snap, final_snap)
+            _apply_extra_writeback_fields(wb_meta, baseline_snap, final_snap, baseline_raw=baseline_dict)
 
             if "description" in wb_meta:
                 meta_obj = final_raw.setdefault("metadata", {})
@@ -1753,15 +1784,16 @@ class MetadataMappingService:
 
         if (
             item.get("target_type") == "book"
-            and sel_prov == "bookwalker"
+            and sel_prov in ("bookwalker", "hanashi")
             and sel_url
         ):
             try:
                 norm_book_url = sel_url.split("?")[0].rstrip("/")
-                info = self.bookwalker_provider.parse_url_info(norm_book_url)
+                prov_obj = self.hanashi_provider if sel_prov == "hanashi" else self.bookwalker_provider
+                info = prov_obj.parse_url_info(norm_book_url)
                 if info and info[0] in ("volume", "chapter"):
                     await self.db.upsert_book_provider_mappings(
-                        [(int(item["target_id"]), "bookwalker", norm_book_url)]
+                        [(int(item["target_id"]), sel_prov, norm_book_url)]
                     )
             except Exception as map_err:
                 logger.debug(f"Could not persist book mapping for book {item['target_id']}: {map_err}")
@@ -2070,27 +2102,33 @@ class MetadataMappingService:
         if not item:
             return None
         if item.get("target_type") != "series":
-            raise ValueError("Queue item is not a BookWalker series match")
+            raise ValueError("Queue item is not a series match")
         series_url = ""
-        if item.get("selected_provider") == "bookwalker":
+        series_prov = ""
+        sel_p = str(item.get("selected_provider") or "").strip().lower()
+        if sel_p in ("bookwalker", "hanashi"):
+            series_prov = sel_p
             series_url = str(item.get("selected_url") or "")
         else:
             links = await self.db.get_target_provider_links("series", str(item["target_id"]))
             for lnk in links:
-                if lnk["provider"] == "bookwalker" and lnk.get("url"):
+                lp = str(lnk.get("provider") or "").strip().lower()
+                if lp in ("bookwalker", "hanashi") and lnk.get("url"):
+                    series_prov = lp
                     series_url = str(lnk["url"])
                     break
-        if not series_url:
-            raise ValueError("Queue item is not a BookWalker series match")
-        info = self.bookwalker_provider.parse_url_info(series_url)
+        if not series_url or not series_prov:
+            raise ValueError("Queue item is not a BookWalker or Hanashi series match")
+        active_provider = self.hanashi_provider if series_prov == "hanashi" else self.bookwalker_provider
+        info = active_provider.parse_url_info(series_url)
         if not info or info[0] != "series":
-            raise ValueError("Selected BookWalker URL is not a series URL")
+            raise ValueError(f"Selected {series_prov} URL is not a series URL")
 
         books = await self.db.get_active_books_by_series_for_rules(str(item["target_id"]))
-        bw_data = await self.bookwalker_provider.fetch_series_entries(series_url)
-        entries = bw_data.get("entries") or []
+        ser_data = await active_provider.fetch_series_entries(series_url)
+        entries = ser_data.get("entries") or []
 
-        saved_map = await self.db.get_book_provider_mappings_for_series(str(item["target_id"]), "bookwalker")
+        saved_map = await self.db.get_book_provider_mappings_for_series(str(item["target_id"]), series_prov)
         entry_url_by_norm: Dict[str, str] = {}
         for entry in entries:
             e_url = str(entry.get("url") or "").strip()
@@ -2134,6 +2172,7 @@ class MetadataMappingService:
 
         return {
             "queue_id": queue_id,
+            "provider": series_prov,
             "series_id": str(item["target_id"]),
             "series_name": str(item.get("target_name") or ""),
             "series_url": series_url,
@@ -2157,6 +2196,15 @@ class MetadataMappingService:
             return None
         if item.get("target_type") != "series":
             raise ValueError("Queue item is not a series target")
+
+        series_url_init = str(item.get("selected_url") or "")
+        sel_prov_init = str(item.get("selected_provider") or "").strip().lower()
+        if sel_prov_init == "hanashi" or self.hanashi_provider.supports_url(series_url_init):
+            series_prov = "hanashi"
+            active_provider = self.hanashi_provider
+        else:
+            series_prov = "bookwalker"
+            active_provider = self.bookwalker_provider
 
         books = await self.db.get_active_books_by_series_for_rules(str(item["target_id"]))
         books_by_id = {int(b["id"]): b for b in books}
@@ -2183,15 +2231,15 @@ class MetadataMappingService:
             cand_dict: Optional[Dict[str, Any]] = None
 
             if entry_url:
-                info = self.bookwalker_provider.parse_url_info(entry_url)
+                info = active_provider.parse_url_info(entry_url)
                 if not info or info[0] not in ("volume", "chapter"):
-                    fetch_errors.append(f"Book {bid}: unsupported BookWalker URL '{entry_url}'")
+                    fetch_errors.append(f"Book {bid}: unsupported {series_prov} URL '{entry_url}'")
                     continue
                 if entry_url in fetched_cache:
                     cand_dict = fetched_cache[entry_url]
                 else:
                     try:
-                        cand_obj = await self.bookwalker_provider.fetch_by_url(entry_url)
+                        cand_obj = await active_provider.fetch_by_url(entry_url)
                         if cand_obj:
                             cand_dict = cand_obj.to_dict()
                             if series_fallback:
@@ -2267,7 +2315,7 @@ class MetadataMappingService:
             wb_meta, wb_clear = build_grimmory_writeback_payload(
                 baseline_dict, baseline_snap, final_snap, force_fields=desc_force
             )
-            _apply_extra_writeback_fields(wb_meta, baseline_snap, final_snap)
+            _apply_extra_writeback_fields(wb_meta, baseline_snap, final_snap, baseline_raw=baseline_dict)
 
             if "description" in wb_meta:
                 meta_obj = final_raw.setdefault("metadata", {})
@@ -2329,11 +2377,11 @@ class MetadataMappingService:
                     external_id=item.get("selected_external_id"),
                     proposed_metadata=item.get("proposed_metadata") if isinstance(item.get("proposed_metadata"), dict) else None,
                     confidence=float(item.get("confidence") or 1.0),
-                    match_source="bookwalker_series" if sel_prov == "bookwalker" else "manual",
+                    match_source=f"{sel_prov}_series" if sel_prov in ("bookwalker", "hanashi") else "manual",
                 )
             except Exception as lnk_err:
                 logger.debug(f"Could not persist series link for {sid}: {lnk_err}")
-        if sel_prov == "bookwalker":
+        if sel_prov in ("bookwalker", "hanashi"):
             try:
                 upsert_rows: List[Tuple[int, str, str]] = []
                 unmapped_book_ids: List[int] = []
@@ -2346,14 +2394,14 @@ class MetadataMappingService:
                     except (TypeError, ValueError):
                         continue
                     m_url = str(m.get("url") or "").strip().split("?")[0].rstrip("/")
-                    if m_url and (self.bookwalker_provider.parse_url_info(m_url) or ("",))[0] in ("volume", "chapter"):
-                        upsert_rows.append((bid_int, "bookwalker", m_url))
+                    if m_url and (active_provider.parse_url_info(m_url) or ("",))[0] in ("volume", "chapter"):
+                        upsert_rows.append((bid_int, sel_prov, m_url))
                     elif not m_url:
                         unmapped_book_ids.append(bid_int)
                 if upsert_rows:
                     await self.db.upsert_book_provider_mappings(upsert_rows)
                 if unmapped_book_ids:
-                    await self.db.delete_book_provider_mappings(unmapped_book_ids, "bookwalker")
+                    await self.db.delete_book_provider_mappings(unmapped_book_ids, sel_prov)
             except Exception as map_err:
                 logger.debug(f"Could not persist book mappings: {map_err}")
         if sel_prov == "bookwalker" and "/series/" in series_url.lower():
@@ -2783,7 +2831,7 @@ class MetadataMappingService:
             wb_meta, wb_clear = build_grimmory_writeback_payload(
                 baseline_dict, baseline_snap, final_snap, force_fields=desc_force
             )
-            _apply_extra_writeback_fields(wb_meta, baseline_snap, final_snap)
+            _apply_extra_writeback_fields(wb_meta, baseline_snap, final_snap, baseline_raw=baseline_dict)
 
             if "description" in wb_meta:
                 meta_obj = final_raw.setdefault("metadata", {})
@@ -2894,13 +2942,14 @@ class MetadataMappingService:
         removed_link = await self.db.delete_target_provider_link(ttype, tid, prov)
         removed_volumes = 0
         removed_missing = 0
-        if prov == "bookwalker":
+        if prov in ("bookwalker", "hanashi"):
             if ttype == "series":
-                removed_volumes = await self.db.delete_book_provider_mappings_for_series(tid, "bookwalker")
-                removed_missing = await self.db.delete_missing_books_for_series(tid, "bookwalker")
+                removed_volumes = await self.db.delete_book_provider_mappings_for_series(tid, prov)
+                if prov == "bookwalker":
+                    removed_missing = await self.db.delete_missing_books_for_series(tid, "bookwalker")
             else:
                 try:
-                    removed_volumes = await self.db.delete_book_provider_mappings([int(tid)], "bookwalker")
+                    removed_volumes = await self.db.delete_book_provider_mappings([int(tid)], prov)
                 except ValueError:
                     pass
 

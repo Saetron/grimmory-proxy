@@ -176,7 +176,7 @@
         </div>
       </div>
 
-      {% set prov_labels = {'mangabaka': 'MangaBaka', 'jnovel': 'J-Novel Club', 'bookwalker': 'BOOK☆WALKER', 'mangapassion': 'Manga Passion', 'openlibrary': 'Open Library', 'googlebooks': 'Google Books', 'koakuma': 'Koakuma'} %}
+      {% set prov_labels = {'mangabaka': 'MangaBaka', 'jnovel': 'J-Novel Club', 'bookwalker': 'BOOK☆WALKER', 'hanashi': 'Hanashi Media', 'mangapassion': 'Manga Passion', 'openlibrary': 'Open Library', 'googlebooks': 'Google Books', 'koakuma': 'Koakuma'} %}
       <div style="display: flex; gap: 0.85rem; flex-wrap: wrap; align-items: center; font-size: 0.8rem; margin-bottom: 0.65rem;">
         <span style="color: var(--color-text-muted);">Providers:</span>
         {% for prov in all_providers %}
@@ -583,6 +583,16 @@
             <option value="__none__">No Language Set</option>
             {% for lang in languages or [] %}
               <option value="{{ lang }}">{{ lang }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div>
+          <label for="manual-publisher-select" style="display: block; font-size: 0.75rem; color: var(--color-text-muted); margin-bottom: 0.2rem;">Publisher</label>
+          <select id="manual-publisher-select" class="form-control" style="width: auto; min-width: 165px;">
+            <option value="">All Publishers</option>
+            <option value="__none__">No Publisher Set</option>
+            {% for pub in publishers or [] %}
+              <option value="{{ pub }}">{{ pub }}</option>
             {% endfor %}
           </select>
         </div>

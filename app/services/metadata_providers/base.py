@@ -140,6 +140,10 @@ class MetadataCandidate:
     match_type: str = "series"
     extra: Dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if self.isbn:
+            self.isbn = clean_isbn(self.isbn) or str(self.isbn).replace("-", "").strip()
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "provider": self.provider,
