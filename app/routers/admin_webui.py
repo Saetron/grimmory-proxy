@@ -1317,10 +1317,14 @@ def get_admin_router(
                             str(tr["sample_url"] or ""),
                         )
 
+        from app.services.metadata_mapping import resolve_provider_order_for_library
+
         links_map = await db.get_target_provider_links_batch("series", sids, include_metadata=False)
+        rank_cache: Dict[Optional[int], Dict[str, int]] = {}
         series_out: List[Dict[str, Any]] = []
         for r in rows:
             sid = str(r["id"])
+            lib_id = r["library_id"]
             raw = parse_raw_json(r["raw_json"])
             authors = [a["name"] for a in extract_authors_data(raw) if a.get("name")][:3]
             mapped_providers: List[Dict[str, Any]] = []
@@ -1343,13 +1347,20 @@ def get_admin_router(
                         "url": sample_url,
                         "match_source": "book_volume",
                     })
+            if len(mapped_providers) > 1:
+                rank = rank_cache.get(lib_id)
+                if rank is None:
+                    order = resolve_provider_order_for_library(lib_id)
+                    rank = {p: i for i, p in enumerate(order)}
+                    rank_cache[lib_id] = rank
+                mapped_providers.sort(key=lambda m: (rank.get(m["provider"], 999), m["provider"]))
 
             btypes_raw = str(r["book_types_csv"] or "")
             book_types = [t.strip() for t in btypes_raw.split(",") if t.strip()]
             series_out.append({
                 "id": sid,
                 "name": r["name"] or sid,
-                "library_id": r["library_id"],
+                "library_id": lib_id,
                 "library_name": r["library_name"] or "",
                 "books_count": int(r["active_books_count"] or 0),
                 "book_types": book_types,
@@ -1384,7 +1395,12 @@ def get_admin_router(
         if not series:
             raise HTTPException(status_code=404, detail=f"Series '{series_id}' not found")
 
+        from app.services.metadata_mapping import resolve_provider_order_for_library
+
         sid = str(series["id"])
+        s_lib_id = series.get("library_id")
+        prov_order = resolve_provider_order_for_library(s_lib_id)
+        prov_rank = {p: i for i, p in enumerate(prov_order)}
         s_raw = parse_raw_json(series.get("raw_json"))
         s_links = await db.get_target_provider_links("series", sid)
         series_links_out = [
@@ -1396,6 +1412,7 @@ def get_admin_router(
             }
             for lnk in s_links
         ]
+        series_links_out.sort(key=lambda m: (prov_rank.get(m["provider"], 999), m["provider"]))
 
         books, _ = await db.get_books_list(
             series_id=sid,
@@ -1453,6 +1470,8 @@ def get_admin_router(
                         "url": sl["url"],
                         "scope": "series",
                     })
+            if len(merged_links) > 1:
+                merged_links.sort(key=lambda m: (prov_rank.get(m["provider"], 999), m["provider"]))
 
             books_out.append({
                 "id": bid,

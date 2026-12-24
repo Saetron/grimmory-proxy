@@ -1,7 +1,7 @@
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 import json
 import logging
 import os
@@ -66,6 +66,8 @@ CONFIG_FIELDS: List[str] = [
     "koakuma_api_key",
     "google_books_api_key",
     "mapping_library_providers",
+    "mapping_provider_priority",
+    "mapping_field_provider_priority",
     "mapping_provider_field_modes",
     "mapping_auto_apply_manual_url",
     "mapping_auto_link_koakuma_weblink",
@@ -191,6 +193,57 @@ def normalize_mapping_library_providers(raw: Any) -> Dict[str, List[str]]:
     return result
 
 
+def normalize_mapping_provider_priority(raw: Any) -> List[str]:
+    """Ordered list of preferred metadata providers (highest precedence first)."""
+    if raw is None:
+        return []
+    data = raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return []
+        try:
+            parsed = json.loads(stripped)
+            data = parsed if isinstance(parsed, (list, tuple, set)) else [stripped]
+        except Exception:
+            data = [part for part in stripped.split(",")]
+    if not isinstance(data, (list, tuple, set)):
+        return []
+    cleaned: List[str] = []
+    seen = set()
+    for p in data:
+        pv = str(p or "").strip().lower()
+        if pv in VALID_MAPPING_PROVIDERS and pv not in seen:
+            seen.add(pv)
+            cleaned.append(pv)
+    return cleaned
+
+
+def normalize_mapping_field_provider_priority(raw: Any) -> Dict[str, List[str]]:
+    """Sparse per-field provider precedence overrides: {field: [provider1, provider2, ...]}."""
+    if raw is None:
+        return {}
+    data = raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return {}
+        try:
+            data = json.loads(stripped)
+        except Exception:
+            return {}
+    result: Dict[str, List[str]] = {}
+    if isinstance(data, dict):
+        for field_key, provs in data.items():
+            fk = str(field_key or "").strip().lower()
+            if fk not in DEFAULT_MAPPING_FIELD_MODES:
+                continue
+            cleaned = normalize_mapping_provider_priority(provs)
+            if cleaned:
+                result[fk] = cleaned
+    return result
+
+
 def _cast_setting_value(field_name: str, value: Any, current_val: Any) -> Any:
     if value is None:
         return current_val
@@ -203,6 +256,8 @@ def _cast_setting_value(field_name: str, value: Any, current_val: Any) -> Any:
             return normalize_mapping_field_modes(value)
         if field_name == "mapping_library_providers":
             return normalize_mapping_library_providers(value)
+        if field_name == "mapping_field_provider_priority":
+            return normalize_mapping_field_provider_priority(value)
         if field_name == "mapping_provider_field_modes":
             return normalize_mapping_provider_field_modes(value)
         if field_name == "metadata_taxonomy_case_modes":
@@ -214,6 +269,16 @@ def _cast_setting_value(field_name: str, value: Any, current_val: Any) -> Any:
             except Exception:
                 return current_val
         return value if isinstance(value, dict) else current_val
+    if isinstance(current_val, list):
+        if field_name == "mapping_provider_priority":
+            return normalize_mapping_provider_priority(value)
+        if isinstance(value, str):
+            try:
+                parsed_list = json.loads(value)
+                return list(parsed_list) if isinstance(parsed_list, list) else current_val
+            except Exception:
+                return current_val
+        return list(value) if isinstance(value, (list, tuple)) else current_val
     if isinstance(current_val, int):
         try:
             parsed_int = int(value)
@@ -402,6 +467,14 @@ class Settings(BaseSettings):
     mapping_library_providers: Dict[str, List[str]] = Field(
         default_factory=dict,
         description="Per-library default metadata search providers keyed by library ID",
+    )
+    mapping_provider_priority: Annotated[List[str], NoDecode] = Field(
+        default_factory=list,
+        description="Default provider precedence order (highest first) when multiple providers are mapped to the same target; empty falls back to per-library search providers, then default provider order",
+    )
+    mapping_field_provider_priority: Annotated[Dict[str, List[str]], NoDecode] = Field(
+        default_factory=dict,
+        description="Per-field provider precedence overrides ({field: [provider1, provider2, ...]}) taking priority over mapping_provider_priority for those fields",
     )
     mapping_provider_field_modes: Dict[str, Dict[str, str]] = Field(
         default_factory=dict,
@@ -723,6 +796,16 @@ class Settings(BaseSettings):
     @classmethod
     def strip_trailing_slash(cls, v: str) -> str:
         return v.rstrip("/") if v else ""
+
+    @field_validator("mapping_provider_priority", mode="before")
+    @classmethod
+    def validate_mapping_provider_priority(cls, v: Any) -> List[str]:
+        return normalize_mapping_provider_priority(v)
+
+    @field_validator("mapping_field_provider_priority", mode="before")
+    @classmethod
+    def validate_mapping_field_provider_priority(cls, v: Any) -> Dict[str, List[str]]:
+        return normalize_mapping_field_provider_priority(v)
 
     def ensure_directories(self) -> None:
         """Ensure database parent directory and thumbnails directory exist."""

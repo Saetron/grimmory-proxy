@@ -710,6 +710,107 @@ code {
   font-size: 1rem;
   padding: 0 0.25rem;
 }
+.provider-priority-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 0.4rem;
+}
+.provider-priority-item {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.35rem 0.55rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border);
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 0.78rem;
+  transition: background-color 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+}
+.provider-priority-item.dragging {
+  opacity: 0.45;
+}
+.provider-priority-item.drag-over {
+  border-color: var(--color-primary);
+  background: var(--color-primary-light);
+}
+.provider-priority-rank {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.55rem;
+  padding: 0.1rem 0.3rem;
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--color-text-muted);
+  font-size: 0.7rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.provider-priority-item:first-child .provider-priority-rank {
+  background: var(--color-primary-light);
+  color: #fb923c;
+}
+.provider-priority-name {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  color: var(--color-text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.provider-priority-actions {
+  display: inline-flex;
+  gap: 0.15rem;
+}
+.provider-priority-actions .btn {
+  padding: 0.1rem 0.32rem;
+  font-size: 0.72rem;
+  line-height: 1.2;
+}
+.field-priority-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  align-items: center;
+  min-height: 1.65rem;
+}
+.field-priority-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.15rem 0.42rem;
+  border-radius: var(--radius-sm);
+  background: var(--color-primary-light);
+  border: 1px solid rgba(249, 115, 22, 0.35);
+  color: #fb923c;
+  font-size: 0.72rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.field-priority-chip button {
+  background: none;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 0.1rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1;
+  opacity: 0.85;
+}
+.field-priority-chip button:hover:not(:disabled) {
+  opacity: 1;
+}
+.field-priority-chip button:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+.field-priority-empty {
+  color: var(--color-text-muted);
+  font-size: 0.73rem;
+  font-style: italic;
+}
 .chip-pill {
   display: inline-flex;
   align-items: center;

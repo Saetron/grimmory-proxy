@@ -272,6 +272,91 @@
           </div>
         {% endfor %}
       </div>
+      {% set prio_cfg = prefs.get('mapping_provider_priority') or [] %}
+      {% set field_prio_cfg = prefs.get('mapping_field_provider_priority') or {} %}
+      {% set eff_prio_ns = namespace(items=[]) %}
+      {% for p in prio_cfg %}
+        {% if p in all_providers and p not in eff_prio_ns.items %}
+          {% set eff_prio_ns.items = eff_prio_ns.items + [p] %}
+        {% endif %}
+      {% endfor %}
+      {% for p in all_providers %}
+        {% if p not in eff_prio_ns.items %}
+          {% set eff_prio_ns.items = eff_prio_ns.items + [p] %}
+        {% endif %}
+      {% endfor %}
+      <div style="margin-bottom: 0.85rem; padding-top: 0.75rem; border-top: 1px solid var(--color-border);">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.25rem;">
+          <div style="font-size: 0.82rem; font-weight: 700; color: var(--color-text-strong);">
+            Provider Precedence (When Multiple Are Mapped)
+          </div>
+          <button type="button" id="btn-reset-pref-provider-priority" class="btn btn-ghost btn-sm" style="font-size: 0.72rem; padding: 0.15rem 0.45rem;">Reset Default</button>
+        </div>
+        <div style="font-size: 0.75rem; color: var(--color-text-muted); margin-bottom: 0.6rem;">
+          Choose preferred providers per field when multiple sources are linked to the same series or book. Fields without overrides use the global fallback order below.
+        </div>
+
+        <div style="font-size: 0.76rem; font-weight: 600; color: var(--color-text-secondary); margin-bottom: 0.35rem;">
+          Per-Field Preferred Providers
+        </div>
+        <div class="table-responsive" style="border: 1px solid var(--color-border); border-radius: var(--radius-md); margin-bottom: 0.75rem;">
+          <table class="data-table" id="pref-field-provider-priority-table" style="width: 100%; border-collapse: collapse; font-size: 0.75rem;">
+            <thead>
+              <tr>
+                <th style="text-align: left; padding: 0.38rem 0.5rem; width: 18%;">Field</th>
+                <th style="text-align: left; padding: 0.38rem 0.5rem;">Preferred Order (Highest First)</th>
+                <th style="text-align: left; padding: 0.38rem 0.5rem; width: 28%;">Add / Clear</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for field in mapping_fields %}
+                <tr data-field="{{ field }}">
+                  <td style="padding: 0.35rem 0.5rem; border-top: 1px solid var(--color-border); font-weight: 600;">
+                    {{ 'ISBN' if field == 'isbn' else (field | replace('_', ' ') | title) }}
+                  </td>
+                  <td style="padding: 0.35rem 0.5rem; border-top: 1px solid var(--color-border);">
+                    <div class="field-priority-chips pref-field-prio-chips" data-field="{{ field }}">
+                      {% set f_list = field_prio_cfg.get(field) or [] %}
+                      {% if not f_list %}
+                        <span class="field-priority-empty">Uses global order</span>
+                      {% endif %}
+                    </div>
+                  </td>
+                  <td style="padding: 0.3rem 0.5rem; border-top: 1px solid var(--color-border);">
+                    <div style="display: flex; gap: 0.35rem; align-items: center;">
+                      <select class="form-control pref-field-prio-add" data-field="{{ field }}" style="font-size: 0.72rem; padding: 0.2rem 0.35rem; min-width: 140px;">
+                        <option value="">+ Prefer provider...</option>
+                        {% for prov in all_providers %}
+                          <option value="{{ prov }}">{{ prov_labels.get(prov, prov) }}</option>
+                        {% endfor %}
+                      </select>
+                      <button type="button" class="btn btn-ghost btn-sm pref-field-prio-clear" data-field="{{ field }}" style="font-size: 0.7rem; padding: 0.15rem 0.4rem;">Clear</button>
+                    </div>
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+
+        <div style="font-size: 0.76rem; font-weight: 600; color: var(--color-text-secondary); margin-bottom: 0.35rem;">
+          Global Fallback Provider Order
+        </div>
+        <div id="pref-provider-priority-list" class="provider-priority-list" data-custom-set="{{ 'true' if prio_cfg else 'false' }}">
+          {% for prov in eff_prio_ns.items %}
+            <div class="provider-priority-item" draggable="true" data-provider="{{ prov }}">
+              <span class="drag-handle" title="Drag to reorder">⋮⋮</span>
+              <span class="provider-priority-rank">#{{ loop.index }}</span>
+              <span class="provider-priority-name">{{ prov_labels.get(prov, prov) }}</span>
+              <span class="provider-priority-actions">
+                <button type="button" class="btn btn-ghost btn-sm prio-move-up" title="Move up" aria-label="Move up">↑</button>
+                <button type="button" class="btn btn-ghost btn-sm prio-move-down" title="Move down" aria-label="Move down">↓</button>
+              </span>
+            </div>
+          {% endfor %}
+        </div>
+      </div>
+
       {% set prov_modes_cfg = prefs.get('mapping_provider_field_modes') or {} %}
       <div style="margin-bottom: 0.85rem; padding-top: 0.75rem; border-top: 1px solid var(--color-border);">
         <div style="font-size: 0.82rem; font-weight: 700; color: var(--color-text-strong); margin-bottom: 0.25rem;">

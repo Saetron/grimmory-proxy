@@ -92,6 +92,8 @@ class MappingPreferencesRequest(BaseModel):
     mapping_apply_rules: Optional[bool] = None
     mapping_field_modes: Optional[Dict[str, str]] = None
     mapping_library_providers: Optional[Dict[str, List[str]]] = None
+    mapping_provider_priority: Optional[List[str]] = None
+    mapping_field_provider_priority: Optional[Dict[str, List[str]]] = None
     mapping_provider_field_modes: Optional[Dict[str, Dict[str, str]]] = None
     mangabaka_update_interval_hours: Optional[int] = None
     bookwalker_update_interval_hours: Optional[int] = None
@@ -257,6 +259,10 @@ def get_admin_mapping_router(
             updates["mapping_provider_field_modes"] = body.mapping_provider_field_modes
         if body.mapping_library_providers is not None:
             updates["mapping_library_providers"] = body.mapping_library_providers
+        if body.mapping_provider_priority is not None:
+            updates["mapping_provider_priority"] = body.mapping_provider_priority
+        if body.mapping_field_provider_priority is not None:
+            updates["mapping_field_provider_priority"] = body.mapping_field_provider_priority
         if body.mangabaka_update_interval_hours is not None:
             if body.mangabaka_update_interval_hours < 0:
                 raise HTTPException(status_code=400, detail="mangabaka_update_interval_hours must be >= 0")
@@ -622,6 +628,17 @@ def get_admin_mapping_router(
             offset=page * size,
             limit=size,
         )
+        rank_cache: Dict[Optional[int], Dict[str, int]] = {}
+        for item in items:
+            linked = item.get("linked_providers")
+            if isinstance(linked, list) and len(linked) > 1:
+                lid = item.get("library_id")
+                rank = rank_cache.get(lid)
+                if rank is None:
+                    order = mapping_service.resolve_provider_order(lid)
+                    rank = {p: i for i, p in enumerate(order)}
+                    rank_cache[lid] = rank
+                linked.sort(key=lambda lnk: (rank.get(str(lnk.get("provider") or "").lower(), 999), str(lnk.get("provider") or "").lower()))
         return {
             "items": items,
             "total": total,

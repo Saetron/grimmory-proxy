@@ -11,9 +11,12 @@ from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Tuple
 from app.config import (
     DEFAULT_MAPPING_FIELD_MODES,
     VALID_FIELD_MODES,
+    VALID_MAPPING_PROVIDERS,
     normalize_mapping_field_modes,
+    normalize_mapping_field_provider_priority,
     normalize_mapping_library_providers,
     normalize_mapping_provider_field_modes,
+    normalize_mapping_provider_priority,
     settings,
 )
 from app.database import Database
@@ -386,6 +389,586 @@ def _extract_book_snapshot(raw_book: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def resolve_provider_order_for_library(
+    library_id: Optional[int] = None,
+    field: Optional[str] = None,
+) -> List[str]:
+    """
+    Returns deterministic provider precedence order (highest priority first):
+      1. Per-field override (`mapping_field_provider_priority[field]`), when `field` is given
+      2. Global provider precedence (`mapping_provider_priority`)
+      3. Per-library search providers (`mapping_library_providers[library_id]`)
+      4. `ALL_PROVIDERS`
+    """
+    order: List[str] = []
+    seen = set()
+
+    def _extend(items: Iterable[str]) -> None:
+        for p in items:
+            low = str(p or "").strip().lower()
+            if low and low not in seen:
+                seen.add(low)
+                order.append(low)
+
+    if field:
+        fk = str(field).strip().lower()
+        field_prios = normalize_mapping_field_provider_priority(settings.mapping_field_provider_priority)
+        _extend(field_prios.get(fk, []))
+
+    _extend(normalize_mapping_provider_priority(settings.mapping_provider_priority))
+
+    if library_id is not None:
+        lib_map = normalize_mapping_library_providers(settings.mapping_library_providers)
+        _extend(lib_map.get(str(library_id), []))
+
+    _extend(ALL_PROVIDERS)
+    return order
+
+
+def _value_matches_lower_candidates(
+    field_name: str,
+    cur_val: Any,
+    lower_candidates: Sequence[Dict[str, Any]],
+) -> bool:
+    """
+    Checks whether a non-empty baseline value already stored on a book equals the value
+    from any lower-precedence provider candidate so a higher-precedence provider can
+    supersede it under `fill_missing` without clobbering unrelated custom edits.
+    """
+    if not lower_candidates:
+        return False
+
+    if field_name in ("publisher", "language"):
+        cur_s = str(cur_val or "").strip().lower()
+        if not cur_s:
+            return False
+        for lc in lower_candidates:
+            lv = str(lc.get(field_name) or "").strip().lower()
+            if lv and lv == cur_s:
+                return True
+        return False
+
+    if field_name == "description":
+        cur_s = str(cur_val or "").strip()
+        if not cur_s:
+            return False
+        for lc in lower_candidates:
+            raw_desc = str(lc.get("description") or "").strip()
+            if not raw_desc:
+                continue
+            if cur_s == raw_desc:
+                return True
+            fmt_desc = str(format_description_for_grimmory(raw_desc) or "").strip()
+            if fmt_desc and cur_s == fmt_desc:
+                return True
+        return False
+
+    if field_name == "published_date":
+        cur_s = str(cur_val or "").strip()[:10]
+        if not cur_s:
+            return False
+        for lc in lower_candidates:
+            lv = str(lc.get("published_date") or "").strip()[:10]
+            if lv and lv == cur_s:
+                return True
+        return False
+
+    if field_name == "isbn":
+        cur_s = _normalize_isbn(cur_val)
+        if not cur_s:
+            return False
+        for lc in lower_candidates:
+            lv = _normalize_isbn(lc.get("isbn"))
+            if lv and lv == cur_s:
+                return True
+        return False
+
+    if field_name == "age_rating":
+        if cur_val is None:
+            return False
+        try:
+            cur_i = int(cur_val)
+        except (ValueError, TypeError):
+            return False
+        for lc in lower_candidates:
+            raw_la = lc.get("age_rating")
+            if raw_la is None:
+                continue
+            try:
+                if int(raw_la) == cur_i:
+                    return True
+            except (ValueError, TypeError):
+                continue
+        return False
+
+    if field_name == "content_rating":
+        cur_s = str(cur_val or "").strip().upper()
+        if not cur_s:
+            return False
+        for lc in lower_candidates:
+            lv = str(lc.get("content_rating") or "").strip().upper()
+            if lv and lv == cur_s:
+                return True
+        return False
+
+    if field_name == "authors":
+        cur_set = {
+            str(a.get("name") if isinstance(a, dict) else a).strip().lower()
+            for a in (cur_val or [])
+            if str(a.get("name") if isinstance(a, dict) else a).strip()
+        }
+        if not cur_set:
+            return False
+        for lc in lower_candidates:
+            lc_set = {
+                str(a.get("name") if isinstance(a, dict) else a).strip().lower()
+                for a in (lc.get("authors") or [])
+                if str(a.get("name") if isinstance(a, dict) else a).strip()
+            }
+            if lc_set and lc_set == cur_set:
+                return True
+        return False
+
+    if field_name in ("tags", "genres", "moods"):
+        cur_set = {str(x).strip().lower() for x in (cur_val or []) if str(x or "").strip()}
+        if not cur_set:
+            return False
+        for lc in lower_candidates:
+            lc_set = {str(x).strip().lower() for x in (lc.get(field_name) or []) if str(x or "").strip()}
+            if lc_set and lc_set == cur_set:
+                return True
+        return False
+
+    return False
+
+
+def _prepare_candidate_merge_entry(
+    idx: int,
+    candidate: Dict[str, Any],
+    default_merge_mode: str,
+    default_allowed_fields: Optional[set],
+    default_field_modes: Optional[Dict[str, str]],
+    provider_overrides_map: Dict[str, Dict[str, str]],
+    opt: Optional[Dict[str, Any]] = None,
+) -> Tuple[int, Dict[str, Any], str, Optional[set], Dict[str, str]]:
+    eff_merge = default_merge_mode
+    eff_allowed = default_allowed_fields
+    eff_field_modes = default_field_modes
+    if isinstance(opt, dict):
+        if "merge_mode" in opt and opt["merge_mode"] in ("fill_missing", "merge", "overwrite"):
+            eff_merge = opt["merge_mode"]
+        if "selected_fields" in opt:
+            sf = opt["selected_fields"]
+            eff_allowed = set(sf) if sf is not None else None
+        if "field_modes" in opt:
+            eff_field_modes = opt["field_modes"]
+
+    cand_provider = str((candidate or {}).get("provider") or "").strip().lower()
+    prov_overrides = provider_overrides_map.get(cand_provider, {})
+    norm_modes: Dict[str, str] = {}
+    if isinstance(eff_field_modes, dict) or prov_overrides:
+        merged_modes = dict(eff_field_modes) if isinstance(eff_field_modes, dict) else {}
+        merged_modes.update(prov_overrides)
+        for fk, fv in merged_modes.items():
+            fks = str(fk).strip().lower()
+            fvs = str(fv).strip().lower()
+            if fks in MAPPING_FIELDS and fvs in VALID_FIELD_MODES:
+                norm_modes[fks] = fvs
+    return (idx, candidate, eff_merge, eff_allowed, norm_modes)
+
+
+def _entry_mode_for(entry: Tuple[int, Dict[str, Any], str, Optional[set], Dict[str, str]], field_name: str) -> str:
+    _, _, eff_merge, eff_allowed, norm_modes = entry
+    if eff_allowed is not None and field_name not in eff_allowed:
+        return "ignore"
+    if field_name in norm_modes:
+        return norm_modes[field_name]
+    return eff_merge
+
+
+def merge_candidates_into_book_raw(
+    raw_book: Dict[str, Any],
+    candidates: Sequence[Dict[str, Any]],
+    merge_mode: str = "fill_missing",
+    selected_fields: Optional[Iterable[str]] = None,
+    field_modes: Optional[Dict[str, str]] = None,
+    per_candidate_options: Optional[Sequence[Optional[Dict[str, Any]]]] = None,
+    library_id: Optional[int] = None,
+    field_provider_orders: Optional[Dict[str, Sequence[str]]] = None,
+) -> Dict[str, Any]:
+    """
+    Pure helper that merges one or more normalized candidate payloads into a book's
+    `raw_json` dict while respecting per-field and global provider precedence,
+    per-provider field mode overrides, and claimed-field ownership.
+    """
+    if merge_mode not in ("fill_missing", "merge", "overwrite"):
+        merge_mode = "fill_missing"
+
+    updated = copy.deepcopy(raw_book) if isinstance(raw_book, dict) else {}
+    if not candidates:
+        return updated
+
+    meta = updated.get("metadata")
+    if not isinstance(meta, dict):
+        meta = {}
+        updated["metadata"] = meta
+
+    default_allowed = set(selected_fields) if selected_fields is not None else None
+    provider_overrides_map = normalize_mapping_provider_field_modes(
+        settings.mapping_provider_field_modes
+    )
+    field_prios = normalize_mapping_field_provider_priority(
+        settings.mapping_field_provider_priority
+    )
+    global_prio = normalize_mapping_provider_priority(settings.mapping_provider_priority)
+    lib_provs = (
+        normalize_mapping_library_providers(settings.mapping_library_providers).get(str(library_id), [])
+        if library_id is not None
+        else []
+    )
+
+    entries: List[Tuple[int, Dict[str, Any], str, Optional[set], Dict[str, str]]] = []
+    for idx, cand in enumerate(candidates):
+        if not isinstance(cand, dict) or not cand:
+            continue
+        opt = (
+            per_candidate_options[idx]
+            if per_candidate_options is not None and idx < len(per_candidate_options)
+            else None
+        )
+        entries.append(
+            _prepare_candidate_merge_entry(
+                idx=idx,
+                candidate=cand,
+                default_merge_mode=merge_mode,
+                default_allowed_fields=default_allowed,
+                default_field_modes=field_modes,
+                provider_overrides_map=provider_overrides_map,
+                opt=opt,
+            )
+        )
+    if not entries:
+        return updated
+
+    def _ordered_entries_for(field_name: str) -> List[Tuple[int, Dict[str, Any], str, Optional[set], Dict[str, str]]]:
+        explicit: List[str] = []
+        seen = set()
+        if isinstance(field_provider_orders, dict) and field_name in field_provider_orders:
+            src_seq: Iterable[str] = field_provider_orders[field_name]
+        else:
+            src_seq = list(field_prios.get(field_name, [])) + list(global_prio) + list(lib_provs)
+        for p in src_seq:
+            low = str(p or "").strip().lower()
+            if low and low not in seen:
+                seen.add(low)
+                explicit.append(low)
+        if not explicit:
+            return entries
+        rank = {p: i for i, p in enumerate(explicit)}
+        fallback_rank = len(explicit)
+        return sorted(
+            entries,
+            key=lambda e: (rank.get(str(e[1].get("provider") or "").strip().lower(), fallback_rank), e[0]),
+        )
+
+    cur = _extract_book_snapshot(updated)
+
+    # Authors (list of dicts)
+    ordered_auth = _ordered_entries_for("authors")
+    claimed = False
+    for pos, entry in enumerate(ordered_auth):
+        f_mode = _entry_mode_for(entry, "authors")
+        if f_mode == "ignore":
+            continue
+        candidate = entry[1]
+        cand_auths = _dedupe_authors([
+            {"name": str(a.get("name") if isinstance(a, dict) else a).strip(), "role": "writer"}
+            for a in (candidate.get("authors") or [])
+            if str(a.get("name") if isinstance(a, dict) else a).strip()
+        ])
+        if not cand_auths:
+            continue
+        lower_cands = [e[1] for e in ordered_auth[pos + 1:]]
+        if claimed:
+            if f_mode == "merge":
+                meta["authors"] = _dedupe_authors(cur["authors"] + cand_auths)
+                updated.pop("authors", None)
+                cur["authors"] = meta["authors"]
+            continue
+        cur_names = {str(a.get("name") or "").strip().lower() for a in cur["authors"] if str(a.get("name") or "").strip()}
+        cand_names = {str(a.get("name") or "").strip().lower() for a in cand_auths if str(a.get("name") or "").strip()}
+        if (
+            f_mode == "overwrite"
+            or not cur["authors"]
+            or (f_mode == "fill_missing" and _value_matches_lower_candidates("authors", cur["authors"], lower_cands))
+        ):
+            meta["authors"] = cand_auths
+            updated.pop("authors", None)
+            cur["authors"] = cand_auths
+            claimed = True
+        elif f_mode == "merge":
+            meta["authors"] = _dedupe_authors(cur["authors"] + cand_auths)
+            updated.pop("authors", None)
+            cur["authors"] = meta["authors"]
+            claimed = True
+        elif cur_names and cur_names == cand_names:
+            claimed = True
+
+    # String list taxonomy fields
+    for field_name in ("tags", "genres", "moods"):
+        ordered_f = _ordered_entries_for(field_name)
+        claimed = False
+        for pos, entry in enumerate(ordered_f):
+            f_mode = _entry_mode_for(entry, field_name)
+            if f_mode == "ignore":
+                continue
+            cand_list = _dedupe_strings([str(x) for x in (entry[1].get(field_name) or [])])
+            if not cand_list:
+                continue
+            lower_cands = [e[1] for e in ordered_f[pos + 1:]]
+            if claimed:
+                if f_mode == "merge":
+                    meta[field_name] = _dedupe_strings(cur[field_name] + cand_list)
+                    if field_name == "genres":
+                        for stale_g in ("categories", "category", "genre"):
+                            meta.pop(stale_g, None)
+                    updated.pop(field_name, None)
+                    cur[field_name] = meta[field_name]
+                continue
+            cur_set = {str(x).strip().lower() for x in cur[field_name] if str(x or "").strip()}
+            cand_set = {str(x).strip().lower() for x in cand_list if str(x or "").strip()}
+            if (
+                f_mode == "overwrite"
+                or not cur[field_name]
+                or (f_mode == "fill_missing" and _value_matches_lower_candidates(field_name, cur[field_name], lower_cands))
+            ):
+                meta[field_name] = cand_list
+                if field_name == "genres":
+                    for stale_g in ("categories", "category", "genre"):
+                        meta.pop(stale_g, None)
+                updated.pop(field_name, None)
+                cur[field_name] = cand_list
+                claimed = True
+            elif f_mode == "merge":
+                meta[field_name] = _dedupe_strings(cur[field_name] + cand_list)
+                if field_name == "genres":
+                    for stale_g in ("categories", "category", "genre"):
+                        meta.pop(stale_g, None)
+                updated.pop(field_name, None)
+                cur[field_name] = meta[field_name]
+                claimed = True
+            elif cur_set and cur_set == cand_set:
+                claimed = True
+
+    # Scalar text fields
+    ordered_pub = _ordered_entries_for("publisher")
+    claimed = False
+    for pos, entry in enumerate(ordered_pub):
+        pub_mode = _entry_mode_for(entry, "publisher")
+        if pub_mode == "ignore" or claimed:
+            continue
+        cand_pub = str(entry[1].get("publisher") or "").strip()
+        if not cand_pub:
+            continue
+        lower_cands = [e[1] for e in ordered_pub[pos + 1:]]
+        if (
+            pub_mode == "overwrite"
+            or not cur["publisher"]
+            or (pub_mode == "fill_missing" and _value_matches_lower_candidates("publisher", cur["publisher"], lower_cands))
+        ):
+            meta["publisher"] = cand_pub
+            meta.pop("publishers", None)
+            meta.pop("imprint", None)
+            cur["publisher"] = cand_pub
+            claimed = True
+        elif str(cur["publisher"]).strip().lower() == cand_pub.lower():
+            claimed = True
+
+    ordered_lang = _ordered_entries_for("language")
+    claimed = False
+    for pos, entry in enumerate(ordered_lang):
+        lang_mode = _entry_mode_for(entry, "language")
+        if lang_mode == "ignore" or claimed:
+            continue
+        cand_lang = str(entry[1].get("language") or "").strip()
+        if not cand_lang:
+            continue
+        lower_cands = [e[1] for e in ordered_lang[pos + 1:]]
+        if (
+            lang_mode == "overwrite"
+            or not cur["language"]
+            or (lang_mode == "fill_missing" and _value_matches_lower_candidates("language", cur["language"], lower_cands))
+        ):
+            meta["language"] = cand_lang
+            updated.pop("language", None)
+            cur["language"] = cand_lang
+            claimed = True
+        elif str(cur["language"]).strip().lower() == cand_lang.lower():
+            claimed = True
+
+    ordered_desc = _ordered_entries_for("description")
+    claimed = False
+    for pos, entry in enumerate(ordered_desc):
+        desc_mode = _entry_mode_for(entry, "description")
+        if desc_mode == "ignore" or claimed:
+            continue
+        cand_desc = str(entry[1].get("description") or "").strip()
+        if not cand_desc:
+            continue
+        lower_cands = [e[1] for e in ordered_desc[pos + 1:]]
+        if (
+            desc_mode == "overwrite"
+            or not cur["description"]
+            or (desc_mode == "fill_missing" and _value_matches_lower_candidates("description", cur["description"], lower_cands))
+        ):
+            meta["description"] = cand_desc
+            meta.pop("summary", None)
+            meta.pop("synopsis", None)
+            for top_k in ("description", "summary", "synopsis"):
+                updated.pop(top_k, None)
+            cur["description"] = cand_desc
+            claimed = True
+        else:
+            cur_d = str(cur["description"]).strip()
+            fmt_d = str(format_description_for_grimmory(cand_desc) or "").strip()
+            if cur_d == cand_desc or (fmt_d and cur_d == fmt_d):
+                claimed = True
+
+    ordered_date = _ordered_entries_for("published_date")
+    claimed = False
+    for pos, entry in enumerate(ordered_date):
+        date_mode = _entry_mode_for(entry, "published_date")
+        if date_mode == "ignore" or claimed:
+            continue
+        cand_date = str(entry[1].get("published_date") or "").strip()[:10]
+        if not cand_date:
+            continue
+        lower_cands = [e[1] for e in ordered_date[pos + 1:]]
+        if (
+            date_mode == "overwrite"
+            or not cur["published_date"]
+            or (date_mode == "fill_missing" and _value_matches_lower_candidates("published_date", cur["published_date"], lower_cands))
+        ):
+            meta["publishedDate"] = cand_date
+            if date_mode == "overwrite" or not meta.get("releaseDate") or _value_matches_lower_candidates("published_date", cur["published_date"], lower_cands):
+                meta["releaseDate"] = cand_date
+            cur["published_date"] = cand_date
+            claimed = True
+        elif str(cur["published_date"]).strip()[:10] == cand_date:
+            claimed = True
+
+    # Ratings
+    ordered_age = _ordered_entries_for("age_rating")
+    claimed = False
+    for pos, entry in enumerate(ordered_age):
+        age_mode = _entry_mode_for(entry, "age_rating")
+        if age_mode == "ignore" or entry[1].get("age_rating") is None:
+            continue
+        try:
+            cand_age = int(entry[1]["age_rating"])
+        except (ValueError, TypeError):
+            continue
+        if cand_age < 0:
+            continue
+        lower_cands = [e[1] for e in ordered_age[pos + 1:]]
+        if claimed:
+            if age_mode == "merge" and cur["age_rating"] is not None:
+                meta["ageRating"] = max(cur["age_rating"], cand_age)
+                cur["age_rating"] = meta["ageRating"]
+            continue
+        if (
+            age_mode == "overwrite"
+            or cur["age_rating"] is None
+            or (age_mode == "fill_missing" and _value_matches_lower_candidates("age_rating", cur["age_rating"], lower_cands))
+        ):
+            meta["ageRating"] = cand_age
+            cur["age_rating"] = cand_age
+            claimed = True
+        elif age_mode == "merge":
+            meta["ageRating"] = max(cur["age_rating"], cand_age)
+            cur["age_rating"] = meta["ageRating"]
+            claimed = True
+        elif cur["age_rating"] == cand_age:
+            claimed = True
+
+    ordered_cr = _ordered_entries_for("content_rating")
+    claimed = False
+    for pos, entry in enumerate(ordered_cr):
+        cr_mode = _entry_mode_for(entry, "content_rating")
+        if cr_mode == "ignore" or not entry[1].get("content_rating"):
+            continue
+        cand_cr = str(entry[1]["content_rating"]).strip().upper()
+        if cand_cr not in VALID_CONTENT_RATINGS:
+            continue
+        lower_cands = [e[1] for e in ordered_cr[pos + 1:]]
+        if claimed:
+            if cr_mode == "merge" and cur["content_rating"] is not None:
+                meta["contentRating"] = pick_higher_content_rating(cur["content_rating"], cand_cr)
+                cur["content_rating"] = meta["contentRating"]
+            continue
+        if (
+            cr_mode == "overwrite"
+            or cur["content_rating"] is None
+            or (cr_mode == "fill_missing" and _value_matches_lower_candidates("content_rating", cur["content_rating"], lower_cands))
+        ):
+            meta["contentRating"] = cand_cr
+            cur["content_rating"] = cand_cr
+            claimed = True
+        elif cr_mode == "merge":
+            meta["contentRating"] = pick_higher_content_rating(cur["content_rating"], cand_cr)
+            cur["content_rating"] = meta["contentRating"]
+            claimed = True
+        elif cur["content_rating"] == cand_cr:
+            claimed = True
+
+    # ISBN (respects ignore / fill_missing / overwrite; always removes dashes)
+    ordered_isbn = _ordered_entries_for("isbn")
+    claimed = False
+    for pos, entry in enumerate(ordered_isbn):
+        isbn_mode = _entry_mode_for(entry, "isbn")
+        if isbn_mode == "ignore":
+            continue
+        cand_isbn = _normalize_isbn(entry[1].get("isbn"))
+        raw_has_dash = _raw_isbn_has_dashes(updated)
+        if claimed:
+            if raw_has_dash:
+                for ik in ("isbn13", "isbn10", "isbn"):
+                    if meta.get(ik):
+                        meta[ik] = str(meta[ik]).replace("-", "").strip()
+                    if updated.get(ik):
+                        updated[ik] = str(updated[ik]).replace("-", "").strip()
+            continue
+        lower_cands = [e[1] for e in ordered_isbn[pos + 1:]]
+        if cand_isbn and (
+            isbn_mode == "overwrite"
+            or not cur["isbn"]
+            or raw_has_dash
+            or (isbn_mode == "fill_missing" and _value_matches_lower_candidates("isbn", cur["isbn"], lower_cands))
+        ):
+            if len(cand_isbn) == 13:
+                meta["isbn13"] = cand_isbn
+                if isbn_mode == "overwrite" or raw_has_dash or _value_matches_lower_candidates("isbn", cur["isbn"], lower_cands):
+                    meta.pop("isbn10", None)
+                    meta.pop("isbn", None)
+            elif len(cand_isbn) == 10:
+                meta["isbn10"] = cand_isbn
+                if isbn_mode == "overwrite" or raw_has_dash or _value_matches_lower_candidates("isbn", cur["isbn"], lower_cands):
+                    meta.pop("isbn13", None)
+                    meta.pop("isbn", None)
+            cur["isbn"] = cand_isbn
+            claimed = True
+        elif cand_isbn and cur["isbn"] == cand_isbn:
+            claimed = True
+        elif raw_has_dash:
+            for ik in ("isbn13", "isbn10", "isbn"):
+                if meta.get(ik):
+                    meta[ik] = str(meta[ik]).replace("-", "").strip()
+                if updated.get(ik):
+                    updated[ik] = str(updated[ik]).replace("-", "").strip()
+
+    return updated
+
+
 def merge_candidate_into_book_raw(
     raw_book: Dict[str, Any],
     candidate: Dict[str, Any],
@@ -397,151 +980,13 @@ def merge_candidate_into_book_raw(
     Pure helper that merges a normalized candidate payload into a book's `raw_json` dict
     according to per-field `field_modes` (or fallback `merge_mode` + `selected_fields`).
     """
-    if merge_mode not in ("fill_missing", "merge", "overwrite"):
-        merge_mode = "fill_missing"
-
-    allowed_fields = set(selected_fields) if selected_fields is not None else None
-    norm_modes: Dict[str, str] = {}
-    cand_provider = str((candidate or {}).get("provider") or "").strip().lower()
-    provider_overrides = normalize_mapping_provider_field_modes(
-        settings.mapping_provider_field_modes
-    ).get(cand_provider, {})
-    if isinstance(field_modes, dict) or provider_overrides:
-        merged_modes = dict(field_modes) if isinstance(field_modes, dict) else {}
-        merged_modes.update(provider_overrides)
-        for fk, fv in merged_modes.items():
-            fks = str(fk).strip().lower()
-            fvs = str(fv).strip().lower()
-            if fks in MAPPING_FIELDS and fvs in VALID_FIELD_MODES:
-                norm_modes[fks] = fvs
-
-    def _mode_for(field_name: str) -> str:
-        if allowed_fields is not None and field_name not in allowed_fields:
-            return "ignore"
-        if field_name in norm_modes:
-            return norm_modes[field_name]
-        return merge_mode
-
-    updated = copy.deepcopy(raw_book) if isinstance(raw_book, dict) else {}
-    meta = updated.get("metadata")
-    if not isinstance(meta, dict):
-        meta = {}
-        updated["metadata"] = meta
-
-    cur = _extract_book_snapshot(updated)
-
-    # Authors (list of dicts)
-    auth_mode = _mode_for("authors")
-    if auth_mode != "ignore":
-        cand_auths = [
-            {"name": str(a).strip(), "role": "writer"}
-            for a in (candidate.get("authors") or [])
-            if str(a or "").strip()
-        ]
-        if cand_auths:
-            if auth_mode == "overwrite":
-                meta["authors"] = _dedupe_authors(cand_auths)
-            elif auth_mode == "merge" or not cur["authors"]:
-                meta["authors"] = _dedupe_authors(cur["authors"] + cand_auths)
-            updated.pop("authors", None)
-
-    # String list taxonomy fields
-    for field_name in ("tags", "genres", "moods"):
-        f_mode = _mode_for(field_name)
-        if f_mode == "ignore":
-            continue
-        cand_list = _dedupe_strings([str(x) for x in (candidate.get(field_name) or [])])
-        if not cand_list:
-            continue
-        if f_mode == "overwrite":
-            meta[field_name] = cand_list
-        elif f_mode == "merge" or not cur[field_name]:
-            meta[field_name] = _dedupe_strings(cur[field_name] + cand_list)
-        if field_name == "genres":
-            for stale_g in ("categories", "category", "genre"):
-                meta.pop(stale_g, None)
-        updated.pop(field_name, None)
-
-    # Scalar text fields (only "overwrite" replaces an existing non-empty value)
-    pub_mode = _mode_for("publisher")
-    if pub_mode != "ignore":
-        cand_pub = str(candidate.get("publisher") or "").strip()
-        if cand_pub and (pub_mode == "overwrite" or not cur["publisher"]):
-            meta["publisher"] = cand_pub
-            meta.pop("publishers", None)
-            meta.pop("imprint", None)
-
-    lang_mode = _mode_for("language")
-    if lang_mode != "ignore":
-        cand_lang = str(candidate.get("language") or "").strip()
-        if cand_lang and (lang_mode == "overwrite" or not cur["language"]):
-            meta["language"] = cand_lang
-            updated.pop("language", None)
-
-    desc_mode = _mode_for("description")
-    if desc_mode != "ignore":
-        cand_desc = str(candidate.get("description") or "").strip()
-        if cand_desc and (desc_mode == "overwrite" or not cur["description"]):
-            meta["description"] = cand_desc
-            meta.pop("summary", None)
-            meta.pop("synopsis", None)
-            for top_k in ("description", "summary", "synopsis"):
-                updated.pop(top_k, None)
-
-    date_mode = _mode_for("published_date")
-    if date_mode != "ignore":
-        cand_date = str(candidate.get("published_date") or "").strip()[:10]
-        if cand_date and (date_mode == "overwrite" or not cur["published_date"]):
-            meta["publishedDate"] = cand_date
-            if date_mode == "overwrite" or not meta.get("releaseDate"):
-                meta["releaseDate"] = cand_date
-
-    # Ratings
-    age_mode = _mode_for("age_rating")
-    if age_mode != "ignore" and candidate.get("age_rating") is not None:
-        try:
-            cand_age = int(candidate["age_rating"])
-            if cand_age >= 0:
-                if age_mode == "overwrite" or cur["age_rating"] is None:
-                    meta["ageRating"] = cand_age
-                elif age_mode == "merge":
-                    meta["ageRating"] = max(cur["age_rating"], cand_age)
-        except (ValueError, TypeError):
-            pass
-
-    cr_mode = _mode_for("content_rating")
-    if cr_mode != "ignore" and candidate.get("content_rating"):
-        cand_cr = str(candidate["content_rating"]).strip().upper()
-        if cand_cr in VALID_CONTENT_RATINGS:
-            if cr_mode == "overwrite" or cur["content_rating"] is None:
-                meta["contentRating"] = cand_cr
-            elif cr_mode == "merge":
-                meta["contentRating"] = pick_higher_content_rating(cur["content_rating"], cand_cr)
-
-    # ISBN (respects ignore / fill_missing / overwrite; always removes dashes)
-    isbn_mode = _mode_for("isbn")
-    if isbn_mode != "ignore":
-        cand_isbn = _normalize_isbn(candidate.get("isbn"))
-        raw_has_dash = _raw_isbn_has_dashes(updated)
-        if cand_isbn and (isbn_mode == "overwrite" or not cur["isbn"] or raw_has_dash):
-            if len(cand_isbn) == 13:
-                meta["isbn13"] = cand_isbn
-                if isbn_mode == "overwrite" or raw_has_dash:
-                    meta.pop("isbn10", None)
-                    meta.pop("isbn", None)
-            elif len(cand_isbn) == 10:
-                meta["isbn10"] = cand_isbn
-                if isbn_mode == "overwrite" or raw_has_dash:
-                    meta.pop("isbn13", None)
-                    meta.pop("isbn", None)
-        elif raw_has_dash:
-            for ik in ("isbn13", "isbn10", "isbn"):
-                if meta.get(ik):
-                    meta[ik] = str(meta[ik]).replace("-", "").strip()
-                if updated.get(ik):
-                    updated[ik] = str(updated[ik]).replace("-", "").strip()
-
-    return updated
+    return merge_candidates_into_book_raw(
+        raw_book,
+        [candidate],
+        merge_mode=merge_mode,
+        selected_fields=selected_fields,
+        field_modes=field_modes,
+    )
 
 
 class MetadataMappingService:
@@ -1040,22 +1485,65 @@ class MetadataMappingService:
             "mapping_apply_rules": bool(settings.mapping_apply_rules),
             "mapping_field_modes": normalize_mapping_field_modes(settings.mapping_field_modes),
             "mapping_library_providers": normalize_mapping_library_providers(settings.mapping_library_providers),
+            "mapping_provider_priority": normalize_mapping_provider_priority(settings.mapping_provider_priority),
+            "mapping_field_provider_priority": normalize_mapping_field_provider_priority(settings.mapping_field_provider_priority),
             "mapping_provider_field_modes": normalize_mapping_provider_field_modes(settings.mapping_provider_field_modes),
             "mangabaka_update_interval_hours": max(0, int(settings.mangabaka_update_interval_hours or 0)),
             "bookwalker_update_interval_hours": max(0, int(settings.bookwalker_update_interval_hours or 0)),
         }
 
-    def resolve_provider_order(self, library_id: Optional[int]) -> List[str]:
-        """Returns deterministic provider priority order for `library_id`."""
-        configured = self.get_library_providers(library_id) or []
-        order: List[str] = []
-        seen = set()
-        for p in list(configured) + list(ALL_PROVIDERS):
-            low = str(p or "").strip().lower()
-            if low and low not in seen:
-                seen.add(low)
-                order.append(low)
-        return order
+    def resolve_provider_order(self, library_id: Optional[int], field: Optional[str] = None) -> List[str]:
+        """Returns deterministic provider priority order for `library_id` (and optional `field`)."""
+        return resolve_provider_order_for_library(library_id, field=field)
+
+    async def _build_ordered_merge_inputs(
+        self,
+        target_type: str,
+        target_id: str,
+        library_id: int,
+        proposed: Dict[str, Any],
+        merge_mode: str,
+        selected_fields: Optional[Iterable[str]],
+        field_modes: Optional[Dict[str, str]],
+    ) -> Tuple[List[Dict[str, Any]], Optional[List[Optional[Dict[str, Any]]]]]:
+        """
+        Loads any other linked providers for `(target_type, target_id)` so previews and
+        approvals respect per-field and global provider precedence when multiple providers
+        are mapped. Returns `([proposed], None)` when no sibling links exist.
+        """
+        prop_prov = str((proposed or {}).get("provider") or "").strip().lower()
+        links = await self.db.get_target_provider_links(str(target_type).strip().lower(), str(target_id).strip())
+        siblings = [
+            lnk
+            for lnk in links
+            if lnk.get("provider") != prop_prov
+            and isinstance(lnk.get("proposed_metadata"), dict)
+            and lnk["proposed_metadata"]
+        ]
+        if not siblings:
+            return [proposed], None
+
+        global_defaults = normalize_mapping_field_modes(settings.mapping_field_modes)
+        caller_opt = {
+            "merge_mode": merge_mode,
+            "selected_fields": selected_fields,
+            "field_modes": field_modes,
+        }
+        sibling_opt = {
+            "merge_mode": "fill_missing",
+            "selected_fields": None,
+            "field_modes": global_defaults,
+        }
+        combined: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = [
+            (prop_prov, proposed, caller_opt)
+        ]
+        for lnk in siblings:
+            combined.append((str(lnk["provider"]).strip().lower(), lnk["proposed_metadata"], sibling_opt))
+
+        order = self.resolve_provider_order(library_id)
+        rank = {p: i for i, p in enumerate(order)}
+        combined.sort(key=lambda t: (rank.get(t[0], 999), t[0]))
+        return [t[1] for t in combined], [t[2] for t in combined]
 
     async def search_providers_direct(
         self,
@@ -1565,12 +2053,23 @@ class MetadataMappingService:
         sample_raw = parse_raw_json(sample_row.get("upstream_raw_json") or sample_row.get("raw_json"))
         baseline_snap = _extract_book_snapshot(sample_raw)
 
-        merged_raw = merge_candidate_into_book_raw(
-            sample_raw,
+        ordered_cands, cand_opts = await self._build_ordered_merge_inputs(
+            str(item["target_type"]),
+            str(item["target_id"]),
+            sample_lib_id,
             proposed,
             merge_mode=merge_mode,
             selected_fields=selected_fields,
             field_modes=field_modes,
+        )
+        merged_raw = merge_candidates_into_book_raw(
+            sample_raw,
+            ordered_cands,
+            merge_mode=merge_mode,
+            selected_fields=selected_fields,
+            field_modes=field_modes,
+            per_candidate_options=cand_opts,
+            library_id=sample_lib_id,
         )
 
         rules, compiled, cat_authors = await self._compile_active_rules(
@@ -1645,17 +2144,30 @@ class MetadataMappingService:
         if not books:
             raise ValueError("No active target books found in catalog for this queue item")
 
+        base_lib_id = int(books[0].get("library_id") or item.get("library_id") or 1)
+        ordered_cands, cand_opts = await self._build_ordered_merge_inputs(
+            str(item["target_type"]),
+            str(item["target_id"]),
+            base_lib_id,
+            proposed,
+            merge_mode=merge_mode,
+            selected_fields=selected_fields,
+            field_modes=field_modes,
+        )
+
         parsed_targets: List[Tuple[Dict[str, Any], int, Dict[str, Any], Dict[str, Any]]] = []
         for row in books:
             lib_id = int(row.get("library_id") or 1)
             up_str = row.get("upstream_raw_json") or row.get("raw_json") or "{}"
             up_dict = parse_raw_json(up_str)
-            merged_dict = merge_candidate_into_book_raw(
+            merged_dict = merge_candidates_into_book_raw(
                 up_dict,
-                proposed,
+                ordered_cands,
                 merge_mode=merge_mode,
                 selected_fields=selected_fields,
                 field_modes=field_modes,
+                per_candidate_options=cand_opts,
+                library_id=lib_id,
             )
             parsed_targets.append((row, lib_id, up_dict, merged_dict))
 
@@ -2210,6 +2722,42 @@ class MetadataMappingService:
         books_by_id = {int(b["id"]): b for b in books}
         series_fallback = item.get("proposed_metadata") if isinstance(item.get("proposed_metadata"), dict) else {}
 
+        sid_target = str(item["target_id"])
+        series_sibling_links: Dict[str, Dict[str, Any]] = {}
+        try:
+            for lnk in await self.db.get_target_provider_links("series", sid_target):
+                lp = str(lnk.get("provider") or "").strip().lower()
+                if lp and lp != series_prov and isinstance(lnk.get("proposed_metadata"), dict) and lnk["proposed_metadata"]:
+                    series_sibling_links[lp] = lnk["proposed_metadata"]
+        except Exception:
+            series_sibling_links = {}
+
+        target_b_ids = [
+            str(entry.get("book_id"))
+            for entry in mappings
+            if entry.get("book_id") is not None
+        ]
+        book_sibling_links_map: Dict[str, List[Dict[str, Any]]] = {}
+        if target_b_ids:
+            try:
+                book_sibling_links_map = await self.db.get_target_provider_links_batch(
+                    "book", target_b_ids, include_metadata=True
+                )
+            except Exception:
+                book_sibling_links_map = {}
+
+        global_defaults_bw = normalize_mapping_field_modes(settings.mapping_field_modes)
+        caller_opt_bw = {
+            "merge_mode": merge_mode,
+            "selected_fields": selected_fields,
+            "field_modes": field_modes,
+        }
+        sibling_opt_bw = {
+            "merge_mode": "fill_missing",
+            "selected_fields": None,
+            "field_modes": global_defaults_bw,
+        }
+
         fetched_cache: Dict[str, Dict[str, Any]] = {}
         fetch_errors: List[str] = []
         parsed_targets: List[Tuple[Dict[str, Any], int, Dict[str, Any], Dict[str, Any]]] = []
@@ -2269,13 +2817,33 @@ class MetadataMappingService:
             lib_id = int(row.get("library_id") or 1)
             up_str = row.get("upstream_raw_json") or row.get("raw_json") or "{}"
             up_dict = parse_raw_json(up_str)
-            merged_dict = merge_candidate_into_book_raw(
-                up_dict,
-                cand_dict,
-                merge_mode=merge_mode,
-                selected_fields=selected_fields,
-                field_modes=field_modes,
-            )
+
+            sibling_by_prov: Dict[str, Dict[str, Any]] = dict(series_sibling_links)
+            for blnk in book_sibling_links_map.get(str(bid), []):
+                bp = str(blnk.get("provider") or "").strip().lower()
+                if bp and bp != series_prov and isinstance(blnk.get("proposed_metadata"), dict) and blnk["proposed_metadata"]:
+                    sibling_by_prov[bp] = blnk["proposed_metadata"]
+
+            if sibling_by_prov:
+                comb_cands: List[Dict[str, Any]] = [cand_dict] + list(sibling_by_prov.values())
+                comb_opts: List[Dict[str, Any]] = [caller_opt_bw] + [sibling_opt_bw] * len(sibling_by_prov)
+                merged_dict = merge_candidates_into_book_raw(
+                    up_dict,
+                    comb_cands,
+                    merge_mode=merge_mode,
+                    selected_fields=selected_fields,
+                    field_modes=field_modes,
+                    per_candidate_options=comb_opts,
+                    library_id=lib_id,
+                )
+            else:
+                merged_dict = merge_candidate_into_book_raw(
+                    up_dict,
+                    cand_dict,
+                    merge_mode=merge_mode,
+                    selected_fields=selected_fields,
+                    field_modes=field_modes,
+                )
             parsed_targets.append((row, lib_id, up_dict, merged_dict))
 
         rules, compiled, cat_authors = await self._compile_active_rules(
@@ -2777,19 +3345,19 @@ class MetadataMappingService:
         usable.sort(key=lambda lnk: (rank.get(lnk["provider"], 999), lnk["provider"]))
 
         parsed_targets: List[Tuple[Dict[str, Any], int, Dict[str, Any], Dict[str, Any]]] = []
+        usable_cands = [lnk["proposed_metadata"] for lnk in usable]
         for row in books:
             b_lib_id = int(row.get("library_id") or 1)
             up_str = row.get("upstream_raw_json") or row.get("raw_json") or "{}"
             up_dict = parse_raw_json(up_str)
-            cur_dict = up_dict
-            for lnk in usable:
-                cur_dict = merge_candidate_into_book_raw(
-                    cur_dict,
-                    lnk["proposed_metadata"],
-                    merge_mode=merge_mode,
-                    selected_fields=selected_fields,
-                    field_modes=field_modes,
-                )
+            cur_dict = merge_candidates_into_book_raw(
+                up_dict,
+                usable_cands,
+                merge_mode=merge_mode,
+                selected_fields=selected_fields,
+                field_modes=field_modes,
+                library_id=b_lib_id,
+            )
             parsed_targets.append((row, b_lib_id, up_dict, cur_dict))
 
         rules, compiled, cat_authors = await self._compile_active_rules(

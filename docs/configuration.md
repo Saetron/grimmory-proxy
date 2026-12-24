@@ -66,6 +66,8 @@
 | `KOAKUMA_API_KEY` | *(empty)* | Optional Koakuma personal API key (`read` scope) sent as `Authorization: Bearer ...`; on Koakuma, also set **Settings &rsaquo; Display &rsaquo; Tags per gallery** away from **Followed only** / **None** so API responses include gallery tags. |
 | `GOOGLE_BOOKS_API_KEY` | *(empty)* | Optional Google Books API key for higher search quotas on the Google Books provider. |
 | `MAPPING_LIBRARY_PROVIDERS` | `{}` | JSON map of `{library_id: [providers...]}` defining default metadata search providers per library. |
+| `MAPPING_PROVIDER_PRIORITY` | `[]` | JSON array (or comma-separated list) of metadata providers in global precedence order (highest first) when multiple providers are mapped to the same series or book. When empty, falls back to `MAPPING_LIBRARY_PROVIDERS`, then default provider order. |
+| `MAPPING_FIELD_PROVIDER_PRIORITY` | `{}` | JSON map of `{field: [provider1, provider2, ...]}` overriding `MAPPING_PROVIDER_PRIORITY` per field when multiple providers are mapped. |
 | `MAPPING_PROVIDER_FIELD_MODES` | `{}` | JSON map of `{provider: {field: mode}}` overriding global `MAPPING_FIELD_MODES` per provider. |
 | `MAPPING_AUTO_APPLY_MANUAL_URL` | `true` | Automatically apply pulled metadata (using field policies) when manually dropping or pasting a non-series provider URL. |
 | `MAPPING_WRITEBACK_ENABLED` | `true` | Write approved/auto-applied mapping updates back to Grimmory (`false` keeps changes proxy-side only). |

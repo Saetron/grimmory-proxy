@@ -424,8 +424,90 @@
           {% endfor %}
         </div>
 
-        {% set prov_modes_cfg = settings.mapping_provider_field_modes or {} %}
         {% set prov_labels_pm = {'mangabaka': 'MangaBaka', 'jnovel': 'J-Novel Club', 'bookwalker': 'BOOK☆WALKER', 'hanashi': 'Hanashi Media', 'mangapassion': 'Manga Passion', 'openlibrary': 'Open Library', 'googlebooks': 'Google Books', 'koakuma': 'Koakuma'} %}
+        {% set prio_cfg = settings.mapping_provider_priority or [] %}
+        {% set field_prio_cfg = settings.mapping_field_provider_priority or {} %}
+        {% set eff_prio_ns = namespace(items=[]) %}
+        {% for p in prio_cfg %}
+          {% if p in all_providers and p not in eff_prio_ns.items %}
+            {% set eff_prio_ns.items = eff_prio_ns.items + [p] %}
+          {% endif %}
+        {% endfor %}
+        {% for p in all_providers %}
+          {% if p not in eff_prio_ns.items %}
+            {% set eff_prio_ns.items = eff_prio_ns.items + [p] %}
+          {% endif %}
+        {% endfor %}
+        <div style="margin-top: 1.15rem; padding-top: 1rem; border-top: 1px solid var(--color-border);">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.3rem;">
+            <div style="font-size: 0.85rem; font-weight: 700; color: var(--color-text-strong);">Provider Precedence (When Multiple Are Mapped)</div>
+            <button type="button" id="btn-reset-settings-provider-priority" class="btn btn-ghost btn-sm" style="font-size: 0.72rem; padding: 0.15rem 0.45rem;">Reset Default</button>
+          </div>
+          <div style="font-size: 0.78rem; color: var(--color-text-muted); margin-bottom: 0.65rem;">
+            Choose preferred providers per field when multiple sources are linked to the same series or book. Fields without overrides use the global fallback order below.
+          </div>
+
+          <div style="font-size: 0.78rem; font-weight: 600; color: var(--color-text-secondary); margin-bottom: 0.35rem;">
+            Per-Field Preferred Providers
+          </div>
+          <div class="table-responsive" style="border: 1px solid var(--color-border); border-radius: var(--radius-md); margin-bottom: 0.85rem;">
+            <table class="data-table" id="settings-field-provider-priority-table" style="width: 100%; border-collapse: collapse; font-size: 0.75rem;">
+              <thead>
+                <tr>
+                  <th style="text-align: left; padding: 0.4rem 0.5rem; width: 18%;">Field</th>
+                  <th style="text-align: left; padding: 0.4rem 0.5rem;">Preferred Order (Highest First)</th>
+                  <th style="text-align: left; padding: 0.4rem 0.5rem; width: 28%;">Add / Clear</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for field in ['authors', 'tags', 'genres', 'moods', 'publisher', 'language', 'description', 'age_rating', 'content_rating', 'published_date', 'isbn'] %}
+                  <tr data-field="{{ field }}">
+                    <td style="padding: 0.35rem 0.5rem; border-top: 1px solid var(--color-border); font-weight: 600;">
+                      {{ 'ISBN' if field == 'isbn' else (field | replace('_', ' ') | title) }}
+                    </td>
+                    <td style="padding: 0.35rem 0.5rem; border-top: 1px solid var(--color-border);">
+                      <div class="field-priority-chips settings-field-prio-chips" data-field="{{ field }}">
+                        {% if not (field_prio_cfg.get(field) or []) %}
+                          <span class="field-priority-empty">Uses global order</span>
+                        {% endif %}
+                      </div>
+                    </td>
+                    <td style="padding: 0.3rem 0.5rem; border-top: 1px solid var(--color-border);">
+                      <div style="display: flex; gap: 0.35rem; align-items: center;">
+                        <select class="form-control settings-field-prio-add" data-field="{{ field }}" style="font-size: 0.72rem; padding: 0.2rem 0.35rem; min-width: 140px;">
+                          <option value="">+ Prefer provider...</option>
+                          {% for prov in all_providers %}
+                            <option value="{{ prov }}">{{ prov_labels_pm.get(prov, prov) }}</option>
+                          {% endfor %}
+                        </select>
+                        <button type="button" class="btn btn-ghost btn-sm settings-field-prio-clear" data-field="{{ field }}" style="font-size: 0.7rem; padding: 0.15rem 0.4rem;">Clear</button>
+                      </div>
+                    </td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+
+          <div style="font-size: 0.78rem; font-weight: 600; color: var(--color-text-secondary); margin-bottom: 0.35rem;">
+            Global Fallback Provider Order
+          </div>
+          <div id="settings-provider-priority-list" class="provider-priority-list" data-custom-set="{{ 'true' if prio_cfg else 'false' }}">
+            {% for prov in eff_prio_ns.items %}
+              <div class="provider-priority-item" draggable="true" data-provider="{{ prov }}">
+                <span class="drag-handle" title="Drag to reorder">⋮⋮</span>
+                <span class="provider-priority-rank">#{{ loop.index }}</span>
+                <span class="provider-priority-name">{{ prov_labels_pm.get(prov, prov) }}</span>
+                <span class="provider-priority-actions">
+                  <button type="button" class="btn btn-ghost btn-sm prio-move-up" title="Move up" aria-label="Move up">↑</button>
+                  <button type="button" class="btn btn-ghost btn-sm prio-move-down" title="Move down" aria-label="Move down">↓</button>
+                </span>
+              </div>
+            {% endfor %}
+          </div>
+        </div>
+
+        {% set prov_modes_cfg = settings.mapping_provider_field_modes or {} %}
         <div style="margin-top: 1.15rem; padding-top: 1rem; border-top: 1px solid var(--color-border);">
           <div style="font-size: 0.85rem; font-weight: 700; color: var(--color-text-strong); margin-bottom: 0.3rem;">Per-Provider Overwrite Policies</div>
           <div style="font-size: 0.78rem; color: var(--color-text-muted); margin-bottom: 0.65rem;">
@@ -846,6 +928,22 @@ async function saveSettings() {
     });
     payload.mapping_provider_field_modes = provModes;
   }
+  const prioListEl = document.getElementById("settings-provider-priority-list");
+  if (prioListEl) {
+    payload.mapping_provider_priority =
+      prioListEl.dataset.customSet === "true"
+        ? Array.from(prioListEl.querySelectorAll(".provider-priority-item"))
+            .map((el) => el.dataset.provider)
+            .filter(Boolean)
+        : [];
+  }
+  if (window._settingsFieldPrioState) {
+    const cleanFieldPrios = {};
+    Object.entries(window._settingsFieldPrioState).forEach(([field, list]) => {
+      if (Array.isArray(list) && list.length) cleanFieldPrios[field] = list.slice();
+    });
+    payload.mapping_field_provider_priority = cleanFieldPrios;
+  }
   const caseModeSelects = document.querySelectorAll(".meta-case-mode-select");
   if (caseModeSelects.length) {
     const caseModes = {};
@@ -957,6 +1055,202 @@ async function testGrimmoryConnection() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  const settingsAllProviders = {{ all_providers | tojson }};
+  const settingsProvLabels = {
+    mangabaka: "MangaBaka",
+    jnovel: "J-Novel Club",
+    bookwalker: "BOOK☆WALKER",
+    hanashi: "Hanashi Media",
+    mangapassion: "Manga Passion",
+    openlibrary: "Open Library",
+    googlebooks: "Google Books",
+    koakuma: "Koakuma",
+  };
+  const settingsFieldPrioState = Object.assign(
+    {},
+    {{ (settings.mapping_field_provider_priority or {}) | tojson }}
+  );
+  window._settingsFieldPrioState = settingsFieldPrioState;
+
+  const updateSettingsPrioRanks = (listEl) => {
+    const items = Array.from(listEl.querySelectorAll(".provider-priority-item"));
+    items.forEach((item, idx) => {
+      const rank = item.querySelector(".provider-priority-rank");
+      if (rank) rank.textContent = `#${idx + 1}`;
+      const upBtn = item.querySelector(".prio-move-up");
+      const downBtn = item.querySelector(".prio-move-down");
+      if (upBtn) upBtn.disabled = idx === 0;
+      if (downBtn) downBtn.disabled = idx === items.length - 1;
+    });
+  };
+
+  const settingsPrioList = document.getElementById("settings-provider-priority-list");
+  if (settingsPrioList) {
+    let dragEl = null;
+    updateSettingsPrioRanks(settingsPrioList);
+    settingsPrioList.addEventListener("dragstart", (ev) => {
+      const item = ev.target.closest(".provider-priority-item");
+      if (!item) return;
+      dragEl = item;
+      item.classList.add("dragging");
+      if (ev.dataTransfer) {
+        ev.dataTransfer.effectAllowed = "move";
+        ev.dataTransfer.setData("text/plain", item.dataset.provider || "");
+      }
+    });
+    settingsPrioList.addEventListener("dragend", () => {
+      if (dragEl) dragEl.classList.remove("dragging");
+      dragEl = null;
+      settingsPrioList.querySelectorAll(".provider-priority-item.drag-over").forEach((n) => n.classList.remove("drag-over"));
+    });
+    settingsPrioList.addEventListener("dragover", (ev) => {
+      const target = ev.target.closest(".provider-priority-item");
+      if (!target || !dragEl || target === dragEl) return;
+      ev.preventDefault();
+      settingsPrioList.querySelectorAll(".provider-priority-item.drag-over").forEach((n) => n.classList.remove("drag-over"));
+      target.classList.add("drag-over");
+    });
+    settingsPrioList.addEventListener("drop", (ev) => {
+      const target = ev.target.closest(".provider-priority-item");
+      if (!target || !dragEl || target === dragEl) return;
+      ev.preventDefault();
+      target.classList.remove("drag-over");
+      const items = Array.from(settingsPrioList.querySelectorAll(".provider-priority-item"));
+      const fromIdx = items.indexOf(dragEl);
+      const toIdx = items.indexOf(target);
+      if (fromIdx < 0 || toIdx < 0) return;
+      if (fromIdx < toIdx) {
+        target.after(dragEl);
+      } else {
+        target.before(dragEl);
+      }
+      settingsPrioList.dataset.customSet = "true";
+      updateSettingsPrioRanks(settingsPrioList);
+    });
+    settingsPrioList.addEventListener("click", (ev) => {
+      const upBtn = ev.target.closest(".prio-move-up");
+      const downBtn = ev.target.closest(".prio-move-down");
+      if (!upBtn && !downBtn) return;
+      const item = ev.target.closest(".provider-priority-item");
+      if (!item) return;
+      if (upBtn && item.previousElementSibling) {
+        item.previousElementSibling.before(item);
+        settingsPrioList.dataset.customSet = "true";
+        updateSettingsPrioRanks(settingsPrioList);
+      } else if (downBtn && item.nextElementSibling) {
+        item.nextElementSibling.after(item);
+        settingsPrioList.dataset.customSet = "true";
+        updateSettingsPrioRanks(settingsPrioList);
+      }
+    });
+    document.getElementById("btn-reset-settings-provider-priority")?.addEventListener("click", () => {
+      const byProv = new Map();
+      settingsPrioList.querySelectorAll(".provider-priority-item").forEach((n) => {
+        byProv.set(n.dataset.provider, n);
+      });
+      settingsAllProviders.forEach((p) => {
+        const node = byProv.get(p);
+        if (node) settingsPrioList.appendChild(node);
+      });
+      settingsPrioList.dataset.customSet = "false";
+      updateSettingsPrioRanks(settingsPrioList);
+    });
+  }
+
+  const renderSettingsFieldPrioRow = (field) => {
+    const chipsEl = document.querySelector(`.settings-field-prio-chips[data-field="${field}"]`);
+    const addSel = document.querySelector(`.settings-field-prio-add[data-field="${field}"]`);
+    const clearBtn = document.querySelector(`.settings-field-prio-clear[data-field="${field}"]`);
+    if (!chipsEl) return;
+    const list = Array.isArray(settingsFieldPrioState[field]) ? settingsFieldPrioState[field] : [];
+    chipsEl.innerHTML = "";
+    if (!list.length) {
+      const empty = document.createElement("span");
+      empty.className = "field-priority-empty";
+      empty.textContent = "Uses global order";
+      chipsEl.appendChild(empty);
+    } else {
+      list.forEach((prov, idx) => {
+        const chip = document.createElement("span");
+        chip.className = "field-priority-chip";
+        const label = document.createElement("span");
+        label.textContent = `${idx + 1}. ${settingsProvLabels[prov] || prov}`;
+        chip.appendChild(label);
+
+        const leftBtn = document.createElement("button");
+        leftBtn.type = "button";
+        leftBtn.textContent = "←";
+        leftBtn.title = "Higher priority";
+        leftBtn.disabled = idx === 0;
+        leftBtn.addEventListener("click", () => {
+          const next = list.slice();
+          [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+          settingsFieldPrioState[field] = next;
+          renderSettingsFieldPrioRow(field);
+        });
+        chip.appendChild(leftBtn);
+
+        const rightBtn = document.createElement("button");
+        rightBtn.type = "button";
+        rightBtn.textContent = "→";
+        rightBtn.title = "Lower priority";
+        rightBtn.disabled = idx === list.length - 1;
+        rightBtn.addEventListener("click", () => {
+          const next = list.slice();
+          [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+          settingsFieldPrioState[field] = next;
+          renderSettingsFieldPrioRow(field);
+        });
+        chip.appendChild(rightBtn);
+
+        const rmBtn = document.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.textContent = "×";
+        rmBtn.title = `Remove ${settingsProvLabels[prov] || prov}`;
+        rmBtn.addEventListener("click", () => {
+          const next = list.filter((p) => p !== prov);
+          if (next.length) settingsFieldPrioState[field] = next;
+          else delete settingsFieldPrioState[field];
+          renderSettingsFieldPrioRow(field);
+        });
+        chip.appendChild(rmBtn);
+        chipsEl.appendChild(chip);
+      });
+    }
+    if (addSel) {
+      const used = new Set(list);
+      Array.from(addSel.options).forEach((opt) => {
+        if (!opt.value) return;
+        opt.hidden = used.has(opt.value);
+        opt.disabled = used.has(opt.value);
+      });
+      addSel.value = "";
+    }
+    if (clearBtn) clearBtn.disabled = !list.length;
+  };
+
+  document.querySelectorAll(".settings-field-prio-chips").forEach((el) => {
+    const field = el.dataset.field;
+    if (!field) return;
+    renderSettingsFieldPrioRow(field);
+    const addSel = document.querySelector(`.settings-field-prio-add[data-field="${field}"]`);
+    addSel?.addEventListener("change", () => {
+      const val = addSel.value;
+      if (!val) return;
+      const cur = Array.isArray(settingsFieldPrioState[field]) ? settingsFieldPrioState[field].slice() : [];
+      if (!cur.includes(val)) {
+        cur.push(val);
+        settingsFieldPrioState[field] = cur;
+      }
+      renderSettingsFieldPrioRow(field);
+    });
+    const clearBtn = document.querySelector(`.settings-field-prio-clear[data-field="${field}"]`);
+    clearBtn?.addEventListener("click", () => {
+      delete settingsFieldPrioState[field];
+      renderSettingsFieldPrioRow(field);
+    });
+  });
+
   const testNotifBtn = document.getElementById("btn-test-notifications");
   if (testNotifBtn) {
     testNotifBtn.addEventListener("click", async () => {

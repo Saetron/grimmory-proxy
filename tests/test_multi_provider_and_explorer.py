@@ -1155,3 +1155,450 @@ async def test_manual_catalog_publisher_filter(tmp_path):
             assert [i["target_id"] for i in r_bn.json()["items"]] == ["3"]
 
     await db.close()
+
+
+def test_provider_priority_normalizers_and_config_roundtrip(tmp_path, monkeypatch):
+    from app.config import (
+        Settings,
+        normalize_mapping_field_provider_priority,
+        normalize_mapping_provider_priority,
+    )
+
+    assert normalize_mapping_provider_priority(["BookWalker", "mangabaka", "bookwalker", "invalid"]) == [
+        "bookwalker",
+        "mangabaka",
+    ]
+    assert normalize_mapping_provider_priority('["hanashi", "jnovel", "bogus"]') == ["hanashi", "jnovel"]
+    assert normalize_mapping_provider_priority("koakuma, mangabaka, koakuma, unknown") == ["koakuma", "mangabaka"]
+    assert normalize_mapping_provider_priority("") == []
+    assert normalize_mapping_provider_priority(None) == []
+
+    assert normalize_mapping_field_provider_priority(
+        {
+            "Description": ["BookWalker", "hanashi", "bookwalker", "unknown"],
+            "genres": "mangabaka, bookwalker",
+            "publisher": "jnovel",
+            "invalid_field": ["bookwalker"],
+            "tags": [],
+        }
+    ) == {
+        "description": ["bookwalker", "hanashi"],
+        "genres": ["mangabaka", "bookwalker"],
+        "publisher": ["jnovel"],
+    }
+    assert normalize_mapping_field_provider_priority('{"age_rating": ["mangabaka"]}') == {
+        "age_rating": ["mangabaka"]
+    }
+    assert normalize_mapping_field_provider_priority("not-json") == {}
+
+    cfg_file = tmp_path / "config.json"
+    monkeypatch.setenv("CONFIG_PATH", str(cfg_file))
+    monkeypatch.setenv("MAPPING_PROVIDER_PRIORITY", "bookwalker,mangabaka")
+    monkeypatch.setenv("MAPPING_FIELD_PROVIDER_PRIORITY", '{"description":["hanashi","bookwalker"],"genres":["mangabaka"]}')
+    s1 = Settings(config_path=str(cfg_file))
+    assert s1.mapping_provider_priority == ["bookwalker", "mangabaka"]
+    assert s1.mapping_field_provider_priority == {
+        "description": ["hanashi", "bookwalker"],
+        "genres": ["mangabaka"],
+    }
+
+    s1.save_config_file({
+        "mapping_provider_priority": ["mangabaka", "bookwalker"],
+        "mapping_field_provider_priority": {"publisher": ["jnovel"]},
+    })
+    s2 = Settings(config_path=str(cfg_file))
+    assert s2.mapping_provider_priority == ["mangabaka", "bookwalker"]
+    assert s2.mapping_field_provider_priority == {"publisher": ["jnovel"]}
+
+
+def test_resolve_provider_order_and_per_field_merge_precedence(monkeypatch):
+    from app.services.metadata_mapping import (
+        merge_candidates_into_book_raw,
+        resolve_provider_order_for_library,
+    )
+
+    monkeypatch.setattr(settings, "mapping_library_providers", {"1": ["jnovel", "openlibrary"]})
+    monkeypatch.setattr(settings, "mapping_provider_priority", [])
+    monkeypatch.setattr(settings, "mapping_field_provider_priority", {})
+    monkeypatch.setattr(settings, "mapping_provider_field_modes", {})
+
+    # Backwards-compatible fallback to mapping_library_providers when priority settings are empty
+    assert resolve_provider_order_for_library(1)[:2] == ["jnovel", "openlibrary"]
+
+    # Global priority overrides library search order
+    monkeypatch.setattr(settings, "mapping_provider_priority", ["mangabaka", "bookwalker"])
+    assert resolve_provider_order_for_library(1)[:4] == ["mangabaka", "bookwalker", "jnovel", "openlibrary"]
+
+    # Per-field override beats global priority for that field only
+    monkeypatch.setattr(
+        settings,
+        "mapping_field_provider_priority",
+        {
+            "description": ["bookwalker", "mangabaka"],
+            "publisher": ["bookwalker"],
+            "age_rating": ["mangabaka"],
+        },
+    )
+    assert resolve_provider_order_for_library(1, field="description")[:2] == ["bookwalker", "mangabaka"]
+    assert resolve_provider_order_for_library(1, field="genres")[:2] == ["mangabaka", "bookwalker"]
+
+    bw = {
+        "provider": "bookwalker",
+        "description": "BW Desc",
+        "publisher": "BW Press",
+        "genres": ["BW Genre"],
+        "tags": ["BW Tag"],
+        "age_rating": 13,
+        "content_rating": "TEEN",
+    }
+    mb = {
+        "provider": "mangabaka",
+        "description": "MB Desc",
+        "publisher": "MB Press",
+        "genres": ["MB Genre"],
+        "tags": ["MB Tag"],
+        "age_rating": 18,
+        "content_rating": "MATURE",
+        "isbn": "978-1-23456-789-7",
+    }
+
+    # Overwrite mode: different providers win different fields on the same book; lower fills gaps (isbn)
+    merged_ow = merge_candidates_into_book_raw(
+        {"metadata": {"title": "Book"}},
+        [mb, bw],
+        merge_mode="overwrite",
+        field_modes={"tags": "merge"},
+        library_id=1,
+    )
+    m = merged_ow["metadata"]
+    assert m["description"] == "BW Desc"
+    assert m["publisher"] == "BW Press"
+    assert m["genres"] == ["MB Genre"]
+    assert m["ageRating"] == 18
+    assert m["contentRating"] == "MATURE"
+    assert m["isbn13"] == "9781234567897"
+    assert set(m["tags"]) == {"MB Tag", "BW Tag"}
+
+    # Fill-missing mode: higher-precedence provider supersedes lower-precedence baseline value
+    # while unrelated custom Grimmory edits remain protected
+    baseline = {
+        "metadata": {
+            "description": "MB Desc",  # matches lower-precedence MB -> BW should supersede!
+            "publisher": "My Custom Publisher",  # custom edit -> must NOT be clobbered!
+            "genres": ["BW Genre"],  # matches lower-precedence BW -> MB should supersede!
+        }
+    }
+    merged_fm = merge_candidates_into_book_raw(
+        baseline,
+        [mb, bw],
+        merge_mode="fill_missing",
+        library_id=1,
+    )
+    mfm = merged_fm["metadata"]
+    assert mfm["description"] == "BW Desc"
+    assert mfm["publisher"] == "My Custom Publisher"
+    assert mfm["genres"] == ["MB Genre"]
+
+    # Per-provider ignore lets the lower-precedence provider fill the ignored field
+    monkeypatch.setattr(settings, "mapping_provider_field_modes", {"bookwalker": {"description": "ignore"}})
+    merged_ign = merge_candidates_into_book_raw(
+        {"metadata": {}},
+        [bw, mb],
+        merge_mode="overwrite",
+        library_id=1,
+    )
+    assert merged_ign["metadata"]["description"] == "MB Desc"
+
+    # Lower-precedence merge still appends tags & takes higher ageRating without wiping higher-precedence fields
+    monkeypatch.setattr(
+        settings,
+        "mapping_provider_field_modes",
+        {"bookwalker": {"tags": "merge"}, "mangabaka": {"age_rating": "merge"}},
+    )
+    monkeypatch.setattr(settings, "mapping_field_provider_priority", {"tags": ["mangabaka", "bookwalker"], "age_rating": ["bookwalker", "mangabaka"]})
+    merged_mix = merge_candidates_into_book_raw(
+        {"metadata": {}},
+        [bw, mb],
+        merge_mode="overwrite",
+        library_id=1,
+    )
+    assert merged_mix["metadata"]["tags"] == ["MB Tag", "BW Tag"]
+    assert merged_mix["metadata"]["ageRating"] == 18
+
+
+@pytest.mark.asyncio
+async def test_service_and_api_per_field_provider_precedence_and_badge_order(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "mapping_auto_crossmatch_bookwalker_mangabaka", False)
+    monkeypatch.setattr(settings, "mapping_provider_field_modes", {})
+    monkeypatch.setattr(settings, "mapping_field_modes", {**settings.mapping_field_modes, "genres": "fill_missing", "tags": "merge"})
+    monkeypatch.setattr(settings, "mapping_library_providers", {})
+    monkeypatch.setattr(settings, "mapping_provider_priority", ["mangabaka", "bookwalker"])
+    monkeypatch.setattr(
+        settings,
+        "mapping_field_provider_priority",
+        {"description": ["bookwalker", "mangabaka"], "publisher": ["bookwalker", "mangabaka"]},
+    )
+
+    db = Database(str(tmp_path / "prio_e2e.db"))
+    await db.connect()
+    await db.upsert_libraries([{"id": 1, "name": "Light Novels", "paths": []}])
+    await db.upsert_series_batch([
+        {"id": "1-prio", "library_id": 1, "name": "Precedence Chronicles", "slug": "prio", "books_count": 1},
+    ])
+    await db.upsert_books_batch([
+        {
+            "id": 9001,
+            "series_id": "1-prio",
+            "library_id": 1,
+            "name": "Precedence Chronicles Vol. 1",
+            "number": 1.0,
+            "book_type": "EPUB",
+            "raw_json": json.dumps({"id": 9001, "metadata": {"title": "Vol 1"}}),
+        }
+    ])
+
+    bw_meta = {
+        "provider": "bookwalker",
+        "external_id": "BW1",
+        "url": "https://bookwalker.com/series/BW1/",
+        "title": "Precedence Chronicles",
+        "description": "BW Description",
+        "publisher": "BW Publisher",
+        "genres": ["BW Genre"],
+        "tags": ["BW Tag"],
+        "age_rating": 13,
+        "confidence": 1.0,
+    }
+    mb_meta = {
+        "provider": "mangabaka",
+        "external_id": "123",
+        "url": "https://mangabaka.org/manga/123",
+        "title": "Precedence Chronicles",
+        "description": "MB Description",
+        "publisher": "MB Publisher",
+        "genres": ["MB Genre"],
+        "tags": ["MB Tag"],
+        "age_rating": 17,
+        "confidence": 1.0,
+    }
+
+    await db.upsert_target_provider_link(
+        "series", "1-prio", "bookwalker", bw_meta["url"], library_id=1, proposed_metadata=bw_meta
+    )
+
+    rules_svc = MetadataRuleService(db)
+    svc = MetadataMappingService(db, rules_svc)
+
+    q = await db.upsert_manual_mapping_item({
+        "target_type": "series",
+        "target_id": "1-prio",
+        "library_id": 1,
+        "target_name": "Precedence Chronicles",
+        "providers": ["mangabaka"],
+    })
+    q = await db.update_mapping_queue_item(
+        int(q["id"]),
+        {
+            "status": "pending_review",
+            "candidates": [mb_meta],
+            "selected_provider": "mangabaka",
+            "selected_external_id": "123",
+            "selected_url": mb_meta["url"],
+            "confidence": 1.0,
+            "proposed_metadata": mb_meta,
+        },
+    )
+
+    # Preview respects both per-field overrides (BW wins description/publisher) and global priority (MB wins genres/age_rating)
+    prev = await svc.preview_approval(
+        int(q["id"]), merge_mode="overwrite", field_modes={"tags": "merge"}, apply_rules=False
+    )
+    assert prev["after"]["description"] == "BW Description"
+    assert prev["after"]["publisher"] == "BW Publisher"
+    assert prev["after"]["genres"] == ["MB Genre"]
+    assert prev["after"]["age_rating"] == 17
+    assert set(prev["after"]["tags"]) == {"MB Tag", "BW Tag"}
+
+    # Approve merges deterministically with both links
+    app_res = await svc.approve_item(
+        int(q["id"]), merge_mode="overwrite", field_modes={"tags": "merge"}, apply_rules=False, writeback=False
+    )
+    assert app_res["status"] == "applied"
+    b = await db.get_book_by_id(9001)
+    bm = json.loads(b["raw_json"])["metadata"]
+    assert bm["description"] == "BW Description"
+    assert bm["publisher"] == "BW Publisher"
+    assert bm["genres"] == ["MB Genre"]
+    assert bm["ageRating"] == 17
+    assert set(bm["tags"]) == {"MB Tag", "BW Tag"}
+
+    # Flip per-field precedence and reapply -> description swaps to MB, genres swaps to BW
+    monkeypatch.setattr(settings, "mapping_field_provider_priority", {"description": ["mangabaka"], "genres": ["bookwalker"]})
+    reapp = await svc.reapply_target_links(
+        "series", "1-prio", merge_mode="overwrite", field_modes={"tags": "merge"}, apply_rules=False, writeback=False
+    )
+    assert reapp["providers"] == ["mangabaka", "bookwalker"]
+    b2 = await db.get_book_by_id(9001)
+    bm2 = json.loads(b2["raw_json"])["metadata"]
+    assert bm2["description"] == "MB Description"
+    assert bm2["genres"] == ["BW Genre"]
+    assert bm2["publisher"] == "MB Publisher"
+
+    # Rejecting/unlinking falls back to highest global precedence
+    cfg_path = tmp_path / "cfg_api.json"
+    orig_cfg = settings.config_path
+    monkeypatch.setattr(settings, "config_path", str(cfg_path))
+    app = FastAPI()
+    app.include_router(get_admin_router(db, None, None, None))
+    app.include_router(get_admin_mapping_router(db, svc))
+
+    with (
+        patch("app.routers.admin_mapping.require_admin_session", new=AsyncMock(return_value=_admin_user())),
+        patch("app.routers.admin_webui.require_admin_session", new=AsyncMock(return_value=_admin_user())),
+        patch("app.routers.admin_mapping.AuthService.get_current_user_optional", new=AsyncMock(return_value=_admin_user())),
+        patch("app.routers.admin_webui.AuthService.get_current_user_optional", new=AsyncMock(return_value=_admin_user())),
+    ):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # Verify badge ordering follows global priority (mangabaka before bookwalker)
+            cat_res = await client.get("/admin/api/mapping/catalog?target_type=series")
+            assert cat_res.status_code == 200
+            assert [lp["provider"] for lp in cat_res.json()["items"][0]["linked_providers"]] == ["mangabaka", "bookwalker"]
+
+            srch_res = await client.get("/admin/api/series/search")
+            assert srch_res.status_code == 200
+            assert [mp["provider"] for mp in srch_res.json()["series"][0]["mapped_providers"]] == ["mangabaka", "bookwalker"]
+
+            det_res = await client.get("/admin/api/series/1-prio/books")
+            assert det_res.status_code == 200
+            assert [mp["provider"] for mp in det_res.json()["series"]["mapped_providers"]] == ["mangabaka", "bookwalker"]
+            assert [mp["provider"] for mp in det_res.json()["books"][0]["links"]] == ["mangabaka", "bookwalker"]
+
+            # Save flipped global & per-field priority via API and verify badge order flips
+            pref_res = await client.post(
+                "/admin/api/mapping/preferences",
+                json={
+                    "mapping_provider_priority": ["bookwalker", "mangabaka"],
+                    "mapping_field_provider_priority": {"description": ["hanashi", "bookwalker"]},
+                },
+            )
+            assert pref_res.status_code == 200
+            prefs = pref_res.json()["mapping_preferences"]
+            assert prefs["mapping_provider_priority"] == ["bookwalker", "mangabaka"]
+            assert prefs["mapping_field_provider_priority"] == {"description": ["hanashi", "bookwalker"]}
+
+            cat_res2 = await client.get("/admin/api/mapping/catalog?target_type=series")
+            assert [lp["provider"] for lp in cat_res2.json()["items"][0]["linked_providers"]] == ["bookwalker", "mangabaka"]
+
+            srch_res2 = await client.get("/admin/api/series/search")
+            assert [mp["provider"] for mp in srch_res2.json()["series"][0]["mapped_providers"]] == ["bookwalker", "mangabaka"]
+
+            # Both admin pages render the new precedence UI controls
+            map_html = await client.get("/mapping")
+            assert map_html.status_code == 200
+            assert "Provider Precedence (When Multiple Are Mapped)" in map_html.text
+            assert "pref-field-provider-priority-table" in map_html.text
+            assert "pref-provider-priority-list" in map_html.text
+
+            set_html = await client.get("/admin/settings")
+            assert set_html.status_code == 200
+            assert "Provider Precedence (When Multiple Are Mapped)" in set_html.text
+            assert "settings-field-provider-priority-table" in set_html.text
+            assert "settings-provider-priority-list" in set_html.text
+
+    monkeypatch.setattr(settings, "config_path", orig_cfg)
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_apply_bookwalker_series_mapping_respects_per_field_precedence(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "mapping_auto_crossmatch_bookwalker_mangabaka", False)
+    monkeypatch.setattr(settings, "mapping_provider_field_modes", {})
+    monkeypatch.setattr(settings, "mapping_field_modes", {**settings.mapping_field_modes, "genres": "fill_missing", "tags": "merge"})
+    monkeypatch.setattr(settings, "mapping_library_providers", {})
+    monkeypatch.setattr(settings, "mapping_provider_priority", ["mangabaka", "bookwalker"])
+    monkeypatch.setattr(
+        settings,
+        "mapping_field_provider_priority",
+        {"description": ["bookwalker", "mangabaka"], "published_date": ["bookwalker", "mangabaka"]},
+    )
+
+    db = Database(str(tmp_path / "bw_series_prio.db"))
+    await db.connect()
+    await db.upsert_libraries([{"id": 1, "name": "Light Novels", "paths": []}])
+    await db.upsert_series_batch([
+        {"id": "1-bws", "library_id": 1, "name": "Series Prio Test", "slug": "bws", "books_count": 1},
+    ])
+    await db.upsert_books_batch([
+        {
+            "id": 8001,
+            "series_id": "1-bws",
+            "library_id": 1,
+            "name": "Series Prio Test Vol. 1",
+            "number": 1.0,
+            "book_type": "EPUB",
+            "raw_json": json.dumps({"id": 8001, "metadata": {"title": "Vol 1"}}),
+        }
+    ])
+
+    mb_meta = {
+        "provider": "mangabaka",
+        "external_id": "777",
+        "url": "https://mangabaka.org/manga/777",
+        "title": "Series Prio Test",
+        "description": "MB Desc",
+        "publisher": "MB Pub",
+        "genres": ["MB Genre"],
+        "published_date": "2020-01-01",
+    }
+    await db.upsert_target_provider_link(
+        "series", "1-bws", "mangabaka", mb_meta["url"], library_id=1, proposed_metadata=mb_meta
+    )
+
+    svc = MetadataMappingService(db, MetadataRuleService(db))
+    q = await db.upsert_manual_mapping_item({
+        "target_type": "series",
+        "target_id": "1-bws",
+        "library_id": 1,
+        "target_name": "Series Prio Test",
+        "providers": ["bookwalker"],
+    })
+    q = await db.update_mapping_queue_item(
+        int(q["id"]),
+        {
+            "status": "pending_review",
+            "selected_provider": "bookwalker",
+            "selected_external_id": "S777",
+            "selected_url": "https://bookwalker.com/series/S777/",
+            "proposed_metadata": {"provider": "bookwalker", "tags": ["BW Series Tag"], "genres": ["BW Genre"]},
+        },
+    )
+
+    from app.services.metadata_providers.base import MetadataCandidate
+
+    fake_vol = MetadataCandidate(
+        provider="bookwalker",
+        external_id="V1",
+        url="https://bookwalker.com/volume/V1/test",
+        title="Series Prio Test Vol. 1",
+        description="BW Vol Desc",
+        publisher="BW Pub",
+        genres=["BW Genre"],
+        published_date="2024-06-15",
+    )
+    with patch.object(svc.bookwalker_provider, "fetch_by_url", new=AsyncMock(return_value=fake_vol)):
+        res = await svc.apply_bookwalker_series_mapping(
+            queue_id=int(q["id"]),
+            mappings=[{"book_id": 8001, "url": "https://bookwalker.com/volume/V1/test"}],
+            merge_mode="overwrite",
+            apply_rules=False,
+            writeback=False,
+        )
+    assert res["status"] == "applied"
+    b = await db.get_book_by_id(8001)
+    bm = json.loads(b["raw_json"])["metadata"]
+    assert bm["description"] == "BW Vol Desc"
+    assert bm["publishedDate"] == "2024-06-15"
+    assert bm["publisher"] == "MB Pub"
+    assert bm["genres"] == ["MB Genre"]
+
+    await db.close()

@@ -70,6 +70,7 @@
     manualItems: [],
     manualSearchTimer: null,
     preferences: initialState.mapping_preferences || {},
+    fieldProviderPriority: Object.assign({}, (initialState.mapping_preferences || {}).mapping_field_provider_priority || {}),
     bwModalItem: null,
     bwModalWriteback: true,
     bwModalFromManualRow: null,
@@ -1331,6 +1332,178 @@
       sel.addEventListener("change", refreshPreviewDiff);
     });
 
+  function updatePrefPrioRanks(listEl) {
+    const items = Array.from(listEl.querySelectorAll(".provider-priority-item"));
+    items.forEach((item, idx) => {
+      const rank = item.querySelector(".provider-priority-rank");
+      if (rank) rank.textContent = `#${idx + 1}`;
+      const upBtn = item.querySelector(".prio-move-up");
+      const downBtn = item.querySelector(".prio-move-down");
+      if (upBtn) upBtn.disabled = idx === 0;
+      if (downBtn) downBtn.disabled = idx === items.length - 1;
+    });
+  }
+
+  function renderPrefFieldPrioRow(field) {
+    const chipsEl = document.querySelector(`.pref-field-prio-chips[data-field="${field}"]`);
+    const addSel = document.querySelector(`.pref-field-prio-add[data-field="${field}"]`);
+    const clearBtn = document.querySelector(`.pref-field-prio-clear[data-field="${field}"]`);
+    if (!chipsEl) return;
+    const list = Array.isArray(state.fieldProviderPriority[field]) ? state.fieldProviderPriority[field] : [];
+    clearNode(chipsEl);
+    if (!list.length) {
+      chipsEl.appendChild(el("span", "field-priority-empty", "Uses global order"));
+    } else {
+      list.forEach((prov, idx) => {
+        const chip = el("span", "field-priority-chip");
+        chip.appendChild(el("span", null, `${idx + 1}. ${PROVIDER_LABELS[prov] || prov}`));
+
+        const leftBtn = el("button", null, "←");
+        leftBtn.type = "button";
+        leftBtn.title = "Higher priority";
+        leftBtn.disabled = idx === 0;
+        leftBtn.addEventListener("click", () => {
+          const next = list.slice();
+          [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+          state.fieldProviderPriority[field] = next;
+          renderPrefFieldPrioRow(field);
+        });
+        chip.appendChild(leftBtn);
+
+        const rightBtn = el("button", null, "→");
+        rightBtn.type = "button";
+        rightBtn.title = "Lower priority";
+        rightBtn.disabled = idx === list.length - 1;
+        rightBtn.addEventListener("click", () => {
+          const next = list.slice();
+          [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+          state.fieldProviderPriority[field] = next;
+          renderPrefFieldPrioRow(field);
+        });
+        chip.appendChild(rightBtn);
+
+        const rmBtn = el("button", null, "×");
+        rmBtn.type = "button";
+        rmBtn.title = `Remove ${PROVIDER_LABELS[prov] || prov}`;
+        rmBtn.addEventListener("click", () => {
+          const next = list.filter((p) => p !== prov);
+          if (next.length) state.fieldProviderPriority[field] = next;
+          else delete state.fieldProviderPriority[field];
+          renderPrefFieldPrioRow(field);
+        });
+        chip.appendChild(rmBtn);
+        chipsEl.appendChild(chip);
+      });
+    }
+    if (addSel) {
+      const used = new Set(list);
+      Array.from(addSel.options).forEach((opt) => {
+        if (!opt.value) return;
+        opt.hidden = used.has(opt.value);
+        opt.disabled = used.has(opt.value);
+      });
+      addSel.value = "";
+    }
+    if (clearBtn) clearBtn.disabled = !list.length;
+  }
+
+  function initProviderPriorityControls() {
+    const listEl = document.getElementById("pref-provider-priority-list");
+    if (listEl) {
+      let dragEl = null;
+      updatePrefPrioRanks(listEl);
+      listEl.addEventListener("dragstart", (ev) => {
+        const item = ev.target.closest(".provider-priority-item");
+        if (!item) return;
+        dragEl = item;
+        item.classList.add("dragging");
+        if (ev.dataTransfer) {
+          ev.dataTransfer.effectAllowed = "move";
+          ev.dataTransfer.setData("text/plain", item.dataset.provider || "");
+        }
+      });
+      listEl.addEventListener("dragend", () => {
+        if (dragEl) dragEl.classList.remove("dragging");
+        dragEl = null;
+        listEl.querySelectorAll(".provider-priority-item.drag-over").forEach((n) => n.classList.remove("drag-over"));
+      });
+      listEl.addEventListener("dragover", (ev) => {
+        const target = ev.target.closest(".provider-priority-item");
+        if (!target || !dragEl || target === dragEl) return;
+        ev.preventDefault();
+        listEl.querySelectorAll(".provider-priority-item.drag-over").forEach((n) => n.classList.remove("drag-over"));
+        target.classList.add("drag-over");
+      });
+      listEl.addEventListener("drop", (ev) => {
+        const target = ev.target.closest(".provider-priority-item");
+        if (!target || !dragEl || target === dragEl) return;
+        ev.preventDefault();
+        target.classList.remove("drag-over");
+        const items = Array.from(listEl.querySelectorAll(".provider-priority-item"));
+        const fromIdx = items.indexOf(dragEl);
+        const toIdx = items.indexOf(target);
+        if (fromIdx < 0 || toIdx < 0) return;
+        if (fromIdx < toIdx) {
+          target.after(dragEl);
+        } else {
+          target.before(dragEl);
+        }
+        listEl.dataset.customSet = "true";
+        updatePrefPrioRanks(listEl);
+      });
+      listEl.addEventListener("click", (ev) => {
+        const upBtn = ev.target.closest(".prio-move-up");
+        const downBtn = ev.target.closest(".prio-move-down");
+        if (!upBtn && !downBtn) return;
+        const item = ev.target.closest(".provider-priority-item");
+        if (!item) return;
+        if (upBtn && item.previousElementSibling) {
+          item.previousElementSibling.before(item);
+          listEl.dataset.customSet = "true";
+          updatePrefPrioRanks(listEl);
+        } else if (downBtn && item.nextElementSibling) {
+          item.nextElementSibling.after(item);
+          listEl.dataset.customSet = "true";
+          updatePrefPrioRanks(listEl);
+        }
+      });
+      document.getElementById("btn-reset-pref-provider-priority")?.addEventListener("click", () => {
+        const byProv = new Map();
+        listEl.querySelectorAll(".provider-priority-item").forEach((n) => {
+          byProv.set(n.dataset.provider, n);
+        });
+        (initialState.all_providers || []).forEach((p) => {
+          const node = byProv.get(p);
+          if (node) listEl.appendChild(node);
+        });
+        listEl.dataset.customSet = "false";
+        updatePrefPrioRanks(listEl);
+      });
+    }
+
+    document.querySelectorAll(".pref-field-prio-chips").forEach((node) => {
+      const field = node.dataset.field;
+      if (!field) return;
+      renderPrefFieldPrioRow(field);
+      const addSel = document.querySelector(`.pref-field-prio-add[data-field="${field}"]`);
+      addSel?.addEventListener("change", () => {
+        const val = addSel.value;
+        if (!val) return;
+        const cur = Array.isArray(state.fieldProviderPriority[field]) ? state.fieldProviderPriority[field].slice() : [];
+        if (!cur.includes(val)) {
+          cur.push(val);
+          state.fieldProviderPriority[field] = cur;
+        }
+        renderPrefFieldPrioRow(field);
+      });
+      const clearBtn = document.querySelector(`.pref-field-prio-clear[data-field="${field}"]`);
+      clearBtn?.addEventListener("click", () => {
+        delete state.fieldProviderPriority[field];
+        renderPrefFieldPrioRow(field);
+      });
+    });
+  }
+
     document.getElementById("btn-save-mapping-prefs")?.addEventListener("click", async () => {
       const fieldModes = {};
       document.querySelectorAll(".pref-field-mode-select").forEach((sel) => {
@@ -1348,6 +1521,16 @@
         if (!libProviders[lid]) libProviders[lid] = [];
         libProviders[lid].push(cb.value);
       });
+      const prioListEl = document.getElementById("pref-provider-priority-list");
+      const providerPriority = prioListEl && prioListEl.dataset.customSet === "true"
+        ? Array.from(prioListEl.querySelectorAll(".provider-priority-item"))
+            .map((node) => node.dataset.provider)
+            .filter(Boolean)
+        : [];
+      const fieldProviderPriority = {};
+      Object.entries(state.fieldProviderPriority || {}).forEach(([field, list]) => {
+        if (Array.isArray(list) && list.length) fieldProviderPriority[field] = list.slice();
+      });
       try {
         const res = await apiJson("/admin/api/mapping/preferences", {
           method: "POST",
@@ -1361,9 +1544,15 @@
             mapping_field_modes: fieldModes,
             mapping_provider_field_modes: provModes,
             mapping_library_providers: libProviders,
+            mapping_provider_priority: providerPriority,
+            mapping_field_provider_priority: fieldProviderPriority,
           },
         });
         state.preferences = res.mapping_preferences || state.preferences;
+        state.fieldProviderPriority = Object.assign({}, state.preferences.mapping_field_provider_priority || {});
+        document.querySelectorAll(".pref-field-prio-chips").forEach((node) => {
+          if (node.dataset.field) renderPrefFieldPrioRow(node.dataset.field);
+        });
         const manualAuto = document.getElementById("manual-auto-apply");
         if (manualAuto) manualAuto.checked = Boolean(state.preferences.mapping_auto_apply_manual_url);
         const koaWeblink = document.getElementById("pref-auto-link-koakuma-weblink");
@@ -1375,12 +1564,13 @@
         const inspRules = document.getElementById("insp-apply-rules");
         if (inspRules) inspRules.checked = Boolean(state.preferences.mapping_apply_rules);
         applyPresetToInspector("defaults");
-        showBanner("Saved default mapping, overwrite policies, and per-library search providers.");
+        showBanner("Saved default mapping, precedence, overwrite policies, and per-library search providers.");
         await refreshPreviewDiff();
       } catch (err) {
         showBanner(err.message, true);
       }
     });
+    initProviderPriorityControls();
 
     document.getElementById("btn-crossmatch-bw-mb")?.addEventListener("click", async () => {
       const btn = document.getElementById("btn-crossmatch-bw-mb");
@@ -2451,11 +2641,14 @@
       badgesWrap.style.gap = "0.3rem";
       badgesWrap.style.alignItems = "center";
 
-      linkedList.forEach((lnk) => {
+      linkedList.forEach((lnk, idx) => {
         const pill = el("span", "chip-pill chip-pill-success");
         pill.style.display = "inline-flex";
         pill.style.alignItems = "center";
         pill.style.gap = "0.28rem";
+        if (linkedList.length > 1 && idx === 0) {
+          pill.title = "Primary provider (highest global precedence)";
+        }
 
         const provName = PROVIDER_LABELS[lnk.provider] || lnk.provider;
         const safeLnk = toSafeHttpUrl(lnk.url);
@@ -2534,6 +2727,40 @@
     actions.style.gap = "0.35rem";
     actions.style.flexWrap = "wrap";
 
+    if (linkedList.length > 1) {
+      const reapplyBtn = el("button", "btn btn-secondary btn-sm", "Reapply");
+      reapplyBtn.type = "button";
+      reapplyBtn.title = "Re-merge all linked providers using current per-field and global precedence policies";
+      reapplyBtn.addEventListener("click", async () => {
+        reapplyBtn.disabled = true;
+        const origText = reapplyBtn.textContent;
+        reapplyBtn.textContent = "Reapplying...";
+        try {
+          const prefs = state.preferences || {};
+          const res = await apiJson("/admin/api/mapping/links/reapply", {
+            method: "POST",
+            body: {
+              target_type: row.target_type,
+              target_id: row.target_id,
+              merge_mode: "fill_missing",
+              field_modes: prefs.mapping_field_modes || undefined,
+              apply_rules: prefs.mapping_apply_rules !== false,
+              writeback: prefs.mapping_writeback_enabled !== false,
+            },
+          });
+          showBanner(
+            `Reapplied ${(res.providers || []).map((p) => PROVIDER_LABELS[p] || p).join(" + ")} ` +
+            `on ${row.title || row.target_id} (${res.affected_books || 0} book(s)).`
+          );
+        } catch (err) {
+          showBanner(`Failed to reapply ${row.title || row.target_id}: ${err.message}`, true);
+        } finally {
+          reapplyBtn.disabled = false;
+          reapplyBtn.textContent = origText;
+        }
+      });
+      actions.appendChild(reapplyBtn);
+    }
     if (row.queue_id) {
       const reviewBtn = el("button", "btn btn-secondary btn-sm", row.mapped_via_series ? "Review Series" : "Review");
       reviewBtn.type = "button";
