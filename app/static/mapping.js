@@ -489,6 +489,12 @@
           el("span", "chip-pill chip-pill-primary", `${PROVIDER_LABELS[item.selected_provider] || item.selected_provider}${pct}`)
         );
       }
+      const xsrc = item.proposed_metadata?.extra?.crossmatch_source;
+      if (item.status === "pending_review" && xsrc === "url_match") {
+        metaRow.appendChild(el("span", "chip-pill chip-pill-success", "URL Match"));
+      } else if (item.status === "pending_review" && xsrc === "title_fallback") {
+        metaRow.appendChild(el("span", "chip-pill", "Title Fallback"));
+      }
 
       card.append(topRow, metaRow);
       card.addEventListener("click", () => selectQueueItem(item.id));
@@ -1326,6 +1332,7 @@
           method: "POST",
           body: {
             mapping_auto_apply_manual_url: Boolean(document.getElementById("pref-auto-apply")?.checked),
+            mapping_auto_apply_bookwalker_mangabaka_url: Boolean(document.getElementById("pref-auto-apply-bw-mb")?.checked),
             mapping_writeback_enabled: Boolean(document.getElementById("pref-writeback")?.checked),
             mapping_apply_rules: Boolean(document.getElementById("pref-apply-rules")?.checked),
             mapping_field_modes: fieldModes,
@@ -1336,6 +1343,8 @@
         state.preferences = res.mapping_preferences || state.preferences;
         const manualAuto = document.getElementById("manual-auto-apply");
         if (manualAuto) manualAuto.checked = Boolean(state.preferences.mapping_auto_apply_manual_url);
+        const bwMbAuto = document.getElementById("pref-auto-apply-bw-mb");
+        if (bwMbAuto) bwMbAuto.checked = Boolean(state.preferences.mapping_auto_apply_bookwalker_mangabaka_url);
         const inspRules = document.getElementById("insp-apply-rules");
         if (inspRules) inspRules.checked = Boolean(state.preferences.mapping_apply_rules);
         applyPresetToInspector("defaults");
@@ -1343,6 +1352,33 @@
         await refreshPreviewDiff();
       } catch (err) {
         showBanner(err.message, true);
+      }
+    });
+
+    document.getElementById("btn-crossmatch-bw-mb")?.addEventListener("click", async () => {
+      const btn = document.getElementById("btn-crossmatch-bw-mb");
+      const orig = btn ? btn.textContent : "";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Cross-matching...";
+      }
+      try {
+        const res = await apiJson("/admin/api/mapping/crossmatch-bookwalker-mangabaka", { method: "POST" });
+        if (res.counts) updateCounts(res.counts);
+        showBanner(
+          `Checked ${res.checked || 0} BOOK☆WALKER target(s): ` +
+          `${res.url_matches || 0} URL match(es), ${res.title_fallbacks || 0} title fallback(s) — ` +
+          `${res.queued_review || 0} queued for review, ${res.auto_applied || 0} auto-applied.`
+        );
+        await loadQueue(false);
+        if (state.manualLoaded) await loadManualCatalog(true);
+      } catch (err) {
+        showBanner(`Cross-match failed: ${err.message}`, true);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = orig || "Cross-Match MangaBaka";
+        }
       }
     });
 
@@ -2259,11 +2295,89 @@
       if (!st) label = "Error";
     }
 
+    const linkedList = Array.isArray(row.linked_providers) ? row.linked_providers : [];
     const rowStack = el("div");
     rowStack.style.display = "flex";
     rowStack.style.flexDirection = "column";
     rowStack.style.gap = "0.35rem";
-    rowStack.appendChild(el("span", badgeClass, label));
+
+    if (linkedList.length > 0) {
+      const badgesWrap = el("div");
+      badgesWrap.style.display = "flex";
+      badgesWrap.style.flexWrap = "wrap";
+      badgesWrap.style.gap = "0.3rem";
+      badgesWrap.style.alignItems = "center";
+
+      linkedList.forEach((lnk) => {
+        const pill = el("span", "chip-pill chip-pill-success");
+        pill.style.display = "inline-flex";
+        pill.style.alignItems = "center";
+        pill.style.gap = "0.28rem";
+
+        const provName = PROVIDER_LABELS[lnk.provider] || lnk.provider;
+        const safeLnk = toSafeHttpUrl(lnk.url);
+        if (safeLnk) {
+          const a = el("a", null, provName);
+          a.href = safeLnk;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.style.color = "inherit";
+          a.style.textDecoration = "none";
+          pill.appendChild(a);
+        } else {
+          pill.appendChild(el("span", null, provName));
+        }
+
+        if (lnk.match_source !== "bookwalker_series") {
+          const unlinkBtn = el("button", null, "×");
+          unlinkBtn.type = "button";
+          unlinkBtn.title = `Unlink ${provName}`;
+          unlinkBtn.style.background = "none";
+          unlinkBtn.style.border = "none";
+          unlinkBtn.style.color = "inherit";
+          unlinkBtn.style.cursor = "pointer";
+          unlinkBtn.style.padding = "0 0.1rem";
+          unlinkBtn.style.fontWeight = "700";
+          unlinkBtn.style.lineHeight = "1";
+          unlinkBtn.addEventListener("click", async (ev) => {
+            ev.stopPropagation();
+            try {
+              const res = await apiJson("/admin/api/mapping/links/unlink", {
+                method: "POST",
+                body: {
+                  target_type: row.target_type,
+                  target_id: row.target_id,
+                  provider: lnk.provider,
+                },
+              });
+              row.linked_providers = linkedList.filter((x) => x.provider !== lnk.provider);
+              if (res.counts) updateCounts(res.counts);
+              if (res.missing_count !== undefined) updateMissingBadge(res.missing_count);
+              if (row.selected_provider === lnk.provider) {
+                const next = row.linked_providers[0] || null;
+                row.selected_provider = next ? next.provider : null;
+                row.selected_url = next ? next.url : null;
+                row.queue_status = next ? "applied" : null;
+                if (!next) row.queue_id = null;
+              }
+              renderManualRowStatus(row, statusWrap);
+              showBanner(`Unlinked ${provName} from ${row.title || row.target_id}.`);
+            } catch (err) {
+              showBanner(`Failed to unlink ${provName}: ${err.message}`, true);
+            }
+          });
+          pill.appendChild(unlinkBtn);
+        }
+        badgesWrap.appendChild(pill);
+      });
+      rowStack.appendChild(badgesWrap);
+
+      if (st === "pending_review" || st === "error") {
+        rowStack.appendChild(el("span", badgeClass, label));
+      }
+    } else {
+      rowStack.appendChild(el("span", badgeClass, label));
+    }
 
     if (row.error_message) {
       const errNote = el("div", null, row.error_message);

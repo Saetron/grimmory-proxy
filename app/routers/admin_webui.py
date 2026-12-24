@@ -1178,6 +1178,273 @@ def get_admin_router(
 
         return {"books": formatted_books, "total": total, "limit": limit, "offset": offset}
 
+    @router.get("/admin/api/series/search")
+    async def search_series_endpoint(
+        request: Request,
+        query: Optional[str] = Query(None),
+        library_id: Optional[int] = Query(None),
+        limit: int = Query(24, ge=1, le=100),
+        offset: int = Query(0, ge=0),
+    ) -> Dict[str, Any]:
+        import aiosqlite
+        from app.services.mapper import (
+            extract_authors_data,
+            extract_language,
+            extract_publisher,
+            parse_raw_json,
+        )
+
+        await require_admin_session(request)
+        clauses: List[str] = [
+            "EXISTS (SELECT 1 FROM books b WHERE b.series_id = s.id AND b.deleted = 0)"
+        ]
+        params: List[Any] = []
+        if library_id is not None:
+            clauses.append("s.library_id = ?")
+            params.append(int(library_id))
+
+        q_clean = (query or "").strip()
+        if q_clean:
+            like = f"%{q_clean}%"
+            if q_clean.isdigit():
+                clauses.append(
+                    "(s.name LIKE ? OR s.id = ? OR EXISTS ("
+                    "SELECT 1 FROM books b WHERE b.series_id = s.id AND b.deleted = 0 "
+                    "AND (b.name LIKE ? OR b.id = ?)))"
+                )
+                params.extend([like, q_clean, like, int(q_clean)])
+            else:
+                clauses.append(
+                    "(s.name LIKE ? OR s.id = ? OR EXISTS ("
+                    "SELECT 1 FROM books b WHERE b.series_id = s.id AND b.deleted = 0 "
+                    "AND (b.name LIKE ? OR COALESCE(b.raw_json, '') LIKE ?)))"
+                )
+                params.extend([like, q_clean, like, like])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}"
+        async with db.get_db() as conn:
+            conn.row_factory = aiosqlite.Row
+            c_cur = await conn.execute(
+                f"SELECT COUNT(*) FROM series s {where_sql}",
+                params,
+            )
+            c_row = await c_cur.fetchone()
+            total = int(c_row[0]) if c_row else 0
+
+            d_cur = await conn.execute(
+                f"""
+                SELECT
+                    s.id,
+                    s.name,
+                    s.library_id,
+                    COALESCE(l.name, '') AS library_name,
+                    s.raw_json,
+                    (SELECT COUNT(*) FROM books b WHERE b.series_id = s.id AND b.deleted = 0) AS active_books_count,
+                    (SELECT GROUP_CONCAT(DISTINCT UPPER(COALESCE(NULLIF(b.book_type, ''), 'EPUB')))
+                     FROM books b WHERE b.series_id = s.id AND b.deleted = 0) AS book_types_csv
+                FROM series s
+                LEFT JOIN libraries l ON l.id = s.library_id
+                {where_sql}
+                ORDER BY s.name COLLATE NOCASE ASC, s.id ASC
+                LIMIT ? OFFSET ?
+                """,
+                params + [limit, offset],
+            )
+            rows = await d_cur.fetchall()
+
+            sids = [str(r["id"]) for r in rows]
+            bpm_series_map: Dict[str, str] = {}
+            if sids:
+                for i in range(0, len(sids), 500):
+                    chunk = sids[i : i + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    b_cur = await conn.execute(
+                        f"""
+                        SELECT b.series_id, bpm.provider, MIN(bpm.url) AS sample_url
+                        FROM books b
+                        JOIN book_provider_mappings bpm ON bpm.book_id = b.id
+                        WHERE b.deleted = 0 AND b.series_id IN ({ph})
+                        GROUP BY b.series_id, bpm.provider
+                        """,
+                        chunk,
+                    )
+                    for br in await b_cur.fetchall():
+                        bpm_series_map[f"{br['series_id']}|{str(br['provider']).lower()}"] = str(br["sample_url"] or "")
+
+        links_map = await db.get_target_provider_links_batch("series", sids, include_metadata=False)
+        series_out: List[Dict[str, Any]] = []
+        for r in rows:
+            sid = str(r["id"])
+            raw = parse_raw_json(r["raw_json"])
+            authors = [a["name"] for a in extract_authors_data(raw) if a.get("name")][:3]
+            mapped_providers: List[Dict[str, Any]] = []
+            seen_provs = set()
+            for lnk in links_map.get(sid, []):
+                prov = str(lnk["provider"]).lower()
+                if prov not in seen_provs:
+                    seen_provs.add(prov)
+                    mapped_providers.append({
+                        "provider": prov,
+                        "url": lnk["url"],
+                        "match_source": lnk.get("match_source") or "manual",
+                    })
+            for key, sample_url in bpm_series_map.items():
+                k_sid, k_prov = key.split("|", 1)
+                if k_sid == sid and k_prov not in seen_provs:
+                    seen_provs.add(k_prov)
+                    mapped_providers.append({
+                        "provider": k_prov,
+                        "url": sample_url,
+                        "match_source": "book_volume",
+                    })
+
+            btypes_raw = str(r["book_types_csv"] or "")
+            book_types = [t.strip() for t in btypes_raw.split(",") if t.strip()]
+            series_out.append({
+                "id": sid,
+                "name": r["name"] or sid,
+                "library_id": r["library_id"],
+                "library_name": r["library_name"] or "",
+                "books_count": int(r["active_books_count"] or 0),
+                "book_types": book_types,
+                "authors": authors,
+                "language": extract_language(raw),
+                "publisher": extract_publisher(raw),
+                "mapped_providers": mapped_providers,
+            })
+
+        return {"series": series_out, "total": total, "limit": limit, "offset": offset}
+
+    @router.get("/admin/api/series/{series_id}/books")
+    async def get_series_books_detail_endpoint(
+        series_id: str,
+        request: Request,
+    ) -> Dict[str, Any]:
+        from app.services.mapper import (
+            extract_authors_data,
+            extract_genres,
+            extract_language,
+            extract_publisher,
+            extract_summary,
+            extract_tags,
+            parse_raw_json,
+        )
+
+        user = await require_admin_session(request)
+        series = await db.get_series_by_id(series_id, user_id=user.user_id if user else None)
+        if not series:
+            series = await db.find_series_by_id_or_slug(series_id, user_id=user.user_id if user else None)
+        if not series:
+            raise HTTPException(status_code=404, detail=f"Series '{series_id}' not found")
+
+        sid = str(series["id"])
+        s_raw = parse_raw_json(series.get("raw_json"))
+        s_links = await db.get_target_provider_links("series", sid)
+        series_links_out = [
+            {
+                "provider": str(lnk["provider"]).lower(),
+                "url": lnk["url"],
+                "match_source": lnk.get("match_source") or "manual",
+                "scope": "series",
+            }
+            for lnk in s_links
+        ]
+
+        books, _ = await db.get_books_list(
+            series_id=sid,
+            unpaged=True,
+            sort_by="number",
+            sort_dir="asc",
+            user_id=user.user_id if user else None,
+        )
+        book_ids = [int(b["id"]) for b in books]
+        book_links_map = await db.get_target_provider_links_batch(
+            "book", [str(bid) for bid in book_ids], include_metadata=False
+        )
+        bpm_map = await db.get_book_provider_mappings_batch(book_ids)
+
+        books_out: List[Dict[str, Any]] = []
+        for b in books:
+            bid = int(b["id"])
+            raw = parse_raw_json(b.get("raw_json"))
+            meta = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
+            isbn = str(
+                meta.get("isbn13")
+                or meta.get("isbn10")
+                or meta.get("isbn")
+                or raw.get("isbn13")
+                or raw.get("isbn10")
+                or raw.get("isbn")
+                or ""
+            ).strip()
+
+            merged_links: List[Dict[str, Any]] = []
+            seen_provs = set()
+            for lnk in book_links_map.get(str(bid), []):
+                prov = str(lnk["provider"]).lower()
+                if prov not in seen_provs:
+                    seen_provs.add(prov)
+                    merged_links.append({
+                        "provider": prov,
+                        "url": lnk["url"],
+                        "scope": "book",
+                    })
+            for bm in bpm_map.get(bid, []):
+                prov = str(bm["provider"]).lower()
+                if prov not in seen_provs:
+                    seen_provs.add(prov)
+                    merged_links.append({
+                        "provider": prov,
+                        "url": bm["url"],
+                        "scope": "book",
+                    })
+            for sl in series_links_out:
+                if sl["provider"] not in seen_provs:
+                    seen_provs.add(sl["provider"])
+                    merged_links.append({
+                        "provider": sl["provider"],
+                        "url": sl["url"],
+                        "scope": "series",
+                    })
+
+            books_out.append({
+                "id": bid,
+                "name": b.get("name", ""),
+                "number": b.get("number", 0.0),
+                "book_type": b.get("book_type") or "EPUB",
+                "page_count": int(b.get("page_count") or 0),
+                "language": extract_language(raw),
+                "publisher": extract_publisher(raw),
+                "published_date": str(
+                    meta.get("publishedDate")
+                    or meta.get("releaseDate")
+                    or raw.get("publishedDate")
+                    or b.get("released")
+                    or ""
+                )[:10],
+                "isbn": isbn,
+                "authors": [a["name"] for a in extract_authors_data(raw) if a.get("name")][:4],
+                "genres": extract_genres(raw),
+                "tags": extract_tags(raw),
+                "has_description": bool(extract_summary(raw)),
+                "user_completed": bool(b.get("user_completed")),
+                "user_page": int(b.get("user_page") or 0),
+                "links": merged_links,
+            })
+
+        return {
+            "series": {
+                "id": sid,
+                "name": series.get("name") or sid,
+                "library_id": series.get("library_id"),
+                "books_count": len(books_out),
+                "language": extract_language(s_raw),
+                "publisher": extract_publisher(s_raw),
+                "mapped_providers": series_links_out,
+            },
+            "books": books_out,
+        }
+
     @router.post("/admin/api/books/{book_id}/calculate-pages")
     async def trigger_calculate_single_book_pages(
         book_id: int,
@@ -1534,6 +1801,7 @@ def get_admin_router(
             "metadata_rules": export_portable_rules(rules),
             "mapping_queue": mapping_backup["mapping_queue"],
             "book_provider_mappings": mapping_backup["book_provider_mappings"],
+            "target_provider_links": mapping_backup.get("target_provider_links", []),
         }
 
     @router.post("/admin/api/backup/import")
@@ -1555,6 +1823,7 @@ def get_admin_router(
             "metadata_rules": 0,
             "mapping_queue": 0,
             "book_provider_mappings": 0,
+            "target_provider_links": 0,
         }
 
         if isinstance(body.get("settings"), dict):
@@ -1585,11 +1854,17 @@ def get_admin_router(
 
         q_items = body.get("mapping_queue") if isinstance(body.get("mapping_queue"), list) else []
         b_maps = body.get("book_provider_mappings") if isinstance(body.get("book_provider_mappings"), list) else []
-        if q_items or b_maps or mode == "replace":
-            if isinstance(body.get("mapping_queue"), list) or isinstance(body.get("book_provider_mappings"), list):
-                m_res = await db.import_mapping_backup(q_items, b_maps, mode=mode)
+        t_links = body.get("target_provider_links") if isinstance(body.get("target_provider_links"), list) else None
+        if q_items or b_maps or t_links or mode == "replace":
+            if (
+                isinstance(body.get("mapping_queue"), list)
+                or isinstance(body.get("book_provider_mappings"), list)
+                or isinstance(body.get("target_provider_links"), list)
+            ):
+                m_res = await db.import_mapping_backup(q_items, b_maps, mode=mode, target_links=t_links)
                 restored["mapping_queue"] = m_res["mapping_queue"]
                 restored["book_provider_mappings"] = m_res["book_provider_mappings"]
+                restored["target_provider_links"] = m_res.get("target_provider_links", 0)
 
         logger.info(f"Admin '{user.username}' restored backup (mode={mode}): {restored}")
         return {

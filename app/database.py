@@ -394,6 +394,23 @@ CREATE TABLE IF NOT EXISTS book_provider_mappings (
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (book_id, provider)
 );
+
+CREATE TABLE IF NOT EXISTS target_provider_links (
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    library_id INTEGER NOT NULL DEFAULT 1,
+    external_id TEXT,
+    url TEXT NOT NULL,
+    proposed_metadata_json TEXT,
+    confidence REAL DEFAULT 1.0,
+    match_source TEXT DEFAULT 'manual',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (target_type, target_id, provider)
+);
+CREATE INDEX IF NOT EXISTS idx_target_provider_links_provider ON target_provider_links(provider, target_type);
+CREATE INDEX IF NOT EXISTS idx_target_provider_links_target ON target_provider_links(target_type, target_id);
 """
 
 
@@ -808,11 +825,41 @@ class Database:
                 "CREATE INDEX IF NOT EXISTS idx_series_created ON series(created)",
                 "CREATE INDEX IF NOT EXISTS idx_series_last_modified ON series(last_modified)",
                 "CREATE INDEX IF NOT EXISTS idx_read_progress_user_date ON read_progress(user_id, read_date DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_target_provider_links_provider ON target_provider_links(provider, target_type)",
+                "CREATE INDEX IF NOT EXISTS idx_target_provider_links_target ON target_provider_links(target_type, target_id)",
             ):
                 try:
                     await db.execute(idx_sql)
                 except Exception:
                     pass
+            # Backfill target_provider_links from existing applied metadata_mapping_queue rows
+            try:
+                await db.execute(
+                    """
+                    INSERT OR IGNORE INTO target_provider_links (
+                        target_type, target_id, provider, library_id, external_id,
+                        url, proposed_metadata_json, confidence, match_source, created_at, updated_at
+                    )
+                    SELECT
+                        target_type,
+                        target_id,
+                        LOWER(TRIM(selected_provider)),
+                        COALESCE(library_id, 1),
+                        selected_external_id,
+                        TRIM(selected_url),
+                        proposed_metadata_json,
+                        COALESCE(confidence, 1.0),
+                        'legacy_queue',
+                        COALESCE(created_at, CURRENT_TIMESTAMP),
+                        COALESCE(updated_at, CURRENT_TIMESTAMP)
+                    FROM metadata_mapping_queue
+                    WHERE status = 'applied'
+                      AND selected_provider IS NOT NULL AND TRIM(selected_provider) != ''
+                      AND selected_url IS NOT NULL AND TRIM(selected_url) != ''
+                    """
+                )
+            except Exception:
+                pass
             taxonomy_rebuilt = False
             try:
                 chk_tax = await db.execute("SELECT 1 FROM sync_state WHERE key = 'taxonomy_tables_backfilled_v2'")
@@ -4914,41 +4961,74 @@ class Database:
         """Counts of applied mappings (series/books) grouped by the provider that supplied them."""
         providers: Dict[str, Dict[str, int]] = {}
         async with self.get_db() as db:
+            # Applied series counts from target_provider_links UNION legacy applied queue rows
             cur = await db.execute(
                 """
-                SELECT selected_provider, target_type, status, COUNT(*)
-                FROM metadata_mapping_queue
-                WHERE selected_provider IS NOT NULL AND selected_provider != ''
-                  AND status IN ('applied', 'pending_review')
-                GROUP BY selected_provider, target_type, status
+                SELECT provider, COUNT(DISTINCT target_id) FROM (
+                    SELECT LOWER(TRIM(provider)) AS provider, target_id
+                    FROM target_provider_links
+                    WHERE target_type = 'series' AND provider IS NOT NULL AND TRIM(provider) != ''
+                    UNION
+                    SELECT LOWER(TRIM(selected_provider)) AS provider, target_id
+                    FROM metadata_mapping_queue
+                    WHERE target_type = 'series' AND status = 'applied'
+                      AND selected_provider IS NOT NULL AND TRIM(selected_provider) != ''
+                )
+                GROUP BY provider
                 """
             )
-            for prov, ttype, st, cnt in await cur.fetchall():
+            for prov, cnt in await cur.fetchall():
                 entry = providers.setdefault(
                     str(prov),
                     {"series": 0, "books": 0, "pending_series": 0, "pending_books": 0},
                 )
-                key = ("" if st == "applied" else "pending_") + ("series" if ttype == "series" else "books")
-                if key in ("series", "pending_series", "pending_books"):
-                    entry[key] += int(cnt or 0)
-            # Books covered by a provider: books of series mapped to it, individually mapped
-            # books, and per-volume BookWalker mappings (distinct per book).
+                entry["series"] = int(cnt or 0)
+
+            cur = await db.execute(
+                """
+                SELECT LOWER(TRIM(selected_provider)), target_type, COUNT(*)
+                FROM metadata_mapping_queue
+                WHERE selected_provider IS NOT NULL AND TRIM(selected_provider) != ''
+                  AND status = 'pending_review'
+                GROUP BY LOWER(TRIM(selected_provider)), target_type
+                """
+            )
+            for prov, ttype, cnt in await cur.fetchall():
+                entry = providers.setdefault(
+                    str(prov),
+                    {"series": 0, "books": 0, "pending_series": 0, "pending_books": 0},
+                )
+                key = "pending_series" if ttype == "series" else "pending_books"
+                entry[key] += int(cnt or 0)
+
+            # Books covered by a provider: books of series linked to it, individually linked
+            # books, legacy applied queue rows, and per-volume BookWalker mappings (distinct per book).
             cur = await db.execute(
                 """
                 SELECT provider, COUNT(DISTINCT book_id) FROM (
-                    SELECT q.selected_provider AS provider, b.id AS book_id
+                    SELECT LOWER(TRIM(tpl.provider)) AS provider, b.id AS book_id
+                    FROM target_provider_links tpl
+                    JOIN books b ON b.series_id = tpl.target_id AND b.deleted = 0
+                    WHERE tpl.target_type = 'series' AND tpl.provider IS NOT NULL AND TRIM(tpl.provider) != ''
+                    UNION ALL
+                    SELECT LOWER(TRIM(tpl.provider)) AS provider, b.id AS book_id
+                    FROM target_provider_links tpl
+                    JOIN books b ON CAST(b.id AS TEXT) = CAST(tpl.target_id AS TEXT) AND b.deleted = 0
+                    WHERE tpl.target_type = 'book' AND tpl.provider IS NOT NULL AND TRIM(tpl.provider) != ''
+                    UNION ALL
+                    SELECT LOWER(TRIM(q.selected_provider)) AS provider, b.id AS book_id
                     FROM metadata_mapping_queue q
                     JOIN books b ON b.series_id = q.target_id AND b.deleted = 0
                     WHERE q.target_type = 'series' AND q.status = 'applied'
-                      AND q.selected_provider IS NOT NULL AND q.selected_provider != ''
+                      AND q.selected_provider IS NOT NULL AND TRIM(q.selected_provider) != ''
                     UNION ALL
-                    SELECT q.selected_provider, b.id
+                    SELECT LOWER(TRIM(q.selected_provider)) AS provider, b.id AS book_id
                     FROM metadata_mapping_queue q
                     JOIN books b ON CAST(b.id AS TEXT) = CAST(q.target_id AS TEXT) AND b.deleted = 0
                     WHERE q.target_type = 'book' AND q.status = 'applied'
-                      AND q.selected_provider IS NOT NULL AND q.selected_provider != ''
+                      AND q.selected_provider IS NOT NULL AND TRIM(q.selected_provider) != ''
                     UNION ALL
-                    SELECT m.provider, b.id
+                    SELECT LOWER(TRIM(m.provider)) AS provider, b.id AS book_id
                     FROM book_provider_mappings m
                     JOIN books b ON b.id = m.book_id AND b.deleted = 0
                 )
@@ -4971,6 +5051,239 @@ class Database:
             "total_series": sum(r["series"] for r in rows),
             "total_books": sum(r["books"] for r in rows),
         }
+
+    # ---------------- Multi-Provider Links (target_provider_links) ----------------
+
+    @staticmethod
+    def _row_to_provider_link(row: Any) -> Dict[str, Any]:
+        d = dict(row)
+        raw_meta = d.pop("proposed_metadata_json", None)
+        if raw_meta:
+            try:
+                parsed = json.loads(raw_meta)
+                d["proposed_metadata"] = parsed if isinstance(parsed, dict) else None
+            except Exception:
+                d["proposed_metadata"] = None
+        else:
+            d["proposed_metadata"] = None
+        d["confidence"] = float(d.get("confidence") if d.get("confidence") is not None else 1.0)
+        return d
+
+    async def upsert_target_provider_link(
+        self,
+        target_type: str,
+        target_id: str,
+        provider: str,
+        url: str,
+        library_id: int = 1,
+        external_id: Optional[str] = None,
+        proposed_metadata: Optional[Dict[str, Any]] = None,
+        confidence: float = 1.0,
+        match_source: str = "manual",
+    ) -> Dict[str, Any]:
+        ttype = str(target_type).strip().lower()
+        tid = str(target_id).strip()
+        prov = str(provider).strip().lower()
+        clean_url = str(url).strip()
+        if ttype not in ("series", "book") or not tid or not prov or not clean_url:
+            raise ValueError("Invalid target_provider_link arguments")
+        meta_json = json.dumps(proposed_metadata) if isinstance(proposed_metadata, dict) else None
+
+        async def _op(db):
+            await db.execute(
+                """
+                INSERT INTO target_provider_links (
+                    target_type, target_id, provider, library_id, external_id,
+                    url, proposed_metadata_json, confidence, match_source
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(target_type, target_id, provider) DO UPDATE SET
+                    library_id = excluded.library_id,
+                    external_id = COALESCE(excluded.external_id, target_provider_links.external_id),
+                    url = excluded.url,
+                    proposed_metadata_json = COALESCE(excluded.proposed_metadata_json, target_provider_links.proposed_metadata_json),
+                    confidence = excluded.confidence,
+                    match_source = excluded.match_source,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    ttype,
+                    tid,
+                    prov,
+                    int(library_id or 1),
+                    str(external_id) if external_id is not None else None,
+                    clean_url,
+                    meta_json,
+                    float(confidence if confidence is not None else 1.0),
+                    str(match_source or "manual"),
+                ),
+            )
+
+        await self._execute_write_with_retry(_op, "upsert_target_provider_link")
+        links = await self.get_target_provider_links(ttype, tid)
+        for lnk in links:
+            if lnk["provider"] == prov:
+                return lnk
+        return {
+            "target_type": ttype,
+            "target_id": tid,
+            "provider": prov,
+            "library_id": int(library_id or 1),
+            "external_id": external_id,
+            "url": clean_url,
+            "proposed_metadata": proposed_metadata,
+            "confidence": float(confidence if confidence is not None else 1.0),
+            "match_source": str(match_source or "manual"),
+        }
+
+    async def get_target_provider_links(self, target_type: str, target_id: str) -> List[Dict[str, Any]]:
+        ttype = str(target_type).strip().lower()
+        tid = str(target_id).strip()
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                """
+                SELECT * FROM target_provider_links
+                WHERE target_type = ? AND target_id = ?
+                ORDER BY created_at ASC, provider ASC
+                """,
+                (ttype, tid),
+            )
+            rows = await cur.fetchall()
+            return [self._row_to_provider_link(r) for r in rows]
+
+    async def get_target_provider_links_batch(
+        self,
+        target_type: str,
+        target_ids: List[str],
+        include_metadata: bool = False,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        result: Dict[str, List[Dict[str, Any]]] = {}
+        if not target_ids:
+            return result
+        ttype = str(target_type).strip().lower()
+        clean_ids = list(dict.fromkeys(str(tid).strip() for tid in target_ids if str(tid).strip()))
+        cols = (
+            "*"
+            if include_metadata
+            else "target_type, target_id, provider, library_id, external_id, url, confidence, match_source, created_at, updated_at"
+        )
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            for i in range(0, len(clean_ids), 500):
+                chunk = clean_ids[i : i + 500]
+                ph = ",".join("?" for _ in chunk)
+                cur = await db.execute(
+                    f"""
+                    SELECT {cols}
+                    FROM target_provider_links
+                    WHERE target_type = ? AND target_id IN ({ph})
+                    ORDER BY created_at ASC, provider ASC
+                    """,
+                    [ttype] + chunk,
+                )
+                for row in await cur.fetchall():
+                    item = self._row_to_provider_link(row) if include_metadata else dict(row)
+                    result.setdefault(str(item["target_id"]), []).append(item)
+        return result
+
+    async def get_target_provider_links_by_provider(
+        self,
+        provider: str,
+        target_type: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        prov = str(provider).strip().lower()
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            if target_type:
+                cur = await db.execute(
+                    """
+                    SELECT * FROM target_provider_links
+                    WHERE provider = ? AND target_type = ?
+                    ORDER BY target_id ASC
+                    """,
+                    (prov, str(target_type).strip().lower()),
+                )
+            else:
+                cur = await db.execute(
+                    """
+                    SELECT * FROM target_provider_links
+                    WHERE provider = ?
+                    ORDER BY target_type ASC, target_id ASC
+                    """,
+                    (prov,),
+                )
+            rows = await cur.fetchall()
+            return [self._row_to_provider_link(r) for r in rows]
+
+    async def delete_target_provider_link(self, target_type: str, target_id: str, provider: str) -> bool:
+        ttype = str(target_type).strip().lower()
+        tid = str(target_id).strip()
+        prov = str(provider).strip().lower()
+        deleted = 0
+
+        async def _op(db):
+            nonlocal deleted
+            cur = await db.execute(
+                "DELETE FROM target_provider_links WHERE target_type = ? AND target_id = ? AND provider = ?",
+                (ttype, tid, prov),
+            )
+            deleted = int(cur.rowcount or 0)
+
+        await self._execute_write_with_retry(_op, "delete_target_provider_link")
+        return deleted > 0
+
+    async def delete_book_provider_mappings_for_series(self, series_id: str, provider: str = "bookwalker") -> int:
+        prov = str(provider).strip().lower()
+        deleted = 0
+
+        async def _op(db):
+            nonlocal deleted
+            cur = await db.execute(
+                """
+                DELETE FROM book_provider_mappings
+                WHERE provider = ?
+                  AND book_id IN (SELECT id FROM books WHERE series_id = ?)
+                """,
+                (prov, str(series_id)),
+            )
+            deleted = int(cur.rowcount or 0)
+
+        await self._execute_write_with_retry(_op, "delete_book_provider_mappings_for_series")
+        return deleted
+
+    async def delete_missing_books_for_series(self, series_id: str, provider: str = "bookwalker") -> int:
+        prov = str(provider).strip().lower()
+        deleted = 0
+
+        async def _op(db):
+            nonlocal deleted
+            cur = await db.execute(
+                "DELETE FROM missing_series_books WHERE series_id = ? AND provider = ?",
+                (str(series_id), prov),
+            )
+            deleted = int(cur.rowcount or 0)
+
+        await self._execute_write_with_retry(_op, "delete_missing_books_for_series")
+        return deleted
+
+    async def get_book_provider_mappings_batch(self, book_ids: List[int]) -> Dict[int, List[Dict[str, Any]]]:
+        out: Dict[int, List[Dict[str, Any]]] = {}
+        if not book_ids:
+            return out
+        unique_ids = list(dict.fromkeys(int(b) for b in book_ids))
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            for i in range(0, len(unique_ids), 500):
+                chunk = unique_ids[i : i + 500]
+                ph = ",".join("?" for _ in chunk)
+                cur = await db.execute(
+                    f"SELECT book_id, provider, url, updated_at FROM book_provider_mappings WHERE book_id IN ({ph}) ORDER BY provider ASC",
+                    chunk,
+                )
+                for r in await cur.fetchall():
+                    out.setdefault(int(r["book_id"]), []).append(dict(r))
+        return out
 
     async def get_mapping_queue_counts(self) -> Dict[str, int]:
         counts = {
@@ -4998,6 +5311,16 @@ class Database:
         async with self.get_db() as db:
             db.row_factory = aiosqlite.Row
             cur = await db.execute("SELECT * FROM metadata_mapping_queue WHERE id = ?", (queue_id,))
+            row = await cur.fetchone()
+            return self._row_to_mapping_item(row) if row else None
+
+    async def get_mapping_queue_item_by_target(self, target_type: str, target_id: str) -> Optional[Dict[str, Any]]:
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM metadata_mapping_queue WHERE target_type = ? AND target_id = ?",
+                (str(target_type).strip().lower(), str(target_id).strip()),
+            )
             row = await cur.fetchone()
             return self._row_to_mapping_item(row) if row else None
 
@@ -5186,7 +5509,12 @@ class Database:
                 clauses.append("s.name LIKE ?")
                 params.append(f"%{search.strip()}%")
             if unmapped_only:
-                clauses.append("(mq.status IS NULL OR mq.status NOT IN ('pending_review', 'applied'))")
+                clauses.append(
+                    "("
+                    "(mq.status IS NULL OR mq.status NOT IN ('pending_review', 'applied')) "
+                    "AND NOT EXISTS (SELECT 1 FROM target_provider_links tpl WHERE tpl.target_type = 'series' AND tpl.target_id = s.id)"
+                    ")"
+                )
             if missing_only:
                 clauses.append(
                     "("
@@ -5262,7 +5590,8 @@ class Database:
                 clauses.append(
                     "("
                     "(mq.status IS NULL OR mq.status NOT IN ('pending_review', 'applied')) "
-                    "AND COALESCE(NULLIF(TRIM(bpm.url), ''), '') = ''"
+                    "AND COALESCE(NULLIF(TRIM(bpm.url), ''), '') = '' "
+                    "AND NOT EXISTS (SELECT 1 FROM target_provider_links tpl WHERE tpl.target_type = 'book' AND tpl.target_id = CAST(b.id AS TEXT))"
                     ")"
                 )
             if missing_only:
@@ -5330,6 +5659,13 @@ class Database:
             d_cur = await db.execute(data_q, params + [limit, offset])
             rows = await d_cur.fetchall()
 
+        target_ids_page = [str(r["target_id"]) for r in rows]
+        links_map = await self.get_target_provider_links_batch(
+            "series" if is_series else "book",
+            target_ids_page,
+            include_metadata=False,
+        )
+
         results: List[Dict[str, Any]] = []
         for r in rows:
             raw = parse_raw_json(r["raw_json"])
@@ -5338,6 +5674,7 @@ class Database:
             genres = extract_genres(raw)
             summary = extract_summary(raw)
 
+            tid_str = str(r["target_id"])
             queue_id = r["queue_id"]
             queue_status = r["queue_status"]
             selected_provider = r["selected_provider"]
@@ -5345,6 +5682,19 @@ class Database:
             confidence = r["confidence"]
             error_message = r["error_message"]
             mapped_via_series = False
+
+            linked_providers: List[Dict[str, Any]] = [
+                {
+                    "provider": lnk["provider"],
+                    "url": lnk["url"],
+                    "external_id": lnk.get("external_id"),
+                    "confidence": float(lnk.get("confidence") or 1.0),
+                    "match_source": lnk.get("match_source") or "manual",
+                    "updated_at": lnk.get("updated_at"),
+                }
+                for lnk in links_map.get(tid_str, [])
+            ]
+            linked_prov_set = {lp["provider"] for lp in linked_providers}
 
             if not is_series:
                 direct_wins = (
@@ -5355,6 +5705,19 @@ class Database:
                     )
                 )
                 bpm_url = str(r["bpm_url"] or "").strip()
+                bpm_prov = str(r["bpm_provider"] or "bookwalker").strip().lower()
+                if bpm_url and bpm_prov not in linked_prov_set:
+                    linked_providers.append(
+                        {
+                            "provider": bpm_prov,
+                            "url": bpm_url,
+                            "external_id": None,
+                            "confidence": 1.0,
+                            "match_source": "bookwalker_series",
+                            "updated_at": None,
+                        }
+                    )
+                    linked_prov_set.add(bpm_prov)
                 if not direct_wins and bpm_url:
                     queue_id = r["series_queue_id"]
                     queue_status = r["series_queue_status"] or "applied"
@@ -5364,9 +5727,15 @@ class Database:
                     error_message = None
                     mapped_via_series = True
 
+            if not selected_provider and linked_providers:
+                selected_provider = linked_providers[0]["provider"]
+                selected_url = linked_providers[0]["url"]
+                if not queue_status:
+                    queue_status = "applied"
+
             results.append({
                 "target_type": "series" if is_series else "book",
-                "target_id": str(r["target_id"]),
+                "target_id": tid_str,
                 "library_id": int(r["library_id"] or 1),
                 "library_name": r["library_name"] or "",
                 "title": r["title"] or "",
@@ -5387,6 +5756,7 @@ class Database:
                 "confidence": confidence,
                 "error_message": error_message,
                 "mapped_via_series": mapped_via_series,
+                "linked_providers": linked_providers,
             })
         return results, total
 
@@ -5958,13 +6328,37 @@ class Database:
             db.row_factory = aiosqlite.Row
             cur = await db.execute(
                 """
-                SELECT target_id, library_id, target_name, selected_url, status
-                FROM metadata_mapping_queue
-                WHERE target_type = 'series'
-                  AND selected_provider = 'bookwalker'
-                  AND status IN ('applied', 'pending_review')
-                  AND LOWER(COALESCE(selected_url, '')) LIKE '%/series/%'
-                  AND EXISTS (SELECT 1 FROM books b WHERE b.series_id = target_id AND b.deleted = 0)
+                SELECT target_id, library_id, target_name, selected_url, status FROM (
+                    SELECT
+                        tpl.target_id AS target_id,
+                        tpl.library_id AS library_id,
+                        COALESCE(s.name, tpl.target_id) AS target_name,
+                        tpl.url AS selected_url,
+                        'applied' AS status
+                    FROM target_provider_links tpl
+                    LEFT JOIN series s ON s.id = tpl.target_id
+                    WHERE tpl.target_type = 'series'
+                      AND tpl.provider = 'bookwalker'
+                      AND LOWER(COALESCE(tpl.url, '')) LIKE '%/series/%'
+                      AND EXISTS (SELECT 1 FROM books b WHERE b.series_id = tpl.target_id AND b.deleted = 0)
+                    UNION
+                    SELECT
+                        q.target_id AS target_id,
+                        q.library_id AS library_id,
+                        q.target_name AS target_name,
+                        q.selected_url AS selected_url,
+                        q.status AS status
+                    FROM metadata_mapping_queue q
+                    WHERE q.target_type = 'series'
+                      AND q.selected_provider = 'bookwalker'
+                      AND q.status IN ('applied', 'pending_review')
+                      AND LOWER(COALESCE(q.selected_url, '')) LIKE '%/series/%'
+                      AND EXISTS (SELECT 1 FROM books b WHERE b.series_id = q.target_id AND b.deleted = 0)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM target_provider_links tpl2
+                          WHERE tpl2.target_type = 'series' AND tpl2.target_id = q.target_id AND tpl2.provider = 'bookwalker'
+                      )
+                )
                 ORDER BY target_name COLLATE NOCASE ASC
                 """
             )
@@ -5986,18 +6380,40 @@ class Database:
                 rows = await (
                     await db.execute(
                         f"""
-                        SELECT target_id, library_id, target_name, selected_url, proposed_metadata_json
-                        FROM metadata_mapping_queue
-                        WHERE target_type = 'series'
-                          AND selected_provider = 'bookwalker'
-                          AND status = 'applied'
-                          AND LOWER(COALESCE(selected_url, '')) LIKE '%/series/%'
-                          AND target_id IN ({ph})
+                        SELECT
+                            q.target_id, q.library_id, q.target_name, q.selected_url, q.proposed_metadata_json
+                        FROM metadata_mapping_queue q
+                        WHERE q.target_type = 'series'
+                          AND q.selected_provider = 'bookwalker'
+                          AND q.status = 'applied'
+                          AND LOWER(COALESCE(q.selected_url, '')) LIKE '%/series/%'
+                          AND q.target_id IN ({ph})
                         """,
                         chunk,
                     )
                 ).fetchall()
                 for r in rows:
+                    out[str(r["target_id"])] = dict(r)
+                tpl_rows = await (
+                    await db.execute(
+                        f"""
+                        SELECT
+                            tpl.target_id,
+                            tpl.library_id,
+                            COALESCE(s.name, tpl.target_id) AS target_name,
+                            tpl.url AS selected_url,
+                            tpl.proposed_metadata_json
+                        FROM target_provider_links tpl
+                        LEFT JOIN series s ON s.id = tpl.target_id
+                        WHERE tpl.target_type = 'series'
+                          AND tpl.provider = 'bookwalker'
+                          AND LOWER(COALESCE(tpl.url, '')) LIKE '%/series/%'
+                          AND tpl.target_id IN ({ph})
+                        """,
+                        chunk,
+                    )
+                ).fetchall()
+                for r in tpl_rows:
                     out[str(r["target_id"])] = dict(r)
         return out
 
@@ -6326,9 +6742,21 @@ class Database:
                     """
                 )
             ).fetchall()
+            l_rows = await (
+                await db.execute(
+                    """
+                    SELECT
+                        target_type, target_id, provider, library_id, external_id,
+                        url, proposed_metadata_json, confidence, match_source
+                    FROM target_provider_links
+                    ORDER BY target_type ASC, target_id ASC, provider ASC
+                    """
+                )
+            ).fetchall()
             return {
                 "mapping_queue": [dict(r) for r in q_rows],
                 "book_provider_mappings": [dict(r) for r in m_rows],
+                "target_provider_links": [dict(r) for r in l_rows],
             }
 
     async def import_mapping_backup(
@@ -6336,15 +6764,18 @@ class Database:
         queue_items: List[Dict[str, Any]],
         book_mappings: List[Dict[str, Any]],
         mode: str = "merge",
+        target_links: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, int]:
         imported_q = 0
         imported_m = 0
+        imported_l = 0
 
         async def _op(db):
-            nonlocal imported_q, imported_m
+            nonlocal imported_q, imported_m, imported_l
             if mode == "replace":
                 await db.execute("DELETE FROM metadata_mapping_queue")
                 await db.execute("DELETE FROM book_provider_mappings")
+                await db.execute("DELETE FROM target_provider_links")
 
             for it in queue_items:
                 if not isinstance(it, dict):
@@ -6428,5 +6859,70 @@ class Database:
                 )
                 imported_m += 1
 
+            for lnk in (target_links or []):
+                if not isinstance(lnk, dict):
+                    continue
+                ttype = str(lnk.get("target_type") or "").strip().lower()
+                tid = str(lnk.get("target_id") or "").strip()
+                prov = str(lnk.get("provider") or "").strip().lower()
+                url = str(lnk.get("url") or "").strip()
+                if ttype not in ("series", "book") or not tid or not prov or not url:
+                    continue
+                meta_val = lnk.get("proposed_metadata_json")
+                if meta_val is None and isinstance(lnk.get("proposed_metadata"), dict):
+                    meta_val = json.dumps(lnk["proposed_metadata"])
+                await db.execute(
+                    """
+                    INSERT INTO target_provider_links (
+                        target_type, target_id, provider, library_id, external_id,
+                        url, proposed_metadata_json, confidence, match_source
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(target_type, target_id, provider) DO UPDATE SET
+                        library_id = excluded.library_id,
+                        external_id = COALESCE(excluded.external_id, target_provider_links.external_id),
+                        url = excluded.url,
+                        proposed_metadata_json = COALESCE(excluded.proposed_metadata_json, target_provider_links.proposed_metadata_json),
+                        confidence = excluded.confidence,
+                        match_source = excluded.match_source,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (
+                        ttype,
+                        tid,
+                        prov,
+                        int(lnk.get("library_id") or 1),
+                        lnk.get("external_id"),
+                        url,
+                        meta_val,
+                        float(lnk.get("confidence") if lnk.get("confidence") is not None else 1.0),
+                        str(lnk.get("match_source") or "manual"),
+                    ),
+                )
+                imported_l += 1
+
+            # Backfill links for imported applied queue rows when backup predates target_provider_links
+            if target_links is None:
+                await db.execute(
+                    """
+                    INSERT OR IGNORE INTO target_provider_links (
+                        target_type, target_id, provider, library_id, external_id,
+                        url, proposed_metadata_json, confidence, match_source
+                    )
+                    SELECT
+                        target_type, target_id, LOWER(TRIM(selected_provider)), COALESCE(library_id, 1),
+                        selected_external_id, TRIM(selected_url), proposed_metadata_json,
+                        COALESCE(confidence, 1.0), 'backup_queue'
+                    FROM metadata_mapping_queue
+                    WHERE status = 'applied'
+                      AND selected_provider IS NOT NULL AND TRIM(selected_provider) != ''
+                      AND selected_url IS NOT NULL AND TRIM(selected_url) != ''
+                    """
+                )
+
         await self._execute_write_with_retry(_op, "import_mapping_backup")
-        return {"mapping_queue": imported_q, "book_provider_mappings": imported_m}
+        return {
+            "mapping_queue": imported_q,
+            "book_provider_mappings": imported_m,
+            "target_provider_links": imported_l,
+        }

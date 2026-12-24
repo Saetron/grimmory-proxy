@@ -52,6 +52,11 @@ def clean_search_title(raw_title: str) -> str:
     return _WHITESPACE_RE.sub(" ", cur).strip() or str(raw_title).strip()
 
 
+_FORMAT_TAG_RE = re.compile(
+    r"(?i)\s*(?:\((?:light novel|novel|manga|comic|digital|ebook)\)|\[(?:light novel|novel|manga|comic|digital|ebook)\])\s*$"
+)
+
+
 def extract_volume_number(raw_title: str, fallback_number: Optional[float] = None) -> Optional[float]:
     """Extracts a volume number from title text, falling back to DB `number` when sensible."""
     text = str(raw_title or "")
@@ -61,7 +66,8 @@ def extract_volume_number(raw_title: str, fallback_number: Optional[float] = Non
             return float(matches[-1])
         except ValueError:
             pass
-    m_trail = _TRAILING_NUM_RE.search(text)
+    stripped = _FORMAT_TAG_RE.sub("", text).strip()
+    m_trail = _TRAILING_NUM_RE.search(stripped)
     if m_trail:
         try:
             return float(m_trail.group(1))

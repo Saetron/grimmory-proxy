@@ -82,6 +82,7 @@ class ManualMatchRequest(BaseModel):
 
 class MappingPreferencesRequest(BaseModel):
     mapping_auto_apply_manual_url: Optional[bool] = None
+    mapping_auto_apply_bookwalker_mangabaka_url: Optional[bool] = None
     mapping_writeback_enabled: Optional[bool] = None
     mapping_apply_rules: Optional[bool] = None
     mapping_field_modes: Optional[Dict[str, str]] = None
@@ -89,6 +90,21 @@ class MappingPreferencesRequest(BaseModel):
     mapping_provider_field_modes: Optional[Dict[str, Dict[str, str]]] = None
     mangabaka_update_interval_hours: Optional[int] = None
     bookwalker_update_interval_hours: Optional[int] = None
+
+
+class UnlinkProviderRequest(BaseModel):
+    target_type: Literal["series", "book"]
+    target_id: str
+    provider: str
+
+
+class ReapplyTargetLinksRequest(BaseModel):
+    target_type: Literal["series", "book"]
+    target_id: str
+    merge_mode: Literal["fill_missing", "merge", "overwrite"] = "fill_missing"
+    field_modes: Optional[Dict[str, str]] = None
+    apply_rules: bool = True
+    writeback: bool = True
 
 
 class DismissMissingBookRequest(BaseModel):
@@ -208,6 +224,8 @@ def get_admin_mapping_router(
         updates: Dict[str, Any] = {}
         if body.mapping_auto_apply_manual_url is not None:
             updates["mapping_auto_apply_manual_url"] = body.mapping_auto_apply_manual_url
+        if body.mapping_auto_apply_bookwalker_mangabaka_url is not None:
+            updates["mapping_auto_apply_bookwalker_mangabaka_url"] = body.mapping_auto_apply_bookwalker_mangabaka_url
         if body.mapping_writeback_enabled is not None:
             updates["mapping_writeback_enabled"] = body.mapping_writeback_enabled
         if body.mapping_apply_rules is not None:
@@ -443,12 +461,63 @@ def get_admin_mapping_router(
     @router.post("/admin/api/mapping/queue/{queue_id}/reject")
     async def reject_mapping_item(queue_id: int, request: Request) -> Dict[str, Any]:
         await require_admin_session(request)
-        existing = await db.get_mapping_queue_item(queue_id)
-        if not existing:
+        res = await mapping_service.reject_queue_item(queue_id)
+        if res is None:
             raise HTTPException(status_code=404, detail="Mapping queue item not found")
-        item = await db.update_mapping_queue_item(queue_id, {"status": "rejected", "error_message": None})
         counts = await db.get_mapping_queue_counts()
-        return {"item": item, "counts": counts}
+        return {**res, "counts": counts}
+
+    @router.post("/admin/api/mapping/links/unlink")
+    async def unlink_provider_link(
+        request: Request,
+        body: UnlinkProviderRequest,
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        try:
+            res = await mapping_service.unlink_provider(
+                target_type=body.target_type,
+                target_id=body.target_id,
+                provider=body.provider,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        counts = await db.get_mapping_queue_counts()
+        missing_count = await db.get_missing_series_books_count()
+        return {**res, "counts": counts, "missing_count": missing_count}
+
+    @router.post("/admin/api/mapping/links/reapply")
+    async def reapply_provider_links(
+        request: Request,
+        body: ReapplyTargetLinksRequest,
+    ) -> Dict[str, Any]:
+        user = await require_admin_session(request)
+        try:
+            res = await mapping_service.reapply_target_links(
+                target_type=body.target_type,
+                target_id=body.target_id,
+                merge_mode=body.merge_mode,
+                field_modes=body.field_modes,
+                apply_rules=body.apply_rules,
+                writeback=body.writeback,
+                token=getattr(user, "token", None),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if res is None:
+            raise HTTPException(status_code=404, detail="No linked providers with cached metadata found for target")
+        return res
+
+    @router.post("/admin/api/mapping/crossmatch-bookwalker-mangabaka")
+    async def crossmatch_bookwalker_mangabaka_endpoint(request: Request) -> Dict[str, Any]:
+        user = await require_admin_session(request)
+        try:
+            res = await mapping_service.crossmatch_all_bookwalker_to_mangabaka(
+                token=getattr(user, "token", None),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        counts = await db.get_mapping_queue_counts()
+        return {**res, "counts": counts}
 
     @router.delete("/admin/api/mapping/queue/{queue_id}")
     async def delete_mapping_item(queue_id: int, request: Request) -> Dict[str, Any]:

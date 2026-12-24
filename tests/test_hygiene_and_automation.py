@@ -467,7 +467,7 @@ async def test_periodic_mappings_backup_file_save_restore_and_apis(tmp_path, mon
     db_dst = Database(db_path=str(tmp_path / "map_dst.db"))
     await db_dst.connect()
     restored_counts = await restore_mappings_file_if_empty(db_dst, mappings_file)
-    assert restored_counts == {"mapping_queue": 1, "book_provider_mappings": 1}
+    assert restored_counts == {"mapping_queue": 1, "book_provider_mappings": 1, "target_provider_links": 0}
 
     # 3. API endpoints: status, save, restore (404 when missing, merge & replace when present)
     await app_db.connect()

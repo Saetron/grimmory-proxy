@@ -88,12 +88,12 @@
           <span>Query Books on Proxy</span>
         </div>
         <p style="color: var(--color-text-muted); font-size: 0.825rem; margin-top: 0.25rem;">
-          Search books synced from Grimmory.
+          Browse series synced from Grimmory, inspect mapped provider badges, and click a series to view its books and links.
         </p>
       </div>
 
       <div style="font-size: 0.85rem; color: var(--color-text-muted);" id="search-count-label">
-        Loading catalog books...
+        Loading catalog series...
       </div>
     </div>
 
@@ -104,7 +104,7 @@
           type="text"
           id="book-search-input"
           class="form-control"
-          placeholder="Search books by title, series, or author..."
+          placeholder="Search series, book title, author, or book ID..."
           oninput="onSearchInput(this.value)"
           style="padding-left: 2.25rem; font-size: 0.9rem;"
           autofocus
@@ -117,7 +117,7 @@
 
       {% if libraries and libraries|length > 0 %}
       <div style="min-width: 180px;">
-        <select id="book-library-filter" class="form-control" onchange="performBookSearch()" style="font-size: 0.85rem;">
+        <select id="book-library-filter" class="form-control" onchange="resetAndSearchSeries()" style="font-size: 0.85rem;">
           <option value="">All Libraries ({{ libraries|length }})</option>
           {% for lib in libraries %}
             <option value="{{ lib.id }}">{{ lib.name }}</option>
@@ -129,7 +129,7 @@
       <button onclick="clearSearch()" class="btn btn-ghost" style="padding: 0.5rem 0.85rem; font-size: 0.85rem;">Clear</button>
     </div>
 
-    <!-- Books Results Grid -->
+    <!-- Series Results Grid -->
     <div id="books-grid" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 1.25rem;">
       <!-- Populated dynamically by search controller -->
     </div>
@@ -140,8 +140,8 @@
         <circle cx="11" cy="11" r="8"></circle>
         <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
       </svg>
-      <div style="font-size: 0.95rem; font-weight: 600; color: var(--color-text-secondary); margin-bottom: 0.25rem;">No Books Found</div>
-      <div style="font-size: 0.825rem;">No books match your current query or selected library.</div>
+      <div style="font-size: 0.95rem; font-weight: 600; color: var(--color-text-secondary); margin-bottom: 0.25rem;">No Series Found</div>
+      <div style="font-size: 0.825rem;">No series match your current query or selected library.</div>
     </div>
 
     <!-- Pagination Controls -->
@@ -156,23 +156,90 @@
     </div>
   </div>
 </div>
+
+<!-- Series Books & Metadata Modal -->
+<div id="series-detail-modal" style="display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.7); backdrop-filter: blur(4px); z-index: 1200; align-items: center; justify-content: center; padding: 1.25rem;">
+  <div class="panel-card" style="width: 100%; max-width: 1120px; max-height: 88vh; display: flex; flex-direction: column; margin: 0; padding: 1.25rem; overflow: hidden; border: 1px solid var(--color-border);">
+    <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; padding-bottom: 0.9rem; border-bottom: 1px solid var(--color-border); flex-shrink: 0;">
+      <div style="min-width: 0;">
+        <h3 id="series-modal-title" style="margin: 0; font-size: 1.15rem; color: var(--color-text-strong);">Series</h3>
+        <div id="series-modal-meta" style="display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.4rem; font-size: 0.78rem; color: var(--color-text-muted); align-items: center;"></div>
+      </div>
+      <div style="display: flex; gap: 0.5rem; align-items: center; flex-shrink: 0;">
+        <a href="/mapping" class="btn btn-secondary btn-sm">Open Mapping</a>
+        <button type="button" id="series-modal-close" class="btn btn-ghost btn-sm">Close</button>
+      </div>
+    </div>
+
+    <div style="overflow: auto; margin-top: 0.85rem; flex: 1;">
+      <table class="data-table" style="width: 100%; border-collapse: collapse; font-size: 0.8rem;">
+        <thead>
+          <tr>
+            <th style="text-align: left; padding: 0.5rem 0.65rem; width: 30%;">Book</th>
+            <th style="text-align: left; padding: 0.5rem 0.65rem; width: 32%;">Metadata</th>
+            <th style="text-align: left; padding: 0.5rem 0.65rem; width: 20%;">Linked Services</th>
+            <th style="text-align: left; padding: 0.5rem 0.65rem; width: 18%;">Actions</th>
+          </tr>
+        </thead>
+        <tbody id="series-modal-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
 {% endblock %}
 
 {% block scripts %}
 <script src="/static/app.js?v={{ app_version }}"></script>
 <script>
-// Dashboard Book Explorer
+const PROVIDER_LABELS = {
+  mangabaka: "MangaBaka",
+  bookwalker: "BOOK☆WALKER",
+  jnovel: "J-Novel Club",
+  mangapassion: "Manga Passion",
+  openlibrary: "Open Library",
+  googlebooks: "Google Books",
+  koakuma: "Koakuma",
+};
+
+function safeHttpUrl(raw) {
+  if (!raw) return "";
+  try {
+    const u = new URL(String(raw), window.location.origin);
+    return (u.protocol === "http:" || u.protocol === "https:") ? u.href : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+function renderProviderBadgeHtml(entry, showScope) {
+  const prov = String(entry.provider || "").toLowerCase();
+  const label = escapeHtml(PROVIDER_LABELS[prov] || prov);
+  const scopeTag = (showScope && entry.scope === "series") ? " (series)" : "";
+  const href = safeHttpUrl(entry.url);
+  const style = "display:inline-flex;align-items:center;gap:0.2rem;font-size:0.68rem;font-weight:600;padding:0.12rem 0.45rem;border-radius:999px;background:var(--color-success-bg);color:var(--color-success);text-decoration:none;border:1px solid rgba(34,197,94,0.25);";
+  if (href) {
+    return `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" style="${style}" onclick="event.stopPropagation()">${label}${scopeTag}</a>`;
+  }
+  return `<span style="${style}">${label}${scopeTag}</span>`;
+}
+
+// Dashboard Series Explorer
 let searchOffset = 0;
 const searchLimit = 24;
 let searchDebounceTimer = null;
 let currentSearchTotal = 0;
 
-function onSearchInput(val) {
+function onSearchInput() {
   clearTimeout(searchDebounceTimer);
   searchDebounceTimer = setTimeout(() => {
     searchOffset = 0;
     performBookSearch();
   }, 250);
+}
+
+function resetAndSearchSeries() {
+  searchOffset = 0;
+  performBookSearch();
 }
 
 function clearSearch() {
@@ -205,7 +272,7 @@ async function performBookSearch() {
   const emptyEl = document.getElementById("books-empty");
   const countLabel = document.getElementById("search-count-label");
 
-  let url = `/admin/api/books/search?limit=${searchLimit}&offset=${searchOffset}`;
+  let url = `/admin/api/series/search?limit=${searchLimit}&offset=${searchOffset}`;
   if (query) url += `&query=${encodeURIComponent(query)}`;
   if (libId) url += `&library_id=${encodeURIComponent(libId)}`;
 
@@ -216,10 +283,9 @@ async function performBookSearch() {
     currentSearchTotal = data.total || 0;
 
     if (countLabel) {
-      countLabel.innerText = `Found ${Number(currentSearchTotal).toLocaleString()} book${currentSearchTotal !== 1 ? 's' : ''}`;
+      countLabel.innerText = `Found ${Number(currentSearchTotal).toLocaleString()} series`;
     }
 
-    // Pagination buttons
     const prevBtn = document.getElementById("btn-prev-page");
     const nextBtn = document.getElementById("btn-next-page");
     const pageLabel = document.getElementById("pagination-page-label");
@@ -230,7 +296,8 @@ async function performBookSearch() {
     if (nextBtn) nextBtn.disabled = searchOffset + searchLimit >= currentSearchTotal;
     if (pageLabel) pageLabel.innerText = `Page ${currentPage} of ${totalPages}`;
 
-    if (!data.books || data.books.length === 0) {
+    const items = data.series || [];
+    if (!items.length) {
       if (grid) grid.innerHTML = "";
       if (emptyEl) emptyEl.style.display = "block";
       return;
@@ -238,28 +305,32 @@ async function performBookSearch() {
 
     if (emptyEl) emptyEl.style.display = "none";
     if (grid) {
-      grid.innerHTML = data.books.map(b => {
-        const title = escapeHtml(b.name || "Untitled");
-        const series = escapeHtml(b.series_name || "Standalone");
-        const num = b.number !== undefined && b.number !== null ? `#${b.number}` : "";
-        const pages = b.page_count > 0 ? `${b.page_count} pages` : 'No pages';
-        const pageBadgeColor = b.page_count > 0 ? 'var(--color-success)' : 'var(--color-danger)';
-        const pageBadgeBg = b.page_count > 0 ? 'var(--color-success-bg)' : 'var(--color-danger-bg)';
-        const bookType = escapeHtml(b.book_type || "EPUB");
-
+      grid.innerHTML = items.map(s => {
+        const sid = encodeURIComponent(s.id);
+        const title = escapeHtml(s.name || "Untitled");
+        const libName = escapeHtml(s.library_name || "");
+        const authors = (s.authors || []).map(a => escapeHtml(a)).join(", ");
+        const types = (s.book_types || []).slice(0, 2).map(t => escapeHtml(t)).join(" / ") || "BOOK";
+        const mapped = s.mapped_providers || [];
+        const badgesHtml = mapped.length
+          ? mapped.map(m => renderProviderBadgeHtml(m, false)).join("")
+          : `<span style="font-size:0.68rem;padding:0.12rem 0.45rem;border-radius:999px;background:rgba(255,255,255,0.06);color:var(--color-text-muted);">Unmapped</span>`;
 
         return `
-          <div class="panel-card" style="padding: 0.85rem; margin-bottom: 0; display: flex; flex-direction: column; background: var(--color-card-inner); border: 1px solid var(--color-border); border-radius: var(--radius-md); transition: transform 0.15s ease, border-color 0.15s ease;">
+          <div class="panel-card series-explorer-card" data-series-id="${escapeHtml(s.id)}" role="button" tabindex="0" style="cursor:pointer; padding: 0.85rem; margin-bottom: 0; display: flex; flex-direction: column; background: var(--color-card-inner); border: 1px solid var(--color-border); border-radius: var(--radius-md); transition: transform 0.15s ease, border-color 0.15s ease;">
             <div style="position: relative; width: 100%; aspect-ratio: 2/3; background: #121215; border-radius: var(--radius-sm); overflow: hidden; margin-bottom: 0.75rem; border: 1px solid rgba(255,255,255,0.05);">
               <img
-                src="/api/v1/books/${b.id}/thumbnail"
+                src="/api/v1/series/${sid}/thumbnail"
                 alt="${title}"
                 loading="lazy"
                 style="width: 100%; height: 100%; object-fit: cover;"
                 onerror="this.style.opacity='0.25'; this.onerror=null;"
               />
+              <span style="position: absolute; top: 6px; left: 6px; background: rgba(0,0,0,0.75); backdrop-filter: blur(4px); color: #fff; font-size: 0.65rem; font-weight: 700; padding: 0.15rem 0.4rem; border-radius: 4px;">
+                ${Number(s.books_count || 0)} vol${s.books_count === 1 ? '' : 's'}
+              </span>
               <span style="position: absolute; top: 6px; right: 6px; background: rgba(0,0,0,0.75); backdrop-filter: blur(4px); color: #fff; font-size: 0.65rem; font-weight: 700; padding: 0.15rem 0.4rem; border-radius: 4px; text-transform: uppercase;">
-                ${bookType}
+                ${types}
               </span>
             </div>
 
@@ -268,37 +339,139 @@ async function performBookSearch() {
                 ${title}
               </div>
 
-              <div style="font-size: 0.75rem; color: var(--color-primary); font-weight: 500; margin-bottom: 0.5rem; text-overflow: ellipsis; white-space: nowrap; overflow: hidden;" title="${series} ${num}">
-                ${series} ${num}
+              <div style="font-size: 0.74rem; color: var(--color-text-muted); margin-bottom: 0.45rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+                ${libName}${s.language ? ` • ${escapeHtml(s.language)}` : ''}${authors ? ` • ${authors}` : ''}
               </div>
 
-              <div style="display: flex; justify-content: space-between; align-items: center; margin-top: auto; padding-top: 0.5rem; border-top: 1px solid rgba(255,255,255,0.05);">
-                <span id="book-pages-${b.id}" style="font-size: 0.72rem; color: ${pageBadgeColor}; background: ${pageBadgeBg}; padding: 0.1rem 0.4rem; border-radius: 4px; font-weight: 600;">
-                  ${pages}
-                </span>
-              </div>
-
-              <div style="display: flex; gap: 0.35rem; margin-top: 0.65rem; flex-wrap: wrap;">
-                <button type="button" onclick="calculateSingleBookPages(${b.id}, this)" class="btn btn-ghost btn-sm" style="flex: 1; min-width: 60px; justify-content: center; padding: 0.25rem 0.3rem; font-size: 0.7rem;" title="Calculate pages for this book">
-                  Calc Pages
-                </button>
-                <button type="button" onclick="syncBookProgress(${b.id}, 'pull', this)" class="btn btn-ghost btn-sm" style="flex: 1; min-width: 48px; justify-content: center; padding: 0.25rem 0.3rem; font-size: 0.7rem;" title="Pull read progress from Grimmory">
-                  Pull
-                </button>
-                <button type="button" onclick="syncBookProgress(${b.id}, 'push', this)" class="btn btn-ghost btn-sm" style="flex: 1; min-width: 48px; justify-content: center; padding: 0.25rem 0.3rem; font-size: 0.7rem;" title="Push read progress to Grimmory">
-                  Push
-                </button>
-                <a href="/api/v1/books/${b.id}" target="_blank" rel="noopener" class="btn btn-ghost btn-sm" style="justify-content: center; padding: 0.25rem 0.45rem; font-size: 0.7rem;" title="View Komga Book JSON DTO">
-                  JSON
-                </a>
+              <div style="display: flex; flex-wrap: wrap; gap: 0.3rem; margin-top: auto; padding-top: 0.5rem; border-top: 1px solid rgba(255,255,255,0.05);">
+                ${badgesHtml}
               </div>
             </div>
           </div>
         `;
       }).join("");
+
+      grid.querySelectorAll(".series-explorer-card").forEach(card => {
+        const sid = card.getAttribute("data-series-id");
+        card.addEventListener("click", () => openSeriesModal(sid));
+        card.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            openSeriesModal(sid);
+          }
+        });
+      });
     }
   } catch (err) {
-    console.error("Error searching books:", err);
+    console.error("Error searching series:", err);
+  }
+}
+
+function closeSeriesModal() {
+  const modal = document.getElementById("series-detail-modal");
+  if (modal) modal.style.display = "none";
+}
+
+async function openSeriesModal(seriesId) {
+  const modal = document.getElementById("series-detail-modal");
+  const titleEl = document.getElementById("series-modal-title");
+  const metaEl = document.getElementById("series-modal-meta");
+  const tbody = document.getElementById("series-modal-tbody");
+  if (!modal || !tbody) return;
+
+  modal.style.display = "flex";
+  if (titleEl) titleEl.textContent = "Loading series...";
+  if (metaEl) metaEl.innerHTML = "";
+  tbody.innerHTML = `<tr><td colspan="4" style="padding:1.5rem;text-align:center;color:var(--color-text-muted);">Loading books...</td></tr>`;
+
+  try {
+    const res = await fetch(`/admin/api/series/${encodeURIComponent(seriesId)}/books`);
+    if (!res.ok) {
+      tbody.innerHTML = `<tr><td colspan="4" style="padding:1.5rem;text-align:center;color:var(--color-danger);">Failed to load series books.</td></tr>`;
+      return;
+    }
+    const data = await res.json();
+    const s = data.series || {};
+    if (titleEl) titleEl.textContent = s.name || seriesId;
+    if (metaEl) {
+      const parts = [];
+      parts.push(`<span>${Number(s.books_count || 0)} book(s)</span>`);
+      if (s.language) parts.push(`<span class="chip-pill">${escapeHtml(s.language)}</span>`);
+      if (s.publisher) parts.push(`<span class="chip-pill">${escapeHtml(s.publisher)}</span>`);
+      const sLinks = s.mapped_providers || [];
+      if (sLinks.length) {
+        sLinks.forEach(m => parts.push(renderProviderBadgeHtml(m, false)));
+      } else {
+        parts.push(`<span style="opacity:0.7;">No series-level links</span>`);
+      }
+      metaEl.innerHTML = parts.join(" ");
+    }
+
+    const books = data.books || [];
+    if (!books.length) {
+      tbody.innerHTML = `<tr><td colspan="4" style="padding:1.5rem;text-align:center;color:var(--color-text-muted);">No active books in this series.</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = books.map(b => {
+      const bTitle = escapeHtml(b.name || "Untitled");
+      const numStr = (b.number !== null && b.number !== undefined) ? `#${b.number}` : "";
+      const pages = b.page_count > 0 ? `${b.page_count} pages` : "No pages";
+      const pageColor = b.page_count > 0 ? "var(--color-success)" : "var(--color-danger)";
+      const pageBg = b.page_count > 0 ? "var(--color-success-bg)" : "var(--color-danger-bg)";
+      const authors = (b.authors || []).map(a => escapeHtml(a)).join(", ");
+      const metaPills = [];
+      if (b.language) metaPills.push(`<span class="chip-pill">${escapeHtml(b.language)}</span>`);
+      if (b.publisher) metaPills.push(`<span class="chip-pill">${escapeHtml(b.publisher)}</span>`);
+      if (b.published_date) metaPills.push(`<span class="chip-pill">${escapeHtml(b.published_date)}</span>`);
+      if (b.isbn) metaPills.push(`<span class="chip-pill">ISBN ${escapeHtml(b.isbn)}</span>`);
+      metaPills.push(`<span class="chip-pill">${(b.genres || []).length} genres</span>`);
+      metaPills.push(`<span class="chip-pill">${(b.tags || []).length} tags</span>`);
+      if (!b.has_description) metaPills.push(`<span class="chip-pill chip-pill-danger">No desc</span>`);
+
+      const links = b.links || [];
+      const linksHtml = links.length
+        ? links.map(l => renderProviderBadgeHtml(l, true)).join(" ")
+        : `<span style="color:var(--color-text-muted);font-size:0.74rem;">Unmapped</span>`;
+
+      return `
+        <tr>
+          <td style="padding:0.6rem 0.65rem;border-top:1px solid var(--color-border);vertical-align:top;">
+            <div style="display:flex;gap:0.6rem;align-items:flex-start;">
+              <img src="/api/v1/books/${b.id}/thumbnail" alt="" loading="lazy" style="width:42px;height:60px;object-fit:cover;border-radius:4px;flex-shrink:0;background:#121215;" onerror="this.style.opacity='0.2';this.onerror=null;" />
+              <div style="min-width:0;">
+                <div style="font-weight:600;color:var(--color-text-strong);line-height:1.3;">${bTitle}</div>
+                <div style="display:flex;gap:0.35rem;flex-wrap:wrap;align-items:center;margin-top:0.25rem;">
+                  ${numStr ? `<span style="font-size:0.72rem;color:var(--color-primary);font-weight:600;">${escapeHtml(numStr)}</span>` : ""}
+                  <span style="font-size:0.68rem;font-weight:700;padding:0.08rem 0.35rem;border-radius:4px;background:rgba(255,255,255,0.08);text-transform:uppercase;">${escapeHtml(b.book_type || "EPUB")}</span>
+                  <span id="book-pages-${b.id}" style="font-size:0.7rem;color:${pageColor};background:${pageBg};padding:0.08rem 0.38rem;border-radius:4px;font-weight:600;">${pages}</span>
+                </div>
+              </div>
+            </div>
+          </td>
+          <td style="padding:0.6rem 0.65rem;border-top:1px solid var(--color-border);vertical-align:top;">
+            <div style="font-size:0.76rem;margin-bottom:0.3rem;color:${authors ? 'var(--color-text-secondary)' : 'var(--color-text-muted)'};">
+              ${authors ? `Authors: ${authors}` : "No authors"}
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:0.25rem;">${metaPills.join("")}</div>
+          </td>
+          <td style="padding:0.6rem 0.65rem;border-top:1px solid var(--color-border);vertical-align:top;">
+            <div style="display:flex;flex-wrap:wrap;gap:0.3rem;">${linksHtml}</div>
+          </td>
+          <td style="padding:0.6rem 0.65rem;border-top:1px solid var(--color-border);vertical-align:top;">
+            <div style="display:flex;gap:0.3rem;flex-wrap:wrap;">
+              <button type="button" onclick="calculateSingleBookPages(${b.id}, this)" class="btn btn-ghost btn-sm" style="padding:0.2rem 0.45rem;font-size:0.7rem;">Calc Pages</button>
+              <button type="button" onclick="syncBookProgress(${b.id}, 'pull', this)" class="btn btn-ghost btn-sm" style="padding:0.2rem 0.45rem;font-size:0.7rem;">Pull</button>
+              <button type="button" onclick="syncBookProgress(${b.id}, 'push', this)" class="btn btn-ghost btn-sm" style="padding:0.2rem 0.45rem;font-size:0.7rem;">Push</button>
+              <a href="/api/v1/books/${b.id}" target="_blank" rel="noopener" class="btn btn-ghost btn-sm" style="padding:0.2rem 0.45rem;font-size:0.7rem;">JSON</a>
+            </div>
+          </td>
+        </tr>
+      `;
+    }).join("");
+  } catch (err) {
+    console.error("Error loading series books:", err);
+    tbody.innerHTML = `<tr><td colspan="4" style="padding:1.5rem;text-align:center;color:var(--color-danger);">Error loading series details.</td></tr>`;
   }
 }
 
@@ -316,9 +489,9 @@ async function calculateSingleBookPages(bookId, btn) {
     const pageBadge = document.getElementById(`book-pages-${bookId}`);
     if (pageBadge && data.page_count !== undefined) {
       const pCount = data.page_count;
-      pageBadge.innerText = pCount > 0 ? `${pCount} pages` : 'No pages';
-      pageBadge.style.color = pCount > 0 ? 'var(--color-success)' : 'var(--color-danger)';
-      pageBadge.style.backgroundColor = pCount > 0 ? 'var(--color-success-bg)' : 'var(--color-danger-bg)';
+      pageBadge.innerText = pCount > 0 ? `${pCount} pages` : "No pages";
+      pageBadge.style.color = pCount > 0 ? "var(--color-success)" : "var(--color-danger)";
+      pageBadge.style.backgroundColor = pCount > 0 ? "var(--color-success-bg)" : "var(--color-danger-bg)";
     }
     alert(data.message || `Successfully calculated pages (${data.page_count} pages)`);
   } catch (err) {
@@ -351,6 +524,14 @@ async function syncBookProgress(bookId, action, btn) {
 
 document.addEventListener("DOMContentLoaded", () => {
   performBookSearch();
+  const modal = document.getElementById("series-detail-modal");
+  document.getElementById("series-modal-close")?.addEventListener("click", closeSeriesModal);
+  modal?.addEventListener("click", (ev) => {
+    if (ev.target === modal) closeSeriesModal();
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") closeSeriesModal();
+  });
 });
 </script>
 {% endblock %}

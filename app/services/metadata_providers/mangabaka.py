@@ -572,3 +572,118 @@ class MangaBakaProvider(BaseMetadataProvider):
             return urls
 
         return await asyncio.to_thread(_query)
+
+    @staticmethod
+    def _extract_bookwalker_series_code(bw_url: str) -> Optional[str]:
+        raw = str(bw_url or "").strip()
+        if not raw:
+            return None
+        parsed = urlparse(raw)
+        host = (parsed.hostname or "").lower()
+        if host not in ("bookwalker.com", "www.bookwalker.com", "global.bookwalker.jp"):
+            return None
+        m = re.match(r"^/series/([A-Za-z0-9]+)(?:/|$)", parsed.path or "")
+        return m.group(1) if m else None
+
+    @staticmethod
+    def _authors_overlap(local_authors: Optional[List[str]], cand_authors: Optional[List[str]]) -> bool:
+        if not local_authors or not cand_authors:
+            return True
+
+        def _norm_tokens(names: List[str]) -> set[str]:
+            toks: set[str] = set()
+            for n in names:
+                for t in re.split(r"[^\w]+", str(n or "").lower()):
+                    if len(t) >= 2:
+                        toks.add(t)
+            return toks
+
+        l_toks = _norm_tokens(local_authors)
+        c_toks = _norm_tokens(cand_authors)
+        if not l_toks or not c_toks:
+            return True
+        return bool(l_toks & c_toks)
+
+    def _find_by_bookwalker_url_sync(
+        self,
+        bw_url: str,
+        fallback_title: Optional[str] = None,
+        fallback_authors: Optional[List[str]] = None,
+        min_fallback_confidence: float = 0.85,
+    ) -> Optional[Tuple[MetadataCandidate, str]]:
+        if not self.is_available():
+            return None
+
+        code = self._extract_bookwalker_series_code(bw_url)
+        conn = self._connect_ro()
+        try:
+            if code:
+                code_variants = list(dict.fromkeys([code, code.upper(), code.lower()]))
+                exact_urls: List[str] = []
+                like_patterns: List[str] = []
+                for c in code_variants:
+                    for base in ("https://bookwalker.com/series/", "https://global.bookwalker.jp/series/"):
+                        exact_urls.append(f"{base}{c}")
+                        exact_urls.append(f"{base}{c}/")
+                        like_patterns.append(f"{base}{c}/%")
+
+                ph = ",".join("?" for _ in exact_urls)
+                row = conn.execute(
+                    f"SELECT series_id FROM series_links WHERE url IN ({ph}) LIMIT 1",
+                    tuple(exact_urls),
+                ).fetchone()
+                if not row:
+                    like_where = " OR ".join("url LIKE ?" for _ in like_patterns)
+                    row = conn.execute(
+                        f"SELECT series_id FROM series_links WHERE {like_where} LIMIT 1",
+                        tuple(like_patterns),
+                    ).fetchone()
+                if row and row["series_id"] is not None:
+                    resolved_id = int(row["series_id"])
+                    try:
+                        merged = conn.execute(
+                            "SELECT merged_with FROM series_merged WHERE id = ?",
+                            (resolved_id,),
+                        ).fetchone()
+                        if merged and merged["merged_with"]:
+                            resolved_id = int(merged["merged_with"])
+                    except sqlite3.Error:
+                        pass
+                    cand = self._load_series_candidate_sync(conn, resolved_id, query_for_score=None)
+                    if cand is not None:
+                        cand.confidence = 1.0
+                        cand.extra = dict(cand.extra or {})
+                        cand.extra["crossmatch_source"] = "url_match"
+                        cand.extra["matched_bookwalker_url"] = str(bw_url).strip()
+                        return cand, "auto_url"
+        finally:
+            conn.close()
+
+        if fallback_title and str(fallback_title).strip():
+            cands = self._search_sync(str(fallback_title).strip(), limit=5)
+            for cand in cands:
+                if cand.confidence < min_fallback_confidence:
+                    continue
+                if cand.confidence < 0.96 and not self._authors_overlap(fallback_authors, cand.authors):
+                    continue
+                cand.extra = dict(cand.extra or {})
+                cand.extra["crossmatch_source"] = "title_fallback"
+                cand.extra["matched_bookwalker_url"] = str(bw_url).strip()
+                return cand, "auto_title_fallback"
+        return None
+
+    async def find_by_bookwalker_url(
+        self,
+        bw_url: str,
+        fallback_title: Optional[str] = None,
+        fallback_authors: Optional[List[str]] = None,
+        min_fallback_confidence: float = 0.85,
+    ) -> Optional[Tuple[MetadataCandidate, str]]:
+        """Finds a MangaBaka series by BOOK☆WALKER series URL, with optional title+author fallback."""
+        return await asyncio.to_thread(
+            self._find_by_bookwalker_url_sync,
+            bw_url,
+            fallback_title,
+            fallback_authors,
+            min_fallback_confidence,
+        )

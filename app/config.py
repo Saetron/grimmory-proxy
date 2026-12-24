@@ -68,6 +68,7 @@ CONFIG_FIELDS: List[str] = [
     "mapping_library_providers",
     "mapping_provider_field_modes",
     "mapping_auto_apply_manual_url",
+    "mapping_auto_apply_bookwalker_mangabaka_url",
     "mapping_writeback_enabled",
     "mapping_apply_rules",
     "mapping_field_modes",
@@ -407,6 +408,10 @@ class Settings(BaseSettings):
     mapping_auto_apply_manual_url: bool = Field(
         default=True,
         description="Automatically apply pulled metadata (using default field policies) when manually dropping or pasting a non-series provider URL",
+    )
+    mapping_auto_apply_bookwalker_mangabaka_url: bool = Field(
+        default=False,
+        description="Automatically apply exact BOOK☆WALKER → MangaBaka URL cross-matches instead of queueing them in Ready for Review",
     )
     mapping_writeback_enabled: bool = Field(
         default=True,

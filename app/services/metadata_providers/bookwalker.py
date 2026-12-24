@@ -979,20 +979,22 @@ class BookWalkerProvider(BaseMetadataProvider):
         kind = "chapter" if int(product_row["level"] or 2) == 3 else "volume"
         code = str(product_row["content_id"] or "").removeprefix("CNT_")
         label = str(product_row["display_title"] or product_row["title"] or code).strip()
+        # Keep `number` strictly parsed from the title/label so unnumbered side stories
+        # or extras do not inherit a positional `display_order` that collides with real volumes.
         num = _extract_entry_number(label)
-        if num is None and product_row["display_order"] is not None:
+        display_order: Optional[int] = None
+        if product_row["display_order"] is not None:
             try:
-                disp = float(product_row["display_order"])
-                if disp > 0:
-                    num = disp
+                display_order = int(product_row["display_order"])
             except (TypeError, ValueError):
-                pass
+                display_order = None
         entry: Dict[str, Any] = {
             "external_id": code,
             "kind": kind,
             "url": _build_bw_url(kind, code, label),
             "label": label,
             "number": num,
+            "display_order": display_order,
             "published_date": str(product_row["on_sale_at"] or "")[:10],
         }
         if conn is not None:
@@ -1144,7 +1146,7 @@ class BookWalkerProvider(BaseMetadataProvider):
                 (self._product_entry_dict(cr, conn=conn) for cr in child_rows),
                 key=lambda e: (
                     0 if e["kind"] == "volume" else 1,
-                    e["number"] if e["number"] is not None else 999999.0,
+                    e["number"] if e["number"] is not None else (e.get("display_order") if e.get("display_order") is not None else 999999.0),
                     e["label"].lower(),
                 ),
             )
@@ -1209,11 +1211,41 @@ class BookWalkerProvider(BaseMetadataProvider):
             entry_list.sort(
                 key=lambda e: (
                     0 if e["kind"] == "volume" else 1,
-                    e["number"] if e["number"] is not None else 999999.0,
+                    e["number"] if e["number"] is not None else (e.get("display_order") if e.get("display_order") is not None else 999999.0),
                     e["label"].lower(),
                 )
             )
         return grouped
+
+    def resolve_series_url_from_book_url_local(self, book_url: str) -> Optional[str]:
+        """Resolves a BOOK☆WALKER volume/chapter URL to its parent series URL using local bkwk-db.sqlite."""
+        if not self.is_local_db_available():
+            return None
+        info = self.parse_url_info(book_url)
+        if not info:
+            return None
+        kind, code = info
+        if kind == "series":
+            return f"https://bookwalker.com/series/{code.upper()}/"
+        if kind not in ("volume", "chapter"):
+            return None
+        clean_code = code.strip().upper().removeprefix("CNT_")
+        full_id = f"CNT_{clean_code}"
+        conn = self._connect_ro()
+        try:
+            row = conn.execute(
+                "SELECT series_id FROM products WHERE content_id IN (?, ?) LIMIT 1",
+                (full_id, clean_code),
+            ).fetchone()
+            if row and row["series_id"]:
+                series_code = str(row["series_id"]).strip().upper().removeprefix("CNT_")
+                if series_code:
+                    return f"https://bookwalker.com/series/{series_code}/"
+            return None
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
 
     def _fetch_series_entries_local_sync(self, code: str) -> Optional[Dict[str, Any]]:
         conn = self._connect_ro()

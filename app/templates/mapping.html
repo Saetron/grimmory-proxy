@@ -213,6 +213,7 @@
         <button type="button" id="btn-worker-start" class="btn btn-secondary btn-sm">Start Worker</button>
         <button type="button" id="btn-worker-stop" class="btn btn-secondary btn-sm">Stop Worker</button>
         <button type="button" id="btn-clear-finished" class="btn btn-ghost btn-sm" title="Clear applied and rejected queue items">Clear Finished</button>
+        <button type="button" id="btn-crossmatch-bw-mb" class="btn btn-secondary btn-sm" title="Cross-match all BOOK☆WALKER-linked series and books to MangaBaka offline">Cross-Match MangaBaka</button>
       </div>
   </div>
 
@@ -230,6 +231,10 @@
         <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
           <input type="checkbox" id="pref-auto-apply" {% if prefs.get('mapping_auto_apply_manual_url', True) %}checked{% endif %}>
           <span>Auto-apply when pasting or dropping a link</span>
+        </label>
+        <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
+          <input type="checkbox" id="pref-auto-apply-bw-mb" {% if prefs.get('mapping_auto_apply_bookwalker_mangabaka_url', False) %}checked{% endif %}>
+          <span>Auto-apply exact BOOK☆WALKER → MangaBaka URL matches</span>
         </label>
         <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
           <input type="checkbox" id="pref-writeback" {% if prefs.get('mapping_writeback_enabled', True) %}checked{% endif %}>

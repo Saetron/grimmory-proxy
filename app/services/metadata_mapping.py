@@ -109,6 +109,57 @@ def _normalize_isbn(raw: Any) -> str:
     return ""
 
 
+_BW_FORMAT_PAREN_RE = re.compile(
+    r"(?i)\s*(?:\((?:light novel|novel|manga|comic|digital|ebook)\)|\[(?:light novel|novel|manga|comic|digital|ebook)\])"
+)
+_BW_SIDE_STORY_RE = re.compile(
+    r"(?i)\b(?:side\s+stor(?:y|ies)|short\s+stor(?:y|ies)|extra|special|fan\s*book|guide\s*book|"
+    r"anthology|spin[\s\-]?off|gaiden|omake|bonus|interlude|ex|0\.5)\b"
+)
+_BW_NORM_VOL_RE = re.compile(r"(?i)\b(?:volume|vol\.?|book|v)\s*0*(\d+(?:\.\d+)?)\b")
+_BW_NORM_CH_RE = re.compile(r"(?i)(?:\b(?:chapter|ch\.?)\s*|#\s*)0*(\d+(?:\.\d+)?)\b")
+_BW_NORM_PART_RE = re.compile(r"(?i)\b(?:part|pt\.?)\s*0*(\d+(?:\.\d+)?)\b")
+_BW_HASH_NUM_RE = re.compile(r"#\s*(\d+(?:\.\d+)?)\b")
+_BW_NON_ALNUM_RE = re.compile(r"[^\w\s]", flags=re.UNICODE)
+_BW_WS_RE = re.compile(r"\s+")
+
+
+def _strip_leading_zero_num(num_str: str) -> str:
+    try:
+        val = float(num_str)
+        return str(int(val)) if val.is_integer() else f"{val:g}"
+    except ValueError:
+        return num_str
+
+
+def _normalize_bw_volume_name(text: str) -> str:
+    s = _BW_FORMAT_PAREN_RE.sub(" ", str(text or ""))
+    s = _BW_NORM_VOL_RE.sub(lambda m: f" vol {_strip_leading_zero_num(m.group(1))} ", s)
+    s = _BW_NORM_CH_RE.sub(lambda m: f" ch {_strip_leading_zero_num(m.group(1))} ", s)
+    s = _BW_NORM_PART_RE.sub(lambda m: f" part {_strip_leading_zero_num(m.group(1))} ", s)
+    s = _BW_NON_ALNUM_RE.sub(" ", s.lower())
+    return _BW_WS_RE.sub(" ", s).strip()
+
+
+def _is_side_story_or_extra(text: str) -> bool:
+    return bool(_BW_SIDE_STORY_RE.search(str(text or "")))
+
+
+def _extract_explicit_title_number(text: str) -> Optional[float]:
+    raw = str(text or "")
+    m_hash = _BW_HASH_NUM_RE.search(raw)
+    if m_hash:
+        try:
+            return float(m_hash.group(1))
+        except ValueError:
+            pass
+    return extract_volume_number(raw, fallback_number=None)
+
+
+def _norm_bw_url(url: str) -> str:
+    return str(url or "").strip().split("?")[0].rstrip("/").lower()
+
+
 def _apply_extra_writeback_fields(
     wb_meta: Dict[str, Any],
     baseline_snap: Dict[str, Any],
@@ -793,6 +844,7 @@ class MetadataMappingService:
     def get_mapping_preferences() -> Dict[str, Any]:
         return {
             "mapping_auto_apply_manual_url": bool(settings.mapping_auto_apply_manual_url),
+            "mapping_auto_apply_bookwalker_mangabaka_url": bool(settings.mapping_auto_apply_bookwalker_mangabaka_url),
             "mapping_writeback_enabled": bool(settings.mapping_writeback_enabled),
             "mapping_apply_rules": bool(settings.mapping_apply_rules),
             "mapping_field_modes": normalize_mapping_field_modes(settings.mapping_field_modes),
@@ -801,6 +853,18 @@ class MetadataMappingService:
             "mangabaka_update_interval_hours": max(0, int(settings.mangabaka_update_interval_hours or 0)),
             "bookwalker_update_interval_hours": max(0, int(settings.bookwalker_update_interval_hours or 0)),
         }
+
+    def resolve_provider_order(self, library_id: Optional[int]) -> List[str]:
+        """Returns deterministic provider priority order for `library_id`."""
+        configured = self.get_library_providers(library_id) or []
+        order: List[str] = []
+        seen = set()
+        for p in list(configured) + list(ALL_PROVIDERS):
+            low = str(p or "").strip().lower()
+            if low and low not in seen:
+                seen.add(low)
+                order.append(low)
+        return order
 
     async def search_providers_direct(
         self,
@@ -1418,13 +1482,39 @@ class MetadataMappingService:
                 "error_message": f"{wb_errors} writeback error(s)" if wb_errors else None,
             },
         )
+        sel_prov = str(item.get("selected_provider") or "").strip().lower()
+        sel_url = str(item.get("selected_url") or "").strip()
+        if sel_prov and sel_url:
+            try:
+                raw_extra = (proposed.get("extra") or {}) if isinstance(proposed, dict) else {}
+                xsrc = str(raw_extra.get("crossmatch_source") or "").strip()
+                if xsrc == "url_match":
+                    m_source = "auto_url"
+                elif xsrc == "title_fallback":
+                    m_source = "auto_title_fallback"
+                else:
+                    m_source = "manual"
+                await self.db.upsert_target_provider_link(
+                    target_type=str(item["target_type"]),
+                    target_id=str(item["target_id"]),
+                    provider=sel_prov,
+                    url=sel_url,
+                    library_id=int(item.get("library_id") or 1),
+                    external_id=item.get("selected_external_id"),
+                    proposed_metadata=proposed,
+                    confidence=float(item.get("confidence") or 1.0),
+                    match_source=m_source,
+                )
+            except Exception as lnk_err:
+                logger.debug(f"Could not persist target_provider_link for {item['target_type']}:{item['target_id']}: {lnk_err}")
+
         if (
             item.get("target_type") == "book"
-            and item.get("selected_provider") == "bookwalker"
-            and item.get("selected_url")
+            and sel_prov == "bookwalker"
+            and sel_url
         ):
             try:
-                norm_book_url = str(item["selected_url"]).strip().split("?")[0].rstrip("/")
+                norm_book_url = sel_url.split("?")[0].rstrip("/")
                 info = self.bookwalker_provider.parse_url_info(norm_book_url)
                 if info and info[0] in ("volume", "chapter"):
                     await self.db.upsert_book_provider_mappings(
@@ -1434,8 +1524,8 @@ class MetadataMappingService:
                 logger.debug(f"Could not persist book mapping for book {item['target_id']}: {map_err}")
         if (
             item.get("target_type") == "series"
-            and item.get("selected_provider") == "bookwalker"
-            and "/series/" in str(item.get("selected_url") or "").lower()
+            and sel_prov == "bookwalker"
+            and "/series/" in sel_url.lower()
         ):
             try:
                 await self.backfill_bookwalker_book_mappings(series_ids=[str(item["target_id"])])
@@ -1444,12 +1534,35 @@ class MetadataMappingService:
             try:
                 await self.refresh_missing_books_for_series(
                     series_id=str(item["target_id"]),
-                    series_url=str(item["selected_url"]),
+                    series_url=sel_url,
                     series_name=str(item.get("target_name") or item.get("series_name") or ""),
                     library_id=int(item.get("library_id") or 1),
                 )
             except Exception as miss_err:
                 logger.debug(f"Could not refresh missing books for series {item['target_id']}: {miss_err}")
+
+        crossmatch_res: Optional[Dict[str, Any]] = None
+        if sel_prov == "bookwalker" and sel_url:
+            try:
+                local_authors = list(proposed.get("authors") or []) if isinstance(proposed, dict) else []
+                if not local_authors and parsed_targets:
+                    snap0 = _extract_book_snapshot(parsed_targets[0][2])
+                    local_authors = list(snap0.get("authors") or [])
+                crossmatch_res = await self.crossmatch_mangabaka_from_bookwalker_target(
+                    target_type=str(item["target_type"]),
+                    target_id=str(item["target_id"]),
+                    bw_url=sel_url,
+                    library_id=int(item.get("library_id") or 1),
+                    target_name=str(item.get("target_name") or ""),
+                    series_name=item.get("series_name"),
+                    volume_number=item.get("volume_number"),
+                    authors=local_authors or None,
+                    token=token,
+                )
+                if crossmatch_res.get("action") in ("queued_review", "auto_applied"):
+                    updated_item = await self.db.get_mapping_queue_item(queue_id) or updated_item
+            except Exception as cm_err:
+                logger.debug(f"BOOK☆WALKER → MangaBaka cross-match skipped for {item['target_type']}:{item['target_id']}: {cm_err}")
 
         return {
             "status": "applied",
@@ -1458,6 +1571,7 @@ class MetadataMappingService:
             "written_back_books": written_back,
             "error_count": wb_errors,
             "matched_rule_ids": all_matched_rule_ids,
+            "crossmatch": crossmatch_res,
         }
 
     @staticmethod
@@ -1466,39 +1580,129 @@ class MetadataMappingService:
         book_number: Any,
         entries: List[Dict[str, Any]],
         single_book_in_series: bool = False,
+        used_urls: Optional[set[str]] = None,
     ) -> str:
         if not entries:
             return ""
         vol_entries = [e for e in entries if e.get("kind") == "volume"]
         ch_entries = [e for e in entries if e.get("kind") == "chapter"]
-        b_num = extract_volume_number(book_name, book_number)
         prefers_chapter = bool(re.search(r"(?i)\b(?:ch(?:apter)?\.?)\s*\d+|#\s*\d+", book_name))
         preferred_pool = (
             ch_entries
             if (prefers_chapter and ch_entries) or (not vol_entries and ch_entries)
             else vol_entries or ch_entries
         )
+
+        norm_book = _normalize_bw_volume_name(book_name)
+        book_is_side = _is_side_story_or_extra(book_name)
+        book_title_num = _extract_explicit_title_number(book_name)
+        b_num = book_title_num
+        if b_num is None and not book_is_side and book_number is not None:
+            try:
+                fb = float(book_number)
+                if fb > 0:
+                    b_num = fb
+            except (TypeError, ValueError):
+                pass
+
+        def _is_used(u: str) -> bool:
+            return bool(used_urls) and _norm_bw_url(u) in used_urls
+
+        def _entry_num(entry: Dict[str, Any]) -> Optional[float]:
+            label = str(entry.get("label") or "")
+            explicit = _extract_explicit_title_number(label)
+            if explicit is not None:
+                return explicit
+            if _is_side_story_or_extra(label):
+                return None
+            raw_n = entry.get("number")
+            if raw_n is None:
+                return None
+            try:
+                return float(raw_n)
+            except (TypeError, ValueError):
+                return None
+
+        # 1. Exact normalized volume/title match (e.g., "Vol. 07: Exordium" == "Volume 7 Exordium")
+        if norm_book:
+            exact_hits = [
+                e for e in preferred_pool
+                if e.get("url") and _normalize_bw_volume_name(str(e.get("label") or "")) == norm_book
+            ]
+            if exact_hits:
+                exact_hits.sort(key=lambda e: (1 if _is_used(str(e.get("url") or "")) else 0))
+                return str(exact_hits[0].get("url") or "")
+
+        # 2. Number match with side-story parity + subtitle/title similarity ranking
+        #    (distinguishes e.g. "Vol. 07: Exordium" vs "Vol. 07: Finale" and keeps
+        #    side stories from stealing numbered volume slots).
         if b_num is not None:
+            num_matches: List[Tuple[bool, float, float, Dict[str, Any]]] = []
             for entry in preferred_pool:
-                e_num = entry.get("number")
-                if e_num is not None and abs(float(e_num) - float(b_num)) < 0.01:
-                    return str(entry.get("url") or "")
+                e_url = str(entry.get("url") or "")
+                if not e_url:
+                    continue
+                e_num = _entry_num(entry)
+                if e_num is None or abs(e_num - b_num) >= 0.01:
+                    continue
+                e_label = str(entry.get("label") or "")
+                e_norm = _normalize_bw_volume_name(e_label)
+                e_is_side = _is_side_story_or_extra(e_label)
+                same_parity = (e_is_side == book_is_side)
+                norm_sim = compute_title_similarity(norm_book, [e_norm]) if (norm_book and e_norm) else 0.0
+                raw_sim = compute_title_similarity(book_name, [e_label])
+                num_matches.append((same_parity, norm_sim, raw_sim, entry))
+
+            if num_matches:
+                parity_pool = [m for m in num_matches if m[0]] or num_matches
+                # Prefer a strictly better subtitle match first (e.g. Exordium vs Finale),
+                # then prefer unused entries when similarity ties.
+                parity_pool.sort(
+                    key=lambda m: (
+                        round(m[1], 4),
+                        0 if _is_used(str(m[3].get("url") or "")) else 1,
+                        round(m[2], 4),
+                    ),
+                    reverse=True,
+                )
+                return str(parity_pool[0][3].get("url") or "")
+
+        # 3. Normalized title similarity fallback (handles unnumbered side stories, fanbooks, subtitled volumes)
+        best_score = -1.0
         best_sim = 0.0
         best_url = ""
         for entry in preferred_pool:
-            sim = compute_title_similarity(book_name, [entry.get("label") or ""])
-            if sim > best_sim:
+            e_url = str(entry.get("url") or "")
+            if not e_url:
+                continue
+            e_label = str(entry.get("label") or "")
+            e_num = _entry_num(entry)
+            if e_num is not None and b_num is not None and abs(e_num - b_num) >= 0.01:
+                continue
+            e_norm = _normalize_bw_volume_name(e_label)
+            sim = max(
+                compute_title_similarity(norm_book, [e_norm]) if (norm_book and e_norm) else 0.0,
+                compute_title_similarity(book_name, [e_label]),
+            )
+            e_is_side = _is_side_story_or_extra(e_label)
+            if e_is_side != book_is_side and sim < 0.80:
+                continue
+            if sim < 0.58:
+                continue
+            score = sim + (0.01 if not _is_used(e_url) else 0.0)
+            if score > best_score:
+                best_score = score
                 best_sim = sim
-                if sim >= 0.55:
-                    best_url = str(entry.get("url") or "")
-        if best_url:
+                best_url = e_url
+        if best_url and best_sim >= 0.58:
             return best_url
-        if (
-            single_book_in_series
-            and len(preferred_pool) == 1
-            and (b_num is None or abs(float(b_num) - 1.0) < 0.01)
-        ):
-            return str(preferred_pool[0].get("url") or "")
+
+        # 4. Single-book one-shot fallback
+        if single_book_in_series and len(preferred_pool) == 1:
+            only = preferred_pool[0]
+            only_num = _entry_num(only)
+            if (b_num is None or abs(b_num - 1.0) < 0.01) and (only_num is None or abs(only_num - 1.0) < 0.01):
+                return str(only.get("url") or "")
         return ""
 
     async def backfill_bookwalker_book_mappings(
@@ -1577,16 +1781,19 @@ class MetadataMappingService:
                 if entries:
                     s_books = books_by_sid.get(sid) or []
                     is_single = len(s_books) == 1
+                    used_urls: set[str] = set()
                     for b in s_books:
                         matched_url = self._match_book_to_bw_entry(
                             str(b.get("name") or ""),
                             b.get("number"),
                             entries,
                             single_book_in_series=is_single,
+                            used_urls=used_urls,
                         )
                         if not matched_url:
                             continue
                         norm_url = matched_url.strip().split("?")[0].rstrip("/")
+                        used_urls.add(norm_url.lower())
                         info = self.bookwalker_provider.parse_url_info(norm_url)
                         if info and info[0] in ("volume", "chapter"):
                             rows_to_upsert.append((int(b["id"]), "bookwalker", norm_url))
@@ -1601,9 +1808,19 @@ class MetadataMappingService:
         item = await self.db.get_mapping_queue_item(queue_id)
         if not item:
             return None
-        if item.get("target_type") != "series" or item.get("selected_provider") != "bookwalker":
+        if item.get("target_type") != "series":
             raise ValueError("Queue item is not a BookWalker series match")
-        series_url = str(item.get("selected_url") or "")
+        series_url = ""
+        if item.get("selected_provider") == "bookwalker":
+            series_url = str(item.get("selected_url") or "")
+        else:
+            links = await self.db.get_target_provider_links("series", str(item["target_id"]))
+            for lnk in links:
+                if lnk["provider"] == "bookwalker" and lnk.get("url"):
+                    series_url = str(lnk["url"])
+                    break
+        if not series_url:
+            raise ValueError("Queue item is not a BookWalker series match")
         info = self.bookwalker_provider.parse_url_info(series_url)
         if not info or info[0] != "series":
             raise ValueError("Selected BookWalker URL is not a series URL")
@@ -1619,6 +1836,11 @@ class MetadataMappingService:
             if e_url:
                 entry_url_by_norm[e_url.split("?")[0].rstrip("/").lower()] = e_url
 
+        used_urls: set[str] = {
+            u.strip().split("?")[0].rstrip("/").lower()
+            for u in saved_map.values()
+            if u
+        }
         book_plans: List[Dict[str, Any]] = []
         is_single = len(books) == 1
         for b in books:
@@ -1636,7 +1858,10 @@ class MetadataMappingService:
                     b.get("number"),
                     entries,
                     single_book_in_series=is_single,
+                    used_urls=used_urls,
                 )
+                if suggested_url:
+                    used_urls.add(suggested_url.strip().split("?")[0].rstrip("/").lower())
 
             book_plans.append({
                 "book_id": bid,
@@ -1831,7 +2056,23 @@ class MetadataMappingService:
             },
         )
         series_url = str(item.get("selected_url") or "")
-        if item.get("selected_provider") == "bookwalker":
+        sel_prov = str(item.get("selected_provider") or "").strip().lower()
+        if sel_prov and series_url and (book_updates or not fetch_errors):
+            try:
+                await self.db.upsert_target_provider_link(
+                    target_type="series",
+                    target_id=str(sid),
+                    provider=sel_prov,
+                    url=series_url,
+                    library_id=int(item.get("library_id") or 1),
+                    external_id=item.get("selected_external_id"),
+                    proposed_metadata=item.get("proposed_metadata") if isinstance(item.get("proposed_metadata"), dict) else None,
+                    confidence=float(item.get("confidence") or 1.0),
+                    match_source="bookwalker_series" if sel_prov == "bookwalker" else "manual",
+                )
+            except Exception as lnk_err:
+                logger.debug(f"Could not persist series link for {sid}: {lnk_err}")
+        if sel_prov == "bookwalker":
             try:
                 upsert_rows: List[Tuple[int, str, str]] = []
                 unmapped_book_ids: List[int] = []
@@ -1854,7 +2095,7 @@ class MetadataMappingService:
                     await self.db.delete_book_provider_mappings(unmapped_book_ids, "bookwalker")
             except Exception as map_err:
                 logger.debug(f"Could not persist book mappings: {map_err}")
-        if item.get("selected_provider") == "bookwalker" and "/series/" in series_url.lower():
+        if sel_prov == "bookwalker" and "/series/" in series_url.lower():
             try:
                 mapped_urls = [str(m.get("url")).strip() for m in mappings if m.get("url")]
                 await self.refresh_missing_books_for_series(
@@ -1867,6 +2108,26 @@ class MetadataMappingService:
             except Exception as miss_err:
                 logger.debug(f"Could not refresh missing books for BookWalker series {sid}: {miss_err}")
 
+        crossmatch_res: Optional[Dict[str, Any]] = None
+        if sel_prov == "bookwalker" and "/series/" in series_url.lower() and (book_updates or not fetch_errors):
+            try:
+                prop = item.get("proposed_metadata") if isinstance(item.get("proposed_metadata"), dict) else {}
+                authors = list(prop.get("authors") or [])
+                crossmatch_res = await self.crossmatch_mangabaka_from_bookwalker_target(
+                    target_type="series",
+                    target_id=str(sid),
+                    bw_url=series_url,
+                    library_id=int(item.get("library_id") or 1),
+                    target_name=str(item.get("target_name") or item.get("series_name") or ""),
+                    series_name=item.get("series_name"),
+                    authors=authors or None,
+                    token=token,
+                )
+                if crossmatch_res.get("action") in ("queued_review", "auto_applied"):
+                    updated_item = await self.db.get_mapping_queue_item(queue_id) or updated_item
+            except Exception as cm_err:
+                logger.debug(f"BOOK☆WALKER → MangaBaka cross-match skipped for series {sid}: {cm_err}")
+
         return {
             "status": updated_item["status"] if updated_item else "applied",
             "item": updated_item,
@@ -1876,6 +2137,7 @@ class MetadataMappingService:
             "error_count": total_errors,
             "fetch_errors": fetch_errors,
             "matched_rule_ids": all_matched_rule_ids,
+            "crossmatch": crossmatch_res,
         }
 
     async def refresh_missing_books_for_series(
@@ -2168,6 +2430,442 @@ class MetadataMappingService:
 
         return {"queued": queued, "refreshed_series": refreshed_series}
 
+    async def reapply_target_links(
+        self,
+        target_type: str,
+        target_id: str,
+        merge_mode: str = "fill_missing",
+        selected_fields: Optional[Iterable[str]] = None,
+        field_modes: Optional[Dict[str, str]] = None,
+        apply_rules: bool = True,
+        writeback: bool = True,
+        token: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Deterministically re-merges ALL linked providers for `(target_type, target_id)` in
+        the library's configured provider priority order, runs Metadata Rules once, and
+        sends a single combined Grimmory writeback per book.
+        """
+        ttype = str(target_type).strip().lower()
+        tid = str(target_id).strip()
+        links = await self.db.get_target_provider_links(ttype, tid)
+        usable = [lnk for lnk in links if isinstance(lnk.get("proposed_metadata"), dict) and lnk["proposed_metadata"]]
+        if not usable:
+            return None
+
+        books = await self._load_target_books({"target_type": ttype, "target_id": tid})
+        if not books:
+            return None
+
+        lib_id = int(books[0].get("library_id") or usable[0].get("library_id") or 1)
+        order = self.resolve_provider_order(lib_id)
+        rank = {p: i for i, p in enumerate(order)}
+        usable.sort(key=lambda lnk: (rank.get(lnk["provider"], 999), lnk["provider"]))
+
+        parsed_targets: List[Tuple[Dict[str, Any], int, Dict[str, Any], Dict[str, Any]]] = []
+        for row in books:
+            b_lib_id = int(row.get("library_id") or 1)
+            up_str = row.get("upstream_raw_json") or row.get("raw_json") or "{}"
+            up_dict = parse_raw_json(up_str)
+            cur_dict = up_dict
+            for lnk in usable:
+                cur_dict = merge_candidate_into_book_raw(
+                    cur_dict,
+                    lnk["proposed_metadata"],
+                    merge_mode=merge_mode,
+                    selected_fields=selected_fields,
+                    field_modes=field_modes,
+                )
+            parsed_targets.append((row, b_lib_id, up_dict, cur_dict))
+
+        rules, compiled, cat_authors = await self._compile_active_rules(
+            apply_rules, [(r, b_lib_id, m_d) for r, b_lib_id, _, m_d in parsed_targets]
+        )
+        run_norm = apply_rules and has_active_taxonomy_normalization()
+        case_map = await self._load_catalog_case_canonical_map(apply_rules) if run_norm else None
+
+        book_updates: List[Tuple[str, str, Optional[int], int]] = []
+        series_books_map: Dict[str, Tuple[Optional[str], List[Dict[str, Any]]]] = {}
+        writeback_queue: List[Tuple[int, Dict[str, Any], Dict[str, bool], Dict[str, Any]]] = []
+        all_matched_rule_ids: List[int] = []
+        seen_rids = set()
+
+        for row, b_lib_id, baseline_dict, merged_dict in parsed_targets:
+            bid = int(row["id"])
+            sid = str(row["series_id"])
+            baseline_snap = _extract_book_snapshot(baseline_dict)
+
+            if compiled or run_norm:
+                rule_res = evaluate_book_rules(
+                    merged_dict,
+                    b_lib_id,
+                    rules,
+                    catalog_authors_by_lib=cat_authors,
+                    compiled_rules=compiled,
+                    case_canonical_map=case_map,
+                )
+                final_raw = rule_res["transformed_raw"]
+                for rid in rule_res["matched_rule_ids"]:
+                    if rid not in seen_rids:
+                        seen_rids.add(rid)
+                        all_matched_rule_ids.append(rid)
+            else:
+                final_raw = merged_dict
+
+            final_snap = _extract_book_snapshot(final_raw)
+            desc_force = _description_force_fields(final_snap, merge_mode, selected_fields, field_modes)
+            wb_meta, wb_clear = build_grimmory_writeback_payload(
+                baseline_dict, baseline_snap, final_snap, force_fields=desc_force
+            )
+            _apply_extra_writeback_fields(wb_meta, baseline_snap, final_snap)
+
+            if "description" in wb_meta:
+                meta_obj = final_raw.setdefault("metadata", {})
+                if isinstance(meta_obj, dict):
+                    meta_obj["description"] = wb_meta["description"]
+                    meta_obj.pop("summary", None)
+                    meta_obj.pop("synopsis", None)
+                for top_k in ("description", "summary", "synopsis"):
+                    final_raw.pop(top_k, None)
+
+            approved_up = merge_writeback_into_upstream(baseline_dict, wb_meta, wb_clear) if (wb_meta or wb_clear) else baseline_dict
+            book_updates.append(
+                (json.dumps(final_raw), row.get("upstream_raw_json") or row.get("raw_json") or "{}", final_snap.get("age_rating"), bid)
+            )
+            if sid not in series_books_map:
+                series_books_map[sid] = (row.get("series_raw_json"), [])
+            series_books_map[sid][1].append(final_raw)
+            if writeback and (wb_meta or wb_clear):
+                writeback_queue.append((bid, wb_meta, wb_clear, approved_up))
+
+        series_updates: List[Tuple[str, Optional[int], str]] = []
+        for sid, (s_raw_str, b_payloads) in series_books_map.items():
+            if ttype == "book":
+                all_sibs = await self.db.get_active_books_by_series_for_rules(sid)
+                updated_by_id = {u[3]: json.loads(u[0]) for u in book_updates}
+                combined_payloads = [
+                    updated_by_id.get(int(sib["id"])) or parse_raw_json(sib.get("raw_json"))
+                    for sib in all_sibs
+                ]
+                new_s_raw, s_age = _reaggregate_series_payload(s_raw_str, combined_payloads)
+            else:
+                new_s_raw, s_age = _reaggregate_series_payload(s_raw_str, b_payloads)
+            series_updates.append((new_s_raw, s_age, sid))
+
+        if book_updates or series_updates:
+            await self.db.apply_book_rule_updates(book_updates, series_updates)
+
+        written_back = 0
+        wb_errors = 0
+        if writeback and writeback_queue:
+            written_back, wb_errors = await self.metadata_rule_service.push_writebacks(
+                writeback_queue, token=token
+            )
+
+        return {
+            "status": "applied",
+            "target_type": ttype,
+            "target_id": tid,
+            "providers": [lnk["provider"] for lnk in usable],
+            "affected_books": len(book_updates),
+            "written_back_books": written_back,
+            "error_count": wb_errors,
+            "matched_rule_ids": all_matched_rule_ids,
+        }
+
+    async def reject_queue_item(self, queue_id: int) -> Optional[Dict[str, Any]]:
+        """
+        Rejects a queued candidate. If the target already has applied links in
+        `target_provider_links`, restores the queue row to `applied` pointing to the
+        highest-priority remaining link so existing mappings are never lost.
+        """
+        existing = await self.db.get_mapping_queue_item(queue_id)
+        if not existing:
+            return None
+        links = await self.db.get_target_provider_links(
+            str(existing["target_type"]), str(existing["target_id"])
+        )
+        if links:
+            order = self.resolve_provider_order(int(existing.get("library_id") or 1))
+            rank = {p: i for i, p in enumerate(order)}
+            links.sort(key=lambda lnk: (rank.get(lnk["provider"], 999), lnk["provider"]))
+            primary = links[0]
+            restored = await self.db.update_mapping_queue_item(
+                queue_id,
+                {
+                    "status": "applied",
+                    "selected_provider": primary["provider"],
+                    "selected_external_id": primary.get("external_id"),
+                    "selected_url": primary["url"],
+                    "confidence": float(primary.get("confidence") or 1.0),
+                    "proposed_metadata": primary.get("proposed_metadata"),
+                    "error_message": None,
+                },
+            )
+            return {"item": restored, "restored_to_applied": True}
+
+        item = await self.db.update_mapping_queue_item(
+            queue_id, {"status": "rejected", "error_message": None}
+        )
+        return {"item": item, "restored_to_applied": False}
+
+    async def unlink_provider(
+        self,
+        target_type: str,
+        target_id: str,
+        provider: str,
+    ) -> Dict[str, Any]:
+        """
+        Removes a single provider link for `(target_type, target_id)` (plus BOOK☆WALKER
+        volume/missing rows if unlinking BOOK☆WALKER) without altering existing book metadata.
+        """
+        ttype = str(target_type).strip().lower()
+        tid = str(target_id).strip()
+        prov = str(provider).strip().lower()
+        if ttype not in ("series", "book") or not tid or not prov:
+            raise ValueError("Invalid unlink arguments")
+
+        removed_link = await self.db.delete_target_provider_link(ttype, tid, prov)
+        removed_volumes = 0
+        removed_missing = 0
+        if prov == "bookwalker":
+            if ttype == "series":
+                removed_volumes = await self.db.delete_book_provider_mappings_for_series(tid, "bookwalker")
+                removed_missing = await self.db.delete_missing_books_for_series(tid, "bookwalker")
+            else:
+                try:
+                    removed_volumes = await self.db.delete_book_provider_mappings([int(tid)], "bookwalker")
+                except ValueError:
+                    pass
+
+        remaining = await self.db.get_target_provider_links(ttype, tid)
+        q_item = await self.db.get_mapping_queue_item_by_target(ttype, tid)
+        if q_item and str(q_item.get("selected_provider") or "").strip().lower() == prov:
+            if remaining:
+                order = self.resolve_provider_order(int(q_item.get("library_id") or 1))
+                rank = {p: i for i, p in enumerate(order)}
+                remaining.sort(key=lambda lnk: (rank.get(lnk["provider"], 999), lnk["provider"]))
+                primary = remaining[0]
+                await self.db.update_mapping_queue_item(
+                    int(q_item["id"]),
+                    {
+                        "status": "applied",
+                        "selected_provider": primary["provider"],
+                        "selected_external_id": primary.get("external_id"),
+                        "selected_url": primary["url"],
+                        "confidence": float(primary.get("confidence") or 1.0),
+                        "proposed_metadata": primary.get("proposed_metadata"),
+                        "error_message": None,
+                    },
+                )
+            else:
+                await self.db.delete_mapping_queue_item(int(q_item["id"]))
+
+        return {
+            "success": True,
+            "removed_link": removed_link,
+            "removed_volumes": removed_volumes,
+            "removed_missing": removed_missing,
+            "remaining_providers": [lnk["provider"] for lnk in remaining],
+        }
+
+    async def crossmatch_mangabaka_from_bookwalker_target(
+        self,
+        target_type: str,
+        target_id: str,
+        bw_url: str,
+        library_id: int,
+        target_name: str,
+        series_name: Optional[str] = None,
+        volume_number: Optional[float] = None,
+        authors: Optional[List[str]] = None,
+        token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Cross-matches a BOOK☆WALKER target to MangaBaka offline via `series_links` URL
+        (with title+author fallback >= 0.85 queued for review).
+        """
+        if not self.mangabaka_provider.is_available():
+            return {"action": "skipped", "reason": "mangabaka_db_unavailable"}
+
+        ttype = str(target_type).strip().lower()
+        tid = str(target_id).strip()
+        existing_links = await self.db.get_target_provider_links(ttype, tid)
+        if any(lnk["provider"] == "mangabaka" for lnk in existing_links):
+            return {"action": "skipped", "reason": "already_linked"}
+
+        lookup_bw_url = str(bw_url or "").strip()
+        info = self.bookwalker_provider.parse_url_info(lookup_bw_url)
+        if info and info[0] in ("volume", "chapter"):
+            resolved = await asyncio.to_thread(
+                self.bookwalker_provider.resolve_series_url_from_book_url_local,
+                lookup_bw_url,
+            )
+            if resolved:
+                lookup_bw_url = resolved
+
+        fallback_title = str(series_name or target_name or "").strip() or None
+        found = await self.mangabaka_provider.find_by_bookwalker_url(
+            lookup_bw_url,
+            fallback_title=fallback_title,
+            fallback_authors=authors,
+            min_fallback_confidence=0.85,
+        )
+        if not found:
+            return {"action": "no_match"}
+
+        cand, match_source = found
+        q_item = await self.db.upsert_manual_mapping_item(
+            {
+                "target_type": ttype,
+                "target_id": tid,
+                "library_id": int(library_id or 1),
+                "target_name": target_name,
+                "series_name": series_name,
+                "volume_number": volume_number,
+                "providers": ["mangabaka"],
+            }
+        )
+        q_item = await self.db.update_mapping_queue_item(
+            int(q_item["id"]),
+            {
+                "status": "pending_review",
+                "candidates": [cand.to_dict()],
+                "selected_provider": "mangabaka",
+                "selected_external_id": cand.external_id,
+                "selected_url": cand.url,
+                "confidence": cand.confidence,
+                "proposed_metadata": cand.to_dict(),
+                "error_message": None,
+            },
+        ) or q_item
+
+        if match_source == "auto_url" and bool(settings.mapping_auto_apply_bookwalker_mangabaka_url):
+            prefs = self.get_mapping_preferences()
+            await self.approve_item(
+                int(q_item["id"]),
+                merge_mode="fill_missing",
+                field_modes=prefs["mapping_field_modes"],
+                apply_rules=bool(prefs["mapping_apply_rules"]),
+                writeback=bool(prefs["mapping_writeback_enabled"]),
+                token=token,
+            )
+            return {
+                "action": "auto_applied",
+                "match_source": match_source,
+                "queue_id": int(q_item["id"]),
+                "url": cand.url,
+                "confidence": cand.confidence,
+            }
+
+        return {
+            "action": "queued_review",
+            "match_source": match_source,
+            "queue_id": int(q_item["id"]),
+            "url": cand.url,
+            "confidence": cand.confidence,
+        }
+
+    async def crossmatch_all_bookwalker_to_mangabaka(
+        self,
+        token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Bulk cross-matches all BOOK☆WALKER-linked series and books against the local MangaBaka DB."""
+        if not self.mangabaka_provider.is_available():
+            raise ValueError("MangaBaka local SQLite database is not installed. Download it first.")
+
+        bw_links = await self.db.get_target_provider_links_by_provider("bookwalker")
+        seen_targets = {(lnk["target_type"], lnk["target_id"]) for lnk in bw_links}
+
+        # Include legacy BOOK☆WALKER series rows that might not yet be in target_provider_links
+        legacy_series = await self.db.get_mapped_bookwalker_series()
+        targets: List[Dict[str, Any]] = list(bw_links)
+        for ls in legacy_series:
+            key = ("series", str(ls["target_id"]))
+            if key not in seen_targets:
+                seen_targets.add(key)
+                targets.append(
+                    {
+                        "target_type": "series",
+                        "target_id": str(ls["target_id"]),
+                        "library_id": int(ls.get("library_id") or 1),
+                        "url": str(ls.get("selected_url") or ""),
+                        "proposed_metadata": None,
+                        "target_name": ls.get("target_name") or str(ls["target_id"]),
+                    }
+                )
+
+        url_matches = 0
+        title_fallbacks = 0
+        queued_review = 0
+        auto_applied = 0
+        skipped = 0
+        no_match = 0
+
+        for idx, row in enumerate(targets, start=1):
+            ttype = row["target_type"]
+            tid = str(row["target_id"])
+            bw_url = str(row.get("url") or "").strip()
+            if not bw_url:
+                skipped += 1
+                continue
+            prop = row.get("proposed_metadata") if isinstance(row.get("proposed_metadata"), dict) else {}
+            tname = str(row.get("target_name") or prop.get("series_name") or prop.get("title") or tid)
+            sname = prop.get("series_name") or (tname if ttype == "series" else None)
+            authors = list(prop.get("authors") or [])
+
+            if not authors or tname == tid:
+                books = await self._load_target_books({"target_type": ttype, "target_id": tid})
+                if books:
+                    b0 = books[0]
+                    if tname == tid:
+                        tname = str(b0.get("series_name") if ttype == "series" else b0.get("name") or tid)
+                    if not sname:
+                        sname = b0.get("series_name")
+                    if not authors:
+                        snap0 = _extract_book_snapshot(parse_raw_json(b0.get("raw_json")))
+                        authors = list(snap0.get("authors") or [])
+
+            res = await self.crossmatch_mangabaka_from_bookwalker_target(
+                target_type=ttype,
+                target_id=tid,
+                bw_url=bw_url,
+                library_id=int(row.get("library_id") or 1),
+                target_name=tname,
+                series_name=sname,
+                authors=authors or None,
+                token=token,
+            )
+            act = res.get("action")
+            msrc = res.get("match_source")
+            if act == "auto_applied":
+                auto_applied += 1
+                url_matches += 1
+            elif act == "queued_review":
+                queued_review += 1
+                if msrc == "auto_url":
+                    url_matches += 1
+                elif msrc == "auto_title_fallback":
+                    title_fallbacks += 1
+            elif act == "skipped":
+                skipped += 1
+            else:
+                no_match += 1
+
+            if idx % 20 == 0:
+                await asyncio.sleep(0)
+
+        release_memory(clear_caches=False)
+        return {
+            "checked": len(targets),
+            "url_matches": url_matches,
+            "title_fallbacks": title_fallbacks,
+            "queued_review": queued_review,
+            "auto_applied": auto_applied,
+            "skipped": skipped,
+            "no_match": no_match,
+        }
+
     async def reapply_queue(
         self,
         status: Optional[str] = None,
@@ -2203,14 +2901,28 @@ class MetadataMappingService:
             has_candidate = isinstance(proposed, dict) and bool(proposed)
             if has_candidate and norm_status != "pending_fetch":
                 try:
-                    res = await self.approve_item(
-                        qid,
-                        merge_mode=eff_merge,
-                        field_modes=eff_modes,
-                        apply_rules=eff_rules,
-                        writeback=eff_wb,
-                        token=token,
+                    links = await self.db.get_target_provider_links(
+                        str(item["target_type"]), str(item["target_id"])
                     )
+                    if len(links) > 1:
+                        res = await self.reapply_target_links(
+                            str(item["target_type"]),
+                            str(item["target_id"]),
+                            merge_mode=eff_merge,
+                            field_modes=eff_modes,
+                            apply_rules=eff_rules,
+                            writeback=eff_wb,
+                            token=token,
+                        )
+                    else:
+                        res = await self.approve_item(
+                            qid,
+                            merge_mode=eff_merge,
+                            field_modes=eff_modes,
+                            apply_rules=eff_rules,
+                            writeback=eff_wb,
+                            token=token,
+                        )
                     if res:
                         applied_items += 1
                         affected_books += int(res.get("affected_books") or 0)
@@ -2263,6 +2975,7 @@ async def save_mappings_file(
         "updated_at": updated_at,
         "mapping_queue": data["mapping_queue"],
         "book_provider_mappings": data["book_provider_mappings"],
+        "target_provider_links": data.get("target_provider_links", []),
     }
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_suffix(target.suffix + ".tmp")
@@ -2273,6 +2986,7 @@ async def save_mappings_file(
         "updated_at": updated_at,
         "mapping_queue": len(data["mapping_queue"]),
         "book_provider_mappings": len(data["book_provider_mappings"]),
+        "target_provider_links": len(data.get("target_provider_links", [])),
     }
 
 
@@ -2297,7 +3011,8 @@ async def restore_mappings_file(
 
     q_items = raw.get("mapping_queue") if isinstance(raw.get("mapping_queue"), list) else []
     b_maps = raw.get("book_provider_mappings") if isinstance(raw.get("book_provider_mappings"), list) else []
-    restored = await db.import_mapping_backup(q_items, b_maps, mode=eff_mode)
+    t_links = raw.get("target_provider_links") if isinstance(raw.get("target_provider_links"), list) else None
+    restored = await db.import_mapping_backup(q_items, b_maps, mode=eff_mode, target_links=t_links)
     return {
         "path": str(target),
         "mode": eff_mode,
@@ -2315,14 +3030,18 @@ async def restore_mappings_file_if_empty(
     """
     target = Path(mappings_path) if mappings_path is not None else settings.resolve_mappings_path()
     existing = await db.export_mapping_backup()
-    has_rows = bool(existing["mapping_queue"] or existing["book_provider_mappings"])
+    has_rows = bool(
+        existing["mapping_queue"]
+        or existing["book_provider_mappings"]
+        or existing.get("target_provider_links")
+    )
     if has_rows:
         if not target.exists():
             await save_mappings_file(db, target)
-        return {"mapping_queue": 0, "book_provider_mappings": 0}
+        return {"mapping_queue": 0, "book_provider_mappings": 0, "target_provider_links": 0}
 
     if not target.exists():
-        return {"mapping_queue": 0, "book_provider_mappings": 0}
+        return {"mapping_queue": 0, "book_provider_mappings": 0, "target_provider_links": 0}
 
     try:
         res = await restore_mappings_file(db, mode="merge", mappings_path=target)
