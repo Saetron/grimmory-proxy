@@ -3,7 +3,7 @@
   "info": {
     "title": "grimmory-proxy API",
     "description": "Complete Komga v1.12.0 and Admin WebUI API specification for grimmory-proxy.",
-    "version": "1.14.5"
+    "version": "1.14.9"
   },
   "paths": {
     "/actuator/info": {
@@ -5915,6 +5915,76 @@
         }
       }
     },
+    "/admin/api/audit": {
+      "get": {
+        "tags": [
+          "Admin WebUI"
+        ],
+        "summary": "Get Catalog Audit Endpoint",
+        "operationId": "get_catalog_audit_endpoint_admin_api_audit_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Catalog Audit Endpoint Admin Api Audit Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/audit/cleanup-orphans": {
+      "post": {
+        "tags": [
+          "Admin WebUI"
+        ],
+        "summary": "Cleanup Orphaned Mappings Endpoint",
+        "operationId": "cleanup_orphaned_mappings_endpoint_admin_api_audit_cleanup_orphans_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Cleanup Orphaned Mappings Endpoint Admin Api Audit Cleanup Orphans Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/api/status": {
       "get": {
         "tags": [
@@ -6744,6 +6814,166 @@
         }
       }
     },
+    "/admin/api/notifications/test": {
+      "post": {
+        "tags": [
+          "Admin WebUI"
+        ],
+        "summary": "Test Notifications Endpoint",
+        "operationId": "test_notifications_endpoint_admin_api_notifications_test_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Test Notifications Endpoint Admin Api Notifications Test Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/backup/export": {
+      "get": {
+        "tags": [
+          "Admin WebUI"
+        ],
+        "summary": "Export Backup Endpoint",
+        "operationId": "export_backup_endpoint_admin_api_backup_export_get",
+        "parameters": [
+          {
+            "name": "include_secrets",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Secrets"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Export Backup Endpoint Admin Api Backup Export Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/backup/import": {
+      "post": {
+        "tags": [
+          "Admin WebUI"
+        ],
+        "summary": "Import Backup Endpoint",
+        "operationId": "import_backup_endpoint_admin_api_backup_import_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Import Backup Endpoint Admin Api Backup Import Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/backup/mappings/status": {
+      "get": {
+        "tags": [
+          "Admin WebUI"
+        ],
+        "summary": "Get Mappings Backup Status Endpoint",
+        "operationId": "get_mappings_backup_status_endpoint_admin_api_backup_mappings_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Mappings Backup Status Endpoint Admin Api Backup Mappings Status Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/backup/mappings/save": {
+      "post": {
+        "tags": [
+          "Admin WebUI"
+        ],
+        "summary": "Save Mappings Backup Endpoint",
+        "operationId": "save_mappings_backup_endpoint_admin_api_backup_mappings_save_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Save Mappings Backup Endpoint Admin Api Backup Mappings Save Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/backup/mappings/restore": {
+      "post": {
+        "tags": [
+          "Admin WebUI"
+        ],
+        "summary": "Restore Mappings Backup Endpoint",
+        "operationId": "restore_mappings_backup_endpoint_admin_api_backup_mappings_restore_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Restore Mappings Backup Endpoint Admin Api Backup Mappings Restore Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/api/metadata/summary": {
       "get": {
         "tags": [
@@ -7502,6 +7732,56 @@
         }
       }
     },
+    "/admin/api/mapping/bookwalker/download": {
+      "post": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Download Bookwalker Dump",
+        "operationId": "download_bookwalker_dump_admin_api_mapping_bookwalker_download_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BookWalkerDownloadRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Download Bookwalker Dump Admin Api Mapping Bookwalker Download Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/api/mapping/enqueue": {
       "post": {
         "tags": [
@@ -7645,6 +7925,22 @@
                 }
               ],
               "title": "Library Id"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Provider"
             }
           },
           {
@@ -8173,7 +8469,7 @@
                 "series"
               ],
               "type": "string",
-              "default": "book",
+              "default": "series",
               "title": "Target Type"
             }
           },
@@ -8191,6 +8487,22 @@
                 }
               ],
               "title": "Library Id"
+            }
+          },
+          {
+            "name": "language",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Language"
             }
           },
           {
@@ -8279,6 +8591,49 @@
         }
       }
     },
+    "/admin/api/mapping/manual-search": {
+      "post": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Manual Search Providers",
+        "operationId": "manual_search_providers_admin_api_mapping_manual_search_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CatalogManualSearchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Manual Search Providers Admin Api Mapping Manual Search Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/admin/api/mapping/manual-match": {
       "post": {
         "tags": [
@@ -8305,6 +8660,249 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Manual Match Mapping Item Admin Api Mapping Manual Match Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/mapping/missing": {
+      "get": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "List Missing Series Books",
+        "operationId": "list_missing_series_books_admin_api_mapping_missing_get",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Library Id"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Kind"
+            }
+          },
+          {
+            "name": "include_dismissed",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Dismissed"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Page"
+            }
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 25,
+              "title": "Size"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Missing Series Books Admin Api Mapping Missing Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/mapping/missing/refresh": {
+      "post": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Refresh Missing Series Books",
+        "operationId": "refresh_missing_series_books_admin_api_mapping_missing_refresh_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Refresh Missing Series Books Admin Api Mapping Missing Refresh Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/mapping/missing/dismiss-bulk": {
+      "post": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Dismiss Missing Series Books Bulk",
+        "operationId": "dismiss_missing_series_books_bulk_admin_api_mapping_missing_dismiss_bulk_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MissingBooksBulkDismissRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Dismiss Missing Series Books Bulk Admin Api Mapping Missing Dismiss Bulk Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/api/mapping/missing/{missing_id}/dismiss": {
+      "post": {
+        "tags": [
+          "Admin Metadata Mapping"
+        ],
+        "summary": "Dismiss Missing Series Book",
+        "operationId": "dismiss_missing_series_book_admin_api_mapping_missing__missing_id__dismiss_post",
+        "parameters": [
+          {
+            "name": "missing_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Missing Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DismissMissingBookRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Dismiss Missing Series Book Admin Api Mapping Missing  Missing Id  Dismiss Post"
                 }
               }
             }
@@ -8541,6 +9139,11 @@
             "type": "boolean",
             "title": "Writeback",
             "default": true
+          },
+          "background": {
+            "type": "boolean",
+            "title": "Background",
+            "default": false
           }
         },
         "type": "object",
@@ -8856,6 +9459,17 @@
         "type": "object",
         "title": "BookProgressPushRequest"
       },
+      "BookWalkerDownloadRequest": {
+        "properties": {
+          "force": {
+            "type": "boolean",
+            "title": "Force",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "BookWalkerDownloadRequest"
+      },
       "BookWalkerSeriesApplyRequest": {
         "properties": {
           "mappings": {
@@ -8912,6 +9526,11 @@
             "type": "boolean",
             "title": "Writeback",
             "default": true
+          },
+          "background": {
+            "type": "boolean",
+            "title": "Background",
+            "default": false
           }
         },
         "type": "object",
@@ -8975,6 +9594,71 @@
         },
         "type": "object",
         "title": "CalcPagesRequest"
+      },
+      "CatalogManualSearchRequest": {
+        "properties": {
+          "target_type": {
+            "type": "string",
+            "enum": [
+              "book",
+              "series"
+            ],
+            "title": "Target Type",
+            "default": "book"
+          },
+          "query": {
+            "type": "string",
+            "title": "Query"
+          },
+          "volume_number": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Volume Number"
+          },
+          "library_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Library Id"
+          },
+          "providers": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Providers"
+          },
+          "limit": {
+            "type": "integer",
+            "maximum": 30.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "default": 15
+          }
+        },
+        "type": "object",
+        "required": [
+          "query"
+        ],
+        "title": "CatalogManualSearchRequest"
       },
       "ClaimStatusDto": {
         "properties": {
@@ -9095,6 +9779,17 @@
           "name"
         ],
         "title": "CollectionDto"
+      },
+      "DismissMissingBookRequest": {
+        "properties": {
+          "dismissed": {
+            "type": "boolean",
+            "title": "Dismissed",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "DismissMissingBookRequest"
       },
       "EnqueueMappingRequest": {
         "properties": {
@@ -9648,6 +10343,62 @@
               }
             ],
             "title": "Mapping Field Modes"
+          },
+          "mapping_library_providers": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mapping Library Providers"
+          },
+          "mapping_provider_field_modes": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mapping Provider Field Modes"
+          },
+          "mangabaka_update_interval_hours": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mangabaka Update Interval Hours"
+          },
+          "bookwalker_update_interval_hours": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bookwalker Update Interval Hours"
           }
         },
         "type": "object",
@@ -9861,6 +10612,24 @@
           "rule_ids"
         ],
         "title": "MetadataRuleReorderRequest"
+      },
+      "MissingBooksBulkDismissRequest": {
+        "properties": {
+          "ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Ids"
+          },
+          "dismissed": {
+            "type": "boolean",
+            "title": "Dismissed",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "MissingBooksBulkDismissRequest"
       },
       "OAuth2ClientDto": {
         "properties": {

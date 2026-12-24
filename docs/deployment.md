@@ -60,11 +60,17 @@ services:
       - SYNC_PASSWORD=admin_password
       - SYNC_INTERVAL_MINUTES=30
       - USER_SYNC_INTERVAL_MINUTES=5
-      # In-memory image compression (optional, reduces mobile bandwidth)
+      # In-memory image compression & prefetch (optional, reduces mobile bandwidth)
       - IMAGE_COMPRESSION_ENABLED=false
       - IMAGE_COMPRESSION_FORMAT=webp
       - IMAGE_CACHE_TYPE=memory
       - IMAGE_CACHE_MEMORY_MAX_ITEMS=150
+      - IMAGE_PREFETCH_PAGES=2
+      # Memory GC & upstream Grimmory write safety
+      - MEMORY_GC_INTERVAL_MINUTES=15
+      - GRIMMORY_WRITE_CONCURRENCY=1
+      - GRIMMORY_WRITE_DELAY_MS=50
+      - GRIMMORY_PROGRESS_DEBOUNCE_MS=1500
       # HTTPS cookie security (enable when behind a reverse proxy)
       - COOKIE_SECURE=false
 ```
@@ -172,9 +178,10 @@ services:
 
 ---
 
-## 3. Production Security Checklist
+## 3. Production Security & Reliability Checklist
 
 1. **Dedicated Sync Account**: Create a service account in Grimmory specifically for `SYNC_USERNAME` with access to the catalog libraries, instead of reusing personal reader accounts.
-2. **Cookie Security**: Set `COOKIE_SECURE=true` whenever the Admin WebUI is accessed over HTTPS.
+2. **Cookie Security**: Set `COOKIE_SECURE=true` whenever served over HTTPS so `admin_session` and opaque Komga session cookies (`KOMGA-SESSION`, `SESSION`, `remember-me`, stored as SHA-256 hashes in SQLite) carry the `Secure` attribute.
 3. **CORS Restrictions**: If embedding the reader or proxy in external web apps, specify your allowed domains in `CORS_ALLOW_ORIGINS=https://app.example.com` instead of wildcard `*`.
 4. **Internal Network Isolation**: Do not publish Grimmory's port `6060` to the public internet unless required. Let `grimmory-proxy` communicate over Docker's internal bridge network.
+5. **MariaDB 11.6.2+ Snapshot Isolation**: Keep `GRIMMORY_WRITE_CONCURRENCY=1` so the proxy serializes and retries upstream writes automatically. If you still hit `SnapshotIsolationException` (error `1020`) during concurrent UI edits in Grimmory (upstream [grimmory#3165](https://github.com/grimmory-tools/grimmory/issues/3165)), starting MariaDB with `--innodb-snapshot-isolation=OFF` avoids the conflict until upstream retries land.

@@ -11,12 +11,14 @@ A high-performance Python and Docker bridge that translates the **[Grimmory API]
 
 ## Key Highlights
 
-- **Full Komga Protocol Parity**: Emulates Komga v1 & v2 endpoints, Spring Data pagination, multi-column sorting, and complex POST condition queries (`/api/v1/books/list`, `/api/v1/series/list`).
-- **High-Speed Background Sync**: Synchronizes catalog metadata and user reading progress (`read_progress`) into SQLite, providing sub-millisecond reader responses with zero upstream latency.
-- **Strict Multi-User Isolation**: Background catalog indexing uses a dedicated sync service account, while reading sessions, progress tracking, and shelves strictly respect individual user identities.
-- **Smart Page Calculation Engine**: Computes page counts using Calibre's ADE heuristic for novels (EPUB/MOBI/AZW), 1:1 image counting for CBZ/CBR manga, and PDF inspection, writing totals back to Grimmory.
-- **On-the-Fly Image Compression**: Optional WebP/JPEG transcoding with an in-memory LRU cache (`IMAGE_CACHE_TYPE=memory`) for zero SSD write wear.
-- **Modular Admin WebUI**: Password-protected dashboard with operational health stats, book query explorer, problematic file tracking, live streaming logs, and runtime settings management.
+- **Full Komga Protocol Parity**: Emulates Komga v1 & v2 endpoints, Spring Data pagination, multi-column sorting, POST condition queries (`/api/v1/books/list`, `/api/v1/series/list`), Readium WebPub EPUB/PDF manifests & R2 progression, streaming multi-volume series ZIP downloads, and KOReader progress sync.
+- **High-Speed Background Sync**: Synchronizes catalog metadata and user reading progress (`read_progress`) into SQLite (with WAL mode and a shared connection pool), providing sub-millisecond reader responses with zero upstream latency.
+- **Strict Multi-User Isolation & Opaque Sessions**: Background catalog indexing uses a dedicated sync service account, while reading sessions, progress tracking, libraries, and shelves strictly respect individual user identities. Komga session cookies use opaque server-generated IDs persisted as SHA-256 hashes in SQLite.
+- **Smart Page Calculation Engine**: Computes page counts using Calibre's ADE heuristic for novels (EPUB/MOBI/AZW), 1:1 image counting for CBZ/CBR manga, and PDF inspection, with optional upstream `pageCount` writeback (`PAGE_CALC_WRITEBACK_ENABLED`).
+- **External Metadata Mapping Engine (`/mapping`)**: Match series and volumes across **7 providers** (MangaBaka local DB, BOOK☆WALKER daily DB, J-Novel Club, Manga Passion, Open Library, Google Books, and Koakuma) with per-library provider defaults, per-provider field overwrite policies, book-specific BOOK☆WALKER links, grouped Missing Books tracking, and automatic new-volume queueing into Ready for Review.
+- **Taxonomy Browser, Metadata Rules & Automatic Backups**: Browse normalized authors, tags, genres, moods, and publishers; configure user-ordered rewrite, removal, conditional add/remove, description cleanup, and age/content-rating rules with scheduled runs, automatic JSON persistence (`metadata_rules.json` & periodic `metadata_mappings.json` backups), and Full Backup/Restore snapshots.
+- **Memory Optimization, Prefetch & Grimmory DB Safety**: Periodic GC and heap trimming (`MEMORY_GC_INTERVAL_MINUTES`), on-the-fly WebP/JPEG compression with in-memory LRU caching and next-page prefetch (`IMAGE_PREFETCH_PAGES`), plus serialized upstream Grimmory writes with MariaDB `SnapshotIsolationException` retries and rapid page-turn coalescing.
+- **Modular Admin WebUI**: Password-protected dashboard (`/admin`, `/stats`, `/pages`, `/metadata`, `/mapping`, `/users`, `/logs`, `/settings`) with live Memory/GC telemetry, Catalog Hygiene & Metadata Audit, problematic file tracking, live streaming logs, runtime settings management, and Webhook/Discord/ntfy/Pushover notifications.
 
 ---
 

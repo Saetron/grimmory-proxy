@@ -48,11 +48,19 @@ services:
       - METADATA_RULES_ENABLED=true
       - METADATA_RULES_WRITEBACK_ENABLED=false
       - METADATA_RULES_INTERVAL_MINUTES=0
-      # Optional: In-memory image compression (saves mobile reader bandwidth)
+      # Optional: In-memory image compression & prefetch (saves mobile reader bandwidth)
       - IMAGE_COMPRESSION_ENABLED=false
       - IMAGE_COMPRESSION_FORMAT=webp
       - IMAGE_CACHE_TYPE=memory
       - IMAGE_CACHE_MEMORY_MAX_ITEMS=150
+      - IMAGE_PREFETCH_PAGES=2
+      # Memory GC & upstream Grimmory write safety
+      - MEMORY_GC_INTERVAL_MINUTES=15
+      - GRIMMORY_WRITE_CONCURRENCY=1
+      - GRIMMORY_WRITE_DELAY_MS=50
+      - GRIMMORY_PROGRESS_DEBOUNCE_MS=1500
+      # HTTPS cookie security (enable when behind a reverse proxy)
+      - COOKIE_SECURE=false
 
 networks:
   grimmory-net:

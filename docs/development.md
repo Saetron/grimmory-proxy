@@ -58,10 +58,15 @@ Grimmory stores book files, but many EPUBs or archives lack explicit page counts
 - **Validation & Problematic Files (`page_calc_errors`)**: Corrupted files or unreadable downloads are logged with disk path and failure reasons in SQLite, surfaced on `/stats`, and excluded from false-positive defaults.
 - **Upstream Write-Back**: Computed page totals are written back to Grimmory metadata (`pageCount`) using `PUT /api/v1/books/{id}/metadata?replaceMode=REPLACE_WHEN_PROVIDED` to preserve existing tags and author roles.
 
-### 3. Read Tracking & Synchronization
-- Explicit client requests via `PATCH /api/v1/books/{id}/read-progress` update both reading position and reading status badges (`READ`, `READING`, `UNREAD`).
-- When mobile readers stream image pages directly (`GET /api/v1/books/{id}/pages/{pageNumber}`), the proxy tracks reading position asynchronously in the background.
+### 3. Read Tracking, Write Serialization & Coalescing
+- Explicit client requests via `PATCH /api/v1/books/{id}/read-progress` and Readium R2 `/progression` update local SQLite immediately, then sync position, status (`READ`/`READING`/`UNREAD`), and KOReader progress **sequentially** upstream to Grimmory.
+- When mobile readers stream image pages directly (`GET /api/v1/books/{id}/pages/{pageNumber}`), the proxy updates SQLite immediately and coalesces rapid page turns into a leading+trailing-edge upstream sync (`GRIMMORY_PROGRESS_DEBOUNCE_MS`).
+- All mutating calls in `GrimmoryClient` pass through `_write_with_retry()` (global semaphore `GRIMMORY_WRITE_CONCURRENCY`, per-book locks, inter-write pacing `GRIMMORY_WRITE_DELAY_MS`, and jittered backoff on MariaDB `SnapshotIsolationException` / error `1020` / lock conflicts).
 - Background user sync (`user_sync.py`) periodically pulls read state from Grimmory for all active user tokens.
+
+### 4. Security & Memory Management
+- **Opaque Session Cookies**: `komga_auth.py` issues server-generated `secrets.token_urlsafe(32)` IDs for `KOMGA-SESSION`, `SESSION`, and `remember-me`, cached in memory and persisted as SHA-256 hashes in the SQLite `proxy_sessions` table.
+- **Shared SQLite Connection Pool & Periodic GC**: `Database.enable_pool(max_size=4)` reduces per-query thread churn while `shrink_pool_memory()` pops idle connections safely. The periodic GC loop (`MEMORY_GC_INTERVAL_MINUTES`) checkpoints WAL, prunes idle caches/locks, runs gen-2 cyclic GC, and calls glibc `malloc_trim(0)` on Linux.
 
 ---
 
@@ -96,7 +101,7 @@ To run `grimmory-proxy` locally without Docker:
 
 ## Running the Test Suite
 
-The test suite covers authentication, multi-user isolation, Komga DTO parity, image compression, page calculation, and error tracking.
+The test suite (202+ tests) covers authentication, opaque session cookies, multi-user library isolation, Komga DTO parity, metadata rules/mapping, Grimmory write serialization & retries, memory GC, image compression/prefetch, page calculation, and error tracking.
 
 Run all tests:
 ```bash
@@ -106,6 +111,13 @@ pytest
 Run a specific test module:
 ```bash
 pytest tests/test_api.py
+pytest tests/test_security.py
+pytest tests/test_grimmory_write_safety.py
+pytest tests/test_optimizations_and_fixes.py
+pytest tests/test_hygiene_and_automation.py
+pytest tests/test_memory_gc.py
+pytest tests/test_metadata_mapping.py
+pytest tests/test_metadata_rules.py
 pytest tests/test_ui_rework.py
 pytest tests/test_page_calc_errors.py
 pytest tests/test_image_compression.py

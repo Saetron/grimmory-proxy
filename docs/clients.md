@@ -98,17 +98,30 @@ Both Kuro Reader and CDisplayEx support connecting to Komga instances:
 
 ---
 
+## 6. KOReader Progress Sync
+
+KOReader can synchronize reading progress directly through `grimmory-proxy`:
+
+1. Open KOReader → **Progress sync** → **Custom sync server**.
+2. Set the server address to `http://<proxy-ip>:8080` (or `https://proxy.yourdomain.com`).
+3. Log in with your Grimmory username and password (registration via `/koreader/users/create` is intentionally disabled).
+4. Reading progress syncs to both proxy SQLite and upstream Grimmory using KOReader's partial-MD5 document hash.
+
+---
+
 ## Reader Feature Compatibility Matrix
 
 | Feature | Support in `grimmory-proxy` | Notes |
 |---|---|---|
 | **Komga API v1 / v2** | Full Parity | Emulates Spring Data pagination, sorting, and metadata DTOs. |
-| **Stream CBZ / CBR / PDF** | Native | Direct page streaming with in-memory decompression. |
-| **Stream EPUB** | Calibre ADE | Computes synthetic pages (1,024 uncompressed chars/page) for consistent pagination. |
+| **Stream CBZ / CBR / PDF** | Native | Direct page streaming with in-memory decompression and background next-page prefetch (`IMAGE_PREFETCH_PAGES`). |
+| **Stream EPUB & Readium WebPub** | Native / ADE | Supports `/manifest/epub`, `/manifest/pdf`, `/positions`, `/resource/...`, and Calibre ADE synthetic pages (1,024 chars/page). |
+| **Streaming Series ZIP Download** | Native | `GET /api/v1/series/{id}/file` streams multi-volume ZIP archives via `SpooledTemporaryFile`. |
 | **On-the-Fly WebP Transcoding** | Optional | Saves mobile bandwidth when `IMAGE_COMPRESSION_ENABLED=true`. |
-| **Dual Read Tracking** | Automatic | Supports both explicit `PATCH /read-progress` and passive image stream tracking. |
+| **Dual Read Tracking & Coalescing** | Automatic | Supports explicit `PATCH /read-progress`, R2 `/progression`, and passive image stream tracking with rapid page-turn coalescing. |
+| **KOReader Sync** | Native | Supports `/koreader/syncs/progress` (and `/api/koreader/...` aliases) by partial-MD5 document hash. |
 | **Role-Aware Author Filtering** | Native | Supports queries like `?author=Name,writer` across series and books. |
-| **Multi-User Shelves & Readlists** | Strict Isolation | Each user's reading status and progress remains private. |
+| **Multi-User Shelves & Readlists** | Strict Isolation | Each user's reading status, library access, and progress remain private. |
 
 ---
 
