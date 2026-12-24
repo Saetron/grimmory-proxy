@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Homepage Series Sort Controls (`Query Books on Proxy`)**: Restored newest-added-books-first ordering by default (`sort=latest_book_desc`) on `GET /admin/api/series/search` and added a persistent sort dropdown on the dashboard supporting **Newest Books Added**, **Oldest Books Added**, **Name (A → Z / Z → A)**, **Most / Fewest Volumes**, and **Newest Release Date**.
+- **Bidirectional BOOK☆WALKER ↔ MangaBaka Auto-Backlink Toggle**: Added `MAPPING_AUTO_CROSSMATCH_BOOKWALKER_MANGABAKA` (default `true`) to enable or disable automatic offline cross-matching/backlinking in both directions (BOOK☆WALKER → MangaBaka and MangaBaka → BOOK☆WALKER) on `/mapping` and `/settings`. When enabled, applying a MangaBaka match with a BOOK☆WALKER link also queues (or auto-applies, when `MAPPING_AUTO_APPLY_BOOKWALKER_MANGABAKA_URL` is enabled) the matching local BOOK☆WALKER entry offline.
+
 ---
 
 ## [1.14.9] - 2026-12-24

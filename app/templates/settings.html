@@ -366,6 +366,20 @@
             </select>
           </div>
           <div class="form-group" style="margin-bottom: 0;">
+            <label for="mapping_auto_crossmatch_bookwalker_mangabaka">Auto-Backlink BOOK☆WALKER ↔ MangaBaka</label>
+            <select id="mapping_auto_crossmatch_bookwalker_mangabaka" name="mapping_auto_crossmatch_bookwalker_mangabaka" class="form-control">
+              <option value="true" {% if settings.mapping_auto_crossmatch_bookwalker_mangabaka %}selected{% endif %}>Enabled</option>
+              <option value="false" {% if not settings.mapping_auto_crossmatch_bookwalker_mangabaka %}selected{% endif %}>Disabled</option>
+            </select>
+          </div>
+          <div class="form-group" style="margin-bottom: 0;">
+            <label for="mapping_auto_apply_bookwalker_mangabaka_url">Auto-Apply Exact BOOK☆WALKER ↔ MangaBaka URL Matches</label>
+            <select id="mapping_auto_apply_bookwalker_mangabaka_url" name="mapping_auto_apply_bookwalker_mangabaka_url" class="form-control">
+              <option value="true" {% if settings.mapping_auto_apply_bookwalker_mangabaka_url %}selected{% endif %}>Enabled</option>
+              <option value="false" {% if not settings.mapping_auto_apply_bookwalker_mangabaka_url %}selected{% endif %}>Disabled</option>
+            </select>
+          </div>
+          <div class="form-group" style="margin-bottom: 0;">
             <label for="mapping_writeback_enabled">Modification Scope</label>
             <select id="mapping_writeback_enabled" name="mapping_writeback_enabled" class="form-control">
               <option value="true" {% if settings.mapping_writeback_enabled %}selected{% endif %}>Write Back to Grimmory</option>

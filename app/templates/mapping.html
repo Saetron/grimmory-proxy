@@ -233,8 +233,12 @@
           <span>Auto-apply when pasting or dropping a link</span>
         </label>
         <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
+          <input type="checkbox" id="pref-auto-crossmatch-bw-mb" {% if prefs.get('mapping_auto_crossmatch_bookwalker_mangabaka', True) %}checked{% endif %}>
+          <span>Auto-backlink BOOK☆WALKER ↔ MangaBaka</span>
+        </label>
+        <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
           <input type="checkbox" id="pref-auto-apply-bw-mb" {% if prefs.get('mapping_auto_apply_bookwalker_mangabaka_url', False) %}checked{% endif %}>
-          <span>Auto-apply exact BOOK☆WALKER → MangaBaka URL matches</span>
+          <span>Auto-apply exact BOOK☆WALKER ↔ MangaBaka URL matches</span>
         </label>
         <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
           <input type="checkbox" id="pref-writeback" {% if prefs.get('mapping_writeback_enabled', True) %}checked{% endif %}>

@@ -844,6 +844,7 @@ class MetadataMappingService:
     def get_mapping_preferences() -> Dict[str, Any]:
         return {
             "mapping_auto_apply_manual_url": bool(settings.mapping_auto_apply_manual_url),
+            "mapping_auto_crossmatch_bookwalker_mangabaka": bool(settings.mapping_auto_crossmatch_bookwalker_mangabaka),
             "mapping_auto_apply_bookwalker_mangabaka_url": bool(settings.mapping_auto_apply_bookwalker_mangabaka_url),
             "mapping_writeback_enabled": bool(settings.mapping_writeback_enabled),
             "mapping_apply_rules": bool(settings.mapping_apply_rules),
@@ -1542,7 +1543,7 @@ class MetadataMappingService:
                 logger.debug(f"Could not refresh missing books for series {item['target_id']}: {miss_err}")
 
         crossmatch_res: Optional[Dict[str, Any]] = None
-        if sel_prov == "bookwalker" and sel_url:
+        if bool(settings.mapping_auto_crossmatch_bookwalker_mangabaka) and sel_prov == "bookwalker" and sel_url:
             try:
                 local_authors = list(proposed.get("authors") or []) if isinstance(proposed, dict) else []
                 if not local_authors and parsed_targets:
@@ -1563,6 +1564,24 @@ class MetadataMappingService:
                     updated_item = await self.db.get_mapping_queue_item(queue_id) or updated_item
             except Exception as cm_err:
                 logger.debug(f"BOOK☆WALKER → MangaBaka cross-match skipped for {item['target_type']}:{item['target_id']}: {cm_err}")
+        elif bool(settings.mapping_auto_crossmatch_bookwalker_mangabaka) and sel_prov == "mangabaka" and sel_url:
+            try:
+                crossmatch_res = await self.crossmatch_bookwalker_from_mangabaka_target(
+                    target_type=str(item["target_type"]),
+                    target_id=str(item["target_id"]),
+                    mb_url=sel_url,
+                    mb_external_id=item.get("selected_external_id"),
+                    proposed_metadata=proposed if isinstance(proposed, dict) else None,
+                    library_id=int(item.get("library_id") or 1),
+                    target_name=str(item.get("target_name") or ""),
+                    series_name=item.get("series_name"),
+                    volume_number=item.get("volume_number"),
+                    token=token,
+                )
+                if crossmatch_res.get("action") in ("queued_review", "auto_applied"):
+                    updated_item = await self.db.get_mapping_queue_item(queue_id) or updated_item
+            except Exception as cm_err:
+                logger.debug(f"MangaBaka → BOOK☆WALKER cross-match skipped for {item['target_type']}:{item['target_id']}: {cm_err}")
 
         return {
             "status": "applied",
@@ -2109,7 +2128,12 @@ class MetadataMappingService:
                 logger.debug(f"Could not refresh missing books for BookWalker series {sid}: {miss_err}")
 
         crossmatch_res: Optional[Dict[str, Any]] = None
-        if sel_prov == "bookwalker" and "/series/" in series_url.lower() and (book_updates or not fetch_errors):
+        if (
+            bool(settings.mapping_auto_crossmatch_bookwalker_mangabaka)
+            and sel_prov == "bookwalker"
+            and "/series/" in series_url.lower()
+            and (book_updates or not fetch_errors)
+        ):
             try:
                 prop = item.get("proposed_metadata") if isinstance(item.get("proposed_metadata"), dict) else {}
                 authors = list(prop.get("authors") or [])
@@ -2667,6 +2691,135 @@ class MetadataMappingService:
             "removed_volumes": removed_volumes,
             "removed_missing": removed_missing,
             "remaining_providers": [lnk["provider"] for lnk in remaining],
+        }
+
+    async def crossmatch_bookwalker_from_mangabaka_target(
+        self,
+        target_type: str,
+        target_id: str,
+        mb_url: str,
+        mb_external_id: Optional[str],
+        proposed_metadata: Optional[Dict[str, Any]],
+        library_id: int,
+        target_name: str,
+        series_name: Optional[str] = None,
+        volume_number: Optional[float] = None,
+        token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Cross-matches a MangaBaka target to BOOK☆WALKER offline using `series_links` URLs
+        and the local `bkwk-db.sqlite` dump (never performs live HTTP requests).
+        """
+        if not self.bookwalker_provider.is_local_db_available():
+            return {"action": "skipped", "reason": "bookwalker_db_unavailable"}
+
+        ttype = str(target_type).strip().lower()
+        tid = str(target_id).strip()
+        existing_links = await self.db.get_target_provider_links(ttype, tid)
+        if any(lnk["provider"] == "bookwalker" for lnk in existing_links):
+            return {"action": "skipped", "reason": "already_linked"}
+
+        raw_extra = (proposed_metadata.get("extra") or {}) if isinstance(proposed_metadata, dict) else {}
+        candidate_urls: List[str] = []
+        seen_urls: set[str] = set()
+        for raw_link in raw_extra.get("links") or []:
+            u = str(raw_link or "").strip()
+            if u and u not in seen_urls and self.bookwalker_provider.parse_url_info(u):
+                seen_urls.add(u)
+                candidate_urls.append(u)
+
+        if not candidate_urls:
+            mb_id_num: Optional[int] = None
+            ext_str = str(mb_external_id or "").strip()
+            if ext_str.isdigit():
+                mb_id_num = int(ext_str)
+            else:
+                from app.services.metadata_providers.mangabaka import _MB_URL_RE
+                m = _MB_URL_RE.match(str(mb_url or "").strip())
+                if m:
+                    mb_id_num = int(m.group(1) or m.group(2))
+            if mb_id_num is not None and self.mangabaka_provider.is_available():
+                for u in await self.mangabaka_provider.get_bookwalker_urls_for_series_id(mb_id_num):
+                    if u not in seen_urls and self.bookwalker_provider.parse_url_info(u):
+                        seen_urls.add(u)
+                        candidate_urls.append(u)
+
+        if not candidate_urls:
+            return {"action": "no_match"}
+
+        cand: Optional[MetadataCandidate] = None
+        for u in candidate_urls:
+            info = self.bookwalker_provider.parse_url_info(u)
+            if not info:
+                continue
+            found_cand = await asyncio.to_thread(
+                self.bookwalker_provider._fetch_by_code_local_sync,
+                info[0],
+                info[1],
+                ttype,
+                volume_number,
+            )
+            if found_cand is not None:
+                cand = found_cand
+                break
+
+        if cand is None:
+            return {"action": "no_match"}
+
+        cand.confidence = 1.0
+        cand.extra = dict(cand.extra or {})
+        cand.extra["crossmatch_source"] = "url_match"
+        cand.extra["matched_mangabaka_url"] = str(mb_url or "").strip()
+
+        q_item = await self.db.upsert_manual_mapping_item(
+            {
+                "target_type": ttype,
+                "target_id": tid,
+                "library_id": int(library_id or 1),
+                "target_name": target_name,
+                "series_name": series_name,
+                "volume_number": volume_number,
+                "providers": ["bookwalker"],
+            }
+        )
+        q_item = await self.db.update_mapping_queue_item(
+            int(q_item["id"]),
+            {
+                "status": "pending_review",
+                "candidates": [cand.to_dict()],
+                "selected_provider": "bookwalker",
+                "selected_external_id": cand.external_id,
+                "selected_url": cand.url,
+                "confidence": cand.confidence,
+                "proposed_metadata": cand.to_dict(),
+                "error_message": None,
+            },
+        ) or q_item
+
+        if bool(settings.mapping_auto_apply_bookwalker_mangabaka_url):
+            prefs = self.get_mapping_preferences()
+            await self.approve_item(
+                int(q_item["id"]),
+                merge_mode="fill_missing",
+                field_modes=prefs["mapping_field_modes"],
+                apply_rules=bool(prefs["mapping_apply_rules"]),
+                writeback=bool(prefs["mapping_writeback_enabled"]),
+                token=token,
+            )
+            return {
+                "action": "auto_applied",
+                "match_source": "auto_url",
+                "queue_id": int(q_item["id"]),
+                "url": cand.url,
+                "confidence": cand.confidence,
+            }
+
+        return {
+            "action": "queued_review",
+            "match_source": "auto_url",
+            "queue_id": int(q_item["id"]),
+            "url": cand.url,
+            "confidence": cand.confidence,
         }
 
     async def crossmatch_mangabaka_from_bookwalker_target(

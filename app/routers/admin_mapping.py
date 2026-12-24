@@ -82,6 +82,7 @@ class ManualMatchRequest(BaseModel):
 
 class MappingPreferencesRequest(BaseModel):
     mapping_auto_apply_manual_url: Optional[bool] = None
+    mapping_auto_crossmatch_bookwalker_mangabaka: Optional[bool] = None
     mapping_auto_apply_bookwalker_mangabaka_url: Optional[bool] = None
     mapping_writeback_enabled: Optional[bool] = None
     mapping_apply_rules: Optional[bool] = None
@@ -224,6 +225,8 @@ def get_admin_mapping_router(
         updates: Dict[str, Any] = {}
         if body.mapping_auto_apply_manual_url is not None:
             updates["mapping_auto_apply_manual_url"] = body.mapping_auto_apply_manual_url
+        if body.mapping_auto_crossmatch_bookwalker_mangabaka is not None:
+            updates["mapping_auto_crossmatch_bookwalker_mangabaka"] = body.mapping_auto_crossmatch_bookwalker_mangabaka
         if body.mapping_auto_apply_bookwalker_mangabaka_url is not None:
             updates["mapping_auto_apply_bookwalker_mangabaka_url"] = body.mapping_auto_apply_bookwalker_mangabaka_url
         if body.mapping_writeback_enabled is not None:

@@ -1183,6 +1183,7 @@ def get_admin_router(
         request: Request,
         query: Optional[str] = Query(None),
         library_id: Optional[int] = Query(None),
+        sort: str = Query("latest_book_desc"),
         limit: int = Query(24, ge=1, le=100),
         offset: int = Query(0, ge=0),
     ) -> Dict[str, Any]:
@@ -1194,38 +1195,55 @@ def get_admin_router(
             parse_raw_json,
         )
 
+        series_sort_sql = {
+            "latest_book_desc": "bs.latest_book_created DESC, bs.latest_book_id DESC, s.name COLLATE NOCASE ASC, s.id ASC",
+            "latest_book_asc": "CASE WHEN bs.latest_book_created = '' THEN 1 ELSE 0 END ASC, bs.latest_book_created ASC, bs.latest_book_id ASC, s.name COLLATE NOCASE ASC, s.id ASC",
+            "name_asc": "s.name COLLATE NOCASE ASC, s.id ASC",
+            "name_desc": "s.name COLLATE NOCASE DESC, s.id DESC",
+            "books_desc": "bs.active_books_count DESC, bs.latest_book_created DESC, s.name COLLATE NOCASE ASC, s.id ASC",
+            "books_asc": "bs.active_books_count ASC, s.name COLLATE NOCASE ASC, s.id ASC",
+            "release_desc": "CASE WHEN COALESCE(NULLIF(s.release_date, ''), bs.latest_release_date, '') = '' THEN 1 ELSE 0 END ASC, COALESCE(NULLIF(s.release_date, ''), bs.latest_release_date, '') DESC, s.name COLLATE NOCASE ASC, s.id ASC",
+        }
+        sort_key = (sort or "latest_book_desc").strip().lower()
+        if sort_key not in series_sort_sql:
+            sort_key = "latest_book_desc"
+        order_by_sql = series_sort_sql[sort_key]
+
         await require_admin_session(request)
-        clauses: List[str] = [
-            "EXISTS (SELECT 1 FROM books b WHERE b.series_id = s.id AND b.deleted = 0)"
-        ]
+        base_clauses: List[str] = []
         params: List[Any] = []
         if library_id is not None:
-            clauses.append("s.library_id = ?")
+            base_clauses.append("s.library_id = ?")
             params.append(int(library_id))
 
         q_clean = (query or "").strip()
         if q_clean:
             like = f"%{q_clean}%"
             if q_clean.isdigit():
-                clauses.append(
+                base_clauses.append(
                     "(s.name LIKE ? OR s.id = ? OR EXISTS ("
                     "SELECT 1 FROM books b WHERE b.series_id = s.id AND b.deleted = 0 "
                     "AND (b.name LIKE ? OR b.id = ?)))"
                 )
                 params.extend([like, q_clean, like, int(q_clean)])
             else:
-                clauses.append(
+                base_clauses.append(
                     "(s.name LIKE ? OR s.id = ? OR EXISTS ("
                     "SELECT 1 FROM books b WHERE b.series_id = s.id AND b.deleted = 0 "
                     "AND (b.name LIKE ? OR COALESCE(b.raw_json, '') LIKE ?)))"
                 )
                 params.extend([like, q_clean, like, like])
 
-        where_sql = f"WHERE {' AND '.join(clauses)}"
+        count_clauses = [
+            "EXISTS (SELECT 1 FROM books b WHERE b.series_id = s.id AND b.deleted = 0)"
+        ] + base_clauses
+        count_where_sql = f"WHERE {' AND '.join(count_clauses)}"
+        data_where_sql = f"WHERE {' AND '.join(base_clauses)}" if base_clauses else ""
+
         async with db.get_db() as conn:
             conn.row_factory = aiosqlite.Row
             c_cur = await conn.execute(
-                f"SELECT COUNT(*) FROM series s {where_sql}",
+                f"SELECT COUNT(*) FROM series s {count_where_sql}",
                 params,
             )
             c_row = await c_cur.fetchone()
@@ -1239,13 +1257,25 @@ def get_admin_router(
                     s.library_id,
                     COALESCE(l.name, '') AS library_name,
                     s.raw_json,
-                    (SELECT COUNT(*) FROM books b WHERE b.series_id = s.id AND b.deleted = 0) AS active_books_count,
-                    (SELECT GROUP_CONCAT(DISTINCT UPPER(COALESCE(NULLIF(b.book_type, ''), 'EPUB')))
-                     FROM books b WHERE b.series_id = s.id AND b.deleted = 0) AS book_types_csv
+                    bs.active_books_count,
+                    bs.book_types_csv,
+                    bs.latest_book_created
                 FROM series s
+                JOIN (
+                    SELECT
+                        series_id,
+                        COUNT(*) AS active_books_count,
+                        GROUP_CONCAT(DISTINCT UPPER(COALESCE(NULLIF(book_type, ''), 'EPUB'))) AS book_types_csv,
+                        MAX(COALESCE(NULLIF(created, ''), NULLIF(last_modified, ''), '')) AS latest_book_created,
+                        MAX(id) AS latest_book_id,
+                        MAX(COALESCE(NULLIF(released, ''), NULLIF(release_date, ''), '')) AS latest_release_date
+                    FROM books
+                    WHERE deleted = 0
+                    GROUP BY series_id
+                ) bs ON bs.series_id = s.id
                 LEFT JOIN libraries l ON l.id = s.library_id
-                {where_sql}
-                ORDER BY s.name COLLATE NOCASE ASC, s.id ASC
+                {data_where_sql}
+                ORDER BY {order_by_sql}
                 LIMIT ? OFFSET ?
                 """,
                 params + [limit, offset],
@@ -1311,9 +1341,10 @@ def get_admin_router(
                 "language": extract_language(raw),
                 "publisher": extract_publisher(raw),
                 "mapped_providers": mapped_providers,
+                "latest_book_created": r["latest_book_created"] or "",
             })
 
-        return {"series": series_out, "total": total, "limit": limit, "offset": offset}
+        return {"series": series_out, "total": total, "limit": limit, "offset": offset, "sort": sort_key}
 
     @router.get("/admin/api/series/{series_id}/books")
     async def get_series_books_detail_endpoint(

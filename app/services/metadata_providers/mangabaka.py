@@ -672,6 +672,52 @@ class MangaBakaProvider(BaseMetadataProvider):
                 return cand, "auto_title_fallback"
         return None
 
+    def _get_bookwalker_urls_for_series_id_sync(self, series_id: int) -> List[str]:
+        if not self.is_available():
+            return []
+        conn = self._connect_ro()
+        try:
+            resolved_id = int(series_id)
+            candidate_ids = [resolved_id]
+            try:
+                merged = conn.execute(
+                    "SELECT merged_with FROM series_merged WHERE id = ?",
+                    (resolved_id,),
+                ).fetchone()
+                if merged and merged["merged_with"]:
+                    mw = int(merged["merged_with"])
+                    if mw not in candidate_ids:
+                        candidate_ids.insert(0, mw)
+            except sqlite3.Error:
+                pass
+            urls: List[str] = []
+            seen: set[str] = set()
+            for cid in candidate_ids:
+                rows = conn.execute(
+                    "SELECT url FROM series_links WHERE series_id = ? ORDER BY position ASC",
+                    (cid,),
+                ).fetchall()
+                for row in rows:
+                    raw = str(row["url"] or "").strip()
+                    if not raw or raw in seen:
+                        continue
+                    parsed = urlparse(raw)
+                    host = (parsed.hostname or "").lower()
+                    if parsed.scheme.lower() in ("http", "https") and host in (
+                        "bookwalker.com",
+                        "www.bookwalker.com",
+                        "global.bookwalker.jp",
+                    ):
+                        seen.add(raw)
+                        urls.append(raw)
+            return urls
+        finally:
+            conn.close()
+
+    async def get_bookwalker_urls_for_series_id(self, series_id: int) -> List[str]:
+        """Returns deduplicated BOOK☆WALKER URLs linked to a MangaBaka series ID."""
+        return await asyncio.to_thread(self._get_bookwalker_urls_for_series_id_sync, series_id)
+
     async def find_by_bookwalker_url(
         self,
         bw_url: str,

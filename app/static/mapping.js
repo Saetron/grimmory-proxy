@@ -1332,6 +1332,7 @@
           method: "POST",
           body: {
             mapping_auto_apply_manual_url: Boolean(document.getElementById("pref-auto-apply")?.checked),
+            mapping_auto_crossmatch_bookwalker_mangabaka: Boolean(document.getElementById("pref-auto-crossmatch-bw-mb")?.checked),
             mapping_auto_apply_bookwalker_mangabaka_url: Boolean(document.getElementById("pref-auto-apply-bw-mb")?.checked),
             mapping_writeback_enabled: Boolean(document.getElementById("pref-writeback")?.checked),
             mapping_apply_rules: Boolean(document.getElementById("pref-apply-rules")?.checked),
@@ -1343,6 +1344,8 @@
         state.preferences = res.mapping_preferences || state.preferences;
         const manualAuto = document.getElementById("manual-auto-apply");
         if (manualAuto) manualAuto.checked = Boolean(state.preferences.mapping_auto_apply_manual_url);
+        const bwMbCross = document.getElementById("pref-auto-crossmatch-bw-mb");
+        if (bwMbCross) bwMbCross.checked = Boolean(state.preferences.mapping_auto_crossmatch_bookwalker_mangabaka);
         const bwMbAuto = document.getElementById("pref-auto-apply-bw-mb");
         if (bwMbAuto) bwMbAuto.checked = Boolean(state.preferences.mapping_auto_apply_bookwalker_mangabaka_url);
         const inspRules = document.getElementById("insp-apply-rules");

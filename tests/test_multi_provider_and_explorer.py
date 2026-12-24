@@ -109,6 +109,14 @@ def _create_mock_bookwalker_db(path) -> None:
             content_type INTEGER,
             label_id TEXT
         );
+        CREATE TABLE tags (id TEXT PRIMARY KEY, name TEXT, namespace INTEGER, priority INTEGER);
+        CREATE TABLE series_tags (series_id TEXT, tag_id TEXT);
+        CREATE TABLE product_tags (product_id TEXT, tag_id TEXT);
+        CREATE TABLE contributors (id TEXT PRIMARY KEY, name TEXT);
+        CREATE TABLE product_contributors (product_id TEXT, contributor_id TEXT, role INTEGER, name_override TEXT);
+        CREATE TABLE publishers (id TEXT PRIMARY KEY, display_name TEXT);
+        CREATE TABLE labels (id TEXT PRIMARY KEY, name TEXT, publisher_id TEXT);
+        CREATE TABLE product_external_ids (product_id TEXT, source TEXT, type INTEGER, external_id TEXT);
         INSERT INTO series VALUES ('CNT_3XABC123', 'Death''s Daughter and the Ebony Blade', 'Death''s Daughter', '', 'BW desc', 2);
         INSERT INTO products VALUES ('P1', 'CNT_3XABC123', 'CNT_VOL001', 2, 1, 0, 'Death''s Daughter and the Ebony Blade: Volume 1', '', 1, '2021-01-01', 2, NULL);
         INSERT INTO products VALUES ('P10SS', 'CNT_3XABC123', 'CNT_SS001', 2, 1, 0, 'Death''s Daughter Short Stories', '', 10, '2023-01-01', 2, NULL);
@@ -428,5 +436,173 @@ async def test_homepage_series_search_and_books_detail_modal_api(tmp_path):
             links_by_prov = {l["provider"]: l for l in b10["links"]}
             assert links_by_prov["bookwalker"]["scope"] == "book"
             assert links_by_prov["mangabaka"]["scope"] == "series"
+
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_homepage_series_search_sorting_modes(tmp_path):
+    db = Database(str(tmp_path / "sort.db"))
+    await db.connect()
+    await db.upsert_libraries([{"id": 1, "name": "Manga", "paths": []}])
+    await db.upsert_series_batch([
+        {"id": "1-a", "library_id": 1, "name": "Alpha Series", "slug": "alpha", "books_count": 1, "release_date": "2020-01-01"},
+        {"id": "1-b", "library_id": 1, "name": "Bravo Series", "slug": "bravo", "books_count": 3, "release_date": "2024-06-01"},
+        {"id": "1-c", "library_id": 1, "name": "Charlie Series", "slug": "charlie", "books_count": 2, "release_date": "2022-03-01"},
+    ])
+    await db.upsert_books_batch([
+        # Alpha has an old book AND the newest added book -> should be FIRST under latest_book_desc
+        {"id": 1, "series_id": "1-a", "library_id": 1, "name": "Alpha 1", "number": 1.0, "created": "2021-01-01T00:00:00Z"},
+        {"id": 20, "series_id": "1-a", "library_id": 1, "name": "Alpha 2", "number": 2.0, "created": "2026-12-20T10:00:00Z"},
+        # Bravo has 3 books, latest created matches Charlie's timestamp but lower id (15 < 18) -> Charlie beats Bravo on tie
+        {"id": 2, "series_id": "1-b", "library_id": 1, "name": "Bravo 1", "number": 1.0, "created": "2025-05-01T00:00:00Z"},
+        {"id": 3, "series_id": "1-b", "library_id": 1, "name": "Bravo 2", "number": 2.0, "created": "2025-05-02T00:00:00Z"},
+        {"id": 15, "series_id": "1-b", "library_id": 1, "name": "Bravo 3", "number": 3.0, "created": "2026-12-10T10:00:00Z"},
+        {"id": 18, "series_id": "1-c", "library_id": 1, "name": "Charlie 1", "number": 1.0, "created": "2026-12-10T10:00:00Z"},
+    ])
+
+    app = FastAPI()
+    app.include_router(get_admin_router(db, None, None, None))
+
+    with patch("app.routers.admin_webui.require_admin_session", new=AsyncMock(return_value=_admin_user())):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            async def _ids(qs: str):
+                r = await client.get(f"/admin/api/series/search{qs}")
+                assert r.status_code == 200
+                body = r.json()
+                return [s["id"] for s in body["series"]], body["sort"]
+
+            assert await _ids("") == (["1-a", "1-c", "1-b"], "latest_book_desc")
+            assert await _ids("?sort=latest_book_asc") == (["1-b", "1-c", "1-a"], "latest_book_asc")
+            assert await _ids("?sort=name_asc") == (["1-a", "1-b", "1-c"], "name_asc")
+            assert await _ids("?sort=name_desc") == (["1-c", "1-b", "1-a"], "name_desc")
+            assert await _ids("?sort=books_desc") == (["1-b", "1-a", "1-c"], "books_desc")
+            assert await _ids("?sort=books_asc") == (["1-c", "1-a", "1-b"], "books_asc")
+            assert await _ids("?sort=release_desc") == (["1-b", "1-c", "1-a"], "release_desc")
+            assert await _ids("?sort=invalid_mode") == (["1-a", "1-c", "1-b"], "latest_book_desc")
+
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_bidirectional_auto_backlink_toggle(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "mapping_auto_apply_bookwalker_mangabaka_url", False)
+
+    db = Database(str(tmp_path / "backlink.db"))
+    await db.connect()
+    await db.upsert_libraries([{"id": 1, "name": "Light Novels", "paths": []}])
+    await db.upsert_series_batch([
+        {"id": "1-s1", "library_id": 1, "name": "Death's Daughter and the Ebony Blade", "slug": "dd", "books_count": 1},
+        {"id": "1-s2", "library_id": 1, "name": "Death's Daughter Copy", "slug": "dd2", "books_count": 1},
+    ])
+    await db.upsert_books_batch([
+        {
+            "id": 2001,
+            "series_id": "1-s1",
+            "library_id": 1,
+            "name": "Death's Daughter, Vol. 01",
+            "number": 1.0,
+            "book_type": "EPUB",
+            "raw_json": json.dumps({"id": 2001, "metadata": {"title": "Vol 1", "authors": []}}),
+        },
+        {
+            "id": 2002,
+            "series_id": "1-s2",
+            "library_id": 1,
+            "name": "Death's Daughter Copy, Vol. 01",
+            "number": 1.0,
+            "book_type": "EPUB",
+            "raw_json": json.dumps({"id": 2002, "metadata": {"title": "Vol 1", "authors": []}}),
+        },
+    ])
+
+    mb_db = tmp_path / "mb.sqlite"
+    bw_db = tmp_path / "bw.sqlite"
+    _create_mock_mangabaka_db(mb_db)
+    _create_mock_bookwalker_db(bw_db)
+
+    rules_svc = MetadataRuleService(db)
+    svc = MetadataMappingService(db, rules_svc)
+    svc.mangabaka_manager = MangaBakaDumpManager(db_path=str(mb_db))
+    svc.mangabaka_provider = MangaBakaProvider(dump_manager=svc.mangabaka_manager)
+    svc.bookwalker_manager = BookWalkerDumpManager(db_path=str(bw_db))
+    svc.bookwalker_provider = BookWalkerProvider(dump_manager=svc.bookwalker_manager)
+
+    bw_proposed = {
+        "provider": "bookwalker",
+        "external_id": "3XABC123",
+        "url": "https://bookwalker.com/series/3XABC123/",
+        "title": "Death's Daughter and the Ebony Blade",
+        "series_name": "Death's Daughter and the Ebony Blade",
+        "authors": ["Taro Author"],
+        "confidence": 1.0,
+    }
+    mb_proposed = {
+        "provider": "mangabaka",
+        "external_id": "101",
+        "url": "https://mangabaka.org/novel/101",
+        "title": "Death's Daughter and the Ebony Blade",
+        "series_name": "Death's Daughter and the Ebony Blade",
+        "authors": ["Taro Author"],
+        "confidence": 1.0,
+        "extra": {"links": ["https://bookwalker.com/series/3XABC123/deaths-daughter/"]},
+    }
+
+    async def _stage(sid: str, name: str, prov: str, ext_id: str, url: str, proposed: dict) -> int:
+        q = await db.upsert_manual_mapping_item(
+            {"target_type": "series", "target_id": sid, "library_id": 1, "target_name": name, "providers": [prov]}
+        )
+        await db.update_mapping_queue_item(
+            int(q["id"]),
+            {
+                "status": "pending_review",
+                "candidates": [proposed],
+                "selected_provider": prov,
+                "selected_external_id": ext_id,
+                "selected_url": url,
+                "confidence": 1.0,
+                "proposed_metadata": proposed,
+            },
+        )
+        return int(q["id"])
+
+    # 1. Disabled: neither direction auto-backlinks
+    monkeypatch.setattr(settings, "mapping_auto_crossmatch_bookwalker_mangabaka", False)
+    q1 = await _stage("1-s1", "Death's Daughter", "bookwalker", "3XABC123", bw_proposed["url"], bw_proposed)
+    res_bw_off = await svc.approve_item(q1, merge_mode="fill_missing", apply_rules=False, writeback=False)
+    assert res_bw_off["crossmatch"] is None
+
+    q2 = await _stage("1-s2", "Death's Daughter Copy", "mangabaka", "101", mb_proposed["url"], mb_proposed)
+    res_mb_off = await svc.approve_item(q2, merge_mode="fill_missing", apply_rules=False, writeback=False)
+    assert res_mb_off["crossmatch"] is None
+
+    # 2. Enabled: MangaBaka -> BOOK☆WALKER queues BOOK☆WALKER offline, and approving it does not loop back
+    monkeypatch.setattr(settings, "mapping_auto_crossmatch_bookwalker_mangabaka", True)
+    q2_on = await _stage("1-s2", "Death's Daughter Copy", "mangabaka", "101", mb_proposed["url"], mb_proposed)
+    res_mb_on = await svc.approve_item(q2_on, merge_mode="fill_missing", apply_rules=False, writeback=False)
+    assert res_mb_on["crossmatch"] is not None
+    assert res_mb_on["crossmatch"]["action"] == "queued_review"
+    assert res_mb_on["crossmatch"]["match_source"] == "auto_url"
+
+    bw_qid = int(res_mb_on["crossmatch"]["queue_id"])
+    res_bw_followup = await svc.approve_item(bw_qid, merge_mode="fill_missing", apply_rules=False, writeback=False)
+    assert res_bw_followup["crossmatch"]["action"] == "skipped"
+    assert res_bw_followup["crossmatch"]["reason"] == "already_linked"
+
+    # 3. Preferences API persists the new toggle
+    cfg_path = tmp_path / "config.json"
+    monkeypatch.setattr(settings, "config_path", str(cfg_path))
+    monkeypatch.setattr(settings, "mapping_auto_crossmatch_bookwalker_mangabaka", True)
+    app = FastAPI()
+    app.include_router(get_admin_mapping_router(db, svc))
+    with patch("app.routers.admin_mapping.require_admin_session", new=AsyncMock(return_value=_admin_user())):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            r = await client.post(
+                "/admin/api/mapping/preferences",
+                json={"mapping_auto_crossmatch_bookwalker_mangabaka": False},
+            )
+            assert r.status_code == 200
+            assert r.json()["mapping_preferences"]["mapping_auto_crossmatch_bookwalker_mangabaka"] is False
+            assert json.loads(cfg_path.read_text())["mapping_auto_crossmatch_bookwalker_mangabaka"] is False
 
     await db.close()

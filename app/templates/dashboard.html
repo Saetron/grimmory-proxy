@@ -126,6 +126,18 @@
       </div>
       {% endif %}
 
+      <div style="min-width: 195px;">
+        <select id="book-sort-select" class="form-control" style="font-size: 0.85rem;" aria-label="Sort series">
+          <option value="latest_book_desc" selected>Newest Books Added</option>
+          <option value="latest_book_asc">Oldest Books Added</option>
+          <option value="name_asc">Name (A → Z)</option>
+          <option value="name_desc">Name (Z → A)</option>
+          <option value="books_desc">Most Volumes</option>
+          <option value="books_asc">Fewest Volumes</option>
+          <option value="release_desc">Newest Release Date</option>
+        </select>
+      </div>
+
       <button onclick="clearSearch()" class="btn btn-ghost" style="padding: 0.5rem 0.85rem; font-size: 0.85rem;">Clear</button>
     </div>
 
@@ -247,6 +259,9 @@ function clearSearch() {
   if (input) input.value = "";
   const libFilter = document.getElementById("book-library-filter");
   if (libFilter) libFilter.value = "";
+  const sortSelect = document.getElementById("book-sort-select");
+  if (sortSelect) sortSelect.value = "latest_book_desc";
+  try { localStorage.removeItem("dashboard_series_sort"); } catch (e) {}
   searchOffset = 0;
   performBookSearch();
 }
@@ -268,11 +283,12 @@ function nextSearchPage() {
 async function performBookSearch() {
   const query = (document.getElementById("book-search-input")?.value || "").trim();
   const libId = document.getElementById("book-library-filter")?.value || "";
+  const sortVal = document.getElementById("book-sort-select")?.value || "latest_book_desc";
   const grid = document.getElementById("books-grid");
   const emptyEl = document.getElementById("books-empty");
   const countLabel = document.getElementById("search-count-label");
 
-  let url = `/admin/api/series/search?limit=${searchLimit}&offset=${searchOffset}`;
+  let url = `/admin/api/series/search?limit=${searchLimit}&offset=${searchOffset}&sort=${encodeURIComponent(sortVal)}`;
   if (query) url += `&query=${encodeURIComponent(query)}`;
   if (libId) url += `&library_id=${encodeURIComponent(libId)}`;
 
@@ -523,6 +539,19 @@ async function syncBookProgress(bookId, action, btn) {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  const sortSelect = document.getElementById("book-sort-select");
+  if (sortSelect) {
+    try {
+      const savedSort = localStorage.getItem("dashboard_series_sort");
+      if (savedSort && Array.from(sortSelect.options).some(o => o.value === savedSort)) {
+        sortSelect.value = savedSort;
+      }
+    } catch (e) {}
+    sortSelect.addEventListener("change", () => {
+      try { localStorage.setItem("dashboard_series_sort", sortSelect.value); } catch (e) {}
+      resetAndSearchSeries();
+    });
+  }
   performBookSearch();
   const modal = document.getElementById("series-detail-modal");
   document.getElementById("series-modal-close")?.addEventListener("click", closeSeriesModal);
