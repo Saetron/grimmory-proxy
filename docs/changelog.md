@@ -9,15 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-- **Homepage Series Sort Controls (`Query Books on Proxy`)**: Restored newest-added-books-first ordering by default (`sort=latest_book_desc`) on `GET /admin/api/series/search` and added a persistent sort dropdown on the dashboard supporting **Newest Books Added**, **Oldest Books Added**, **Name (A → Z / Z → A)**, **Most / Fewest Volumes**, and **Newest Release Date**.
-- **Bidirectional BOOK☆WALKER ↔ MangaBaka Auto-Backlink Toggle**: Added `MAPPING_AUTO_CROSSMATCH_BOOKWALKER_MANGABAKA` (default `true`) to enable or disable automatic offline cross-matching/backlinking in both directions (BOOK☆WALKER → MangaBaka and MangaBaka → BOOK☆WALKER) on `/mapping` and `/settings`. When enabled, applying a MangaBaka match with a BOOK☆WALKER link also queues (or auto-applies, when `MAPPING_AUTO_APPLY_BOOKWALKER_MANGABAKA_URL` is enabled) the matching local BOOK☆WALKER entry offline.
-
 ---
 
 ## [1.14.9] - 2026-12-24
 
 ### Added
+- **Homepage Series Sort Controls (`Query Books on Proxy`)**: Restored newest-added-books-first ordering by default (`sort=latest_book_desc`) on `GET /admin/api/series/search` and added a persistent sort dropdown on the dashboard supporting **Newest Books Added**, **Oldest Books Added**, **Name (A → Z / Z → A)**, **Most / Fewest Volumes**, and **Newest Release Date**.
+- **Bidirectional BOOK☆WALKER ↔ MangaBaka Auto-Backlink Toggle**: Added `MAPPING_AUTO_CROSSMATCH_BOOKWALKER_MANGABAKA` (default `true`) to enable or disable automatic offline cross-matching/backlinking in both directions (BOOK☆WALKER → MangaBaka and MangaBaka → BOOK☆WALKER) on `/mapping` and `/settings`. When enabled, applying a MangaBaka match with a BOOK☆WALKER link also queues (or auto-applies, when `MAPPING_AUTO_APPLY_BOOKWALKER_MANGABAKA_URL` is enabled) the matching local BOOK☆WALKER entry offline.
 - **Multi-Provider Metadata Links (`target_provider_links`)**: Series and individual books can now link to multiple metadata providers simultaneously (e.g., BOOK☆WALKER + MangaBaka) without overwriting each other. Existing applied queue mappings are automatically backfilled on startup, provider stats count multi-provider coverage, and both `metadata_mappings.json` and Full Backup snapshots export/restore all links.
 - **Deterministic Multi-Provider Reapply & Safe Reject/Unlink**: Reapplying a multi-linked target merges providers in the library's configured order (`mapping_library_providers`) using each provider's `mapping_provider_field_modes`, runs Metadata Rules once, and sends a single combined Grimmory writeback per book. Rejecting a staged second provider restores the queue row to `applied` without losing existing links; unlinking removes only that provider (plus BOOK☆WALKER volume/missing rows when unlinking BOOK☆WALKER).
 - **Automatic & Bulk BOOK☆WALKER → MangaBaka Cross-Matching**: Added offline reverse lookup (`MangaBakaProvider.find_by_bookwalker_url()`) querying `series_links` across `bookwalker.com` and `global.bookwalker.jp` (including `series_merged` redirects and local volume-to-series resolution) with title+author fallback (`confidence >= 0.85`). Runs automatically after BOOK☆WALKER applies and via the **Cross-Match MangaBaka** button in `/mapping` (`POST /admin/api/mapping/crossmatch-bookwalker-mangabaka`), queueing matches into **Ready for Review** by default with an optional `MAPPING_AUTO_APPLY_BOOKWALKER_MANGABAKA_URL` toggle for exact URL matches.
