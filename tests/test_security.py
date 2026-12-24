@@ -146,15 +146,82 @@ def test_safe_redirect_prevents_open_redirect():
 
 
 def test_cookie_sanitization_prevents_injection():
+    import re
     from fastapi import Response
     from app.routers.komga_auth import _set_session_cookies
+    from app.services.auth import _cookie_sessions
 
     # Malicious token attempting header splitting or bad chars
     malicious_session = _session(42, "bad\r\nSet-Cookie: evil=1")
     resp = Response()
     _set_session_cookies(resp, malicious_session)
-    # The set-cookie header value must fall back to safe numeric user_id "42"
     cookie_headers = resp.headers.getlist("set-cookie") if hasattr(resp.headers, "getlist") else [resp.headers.get("set-cookie", "")]
+    assert len(cookie_headers) == 3
+
+    issued_vals = set()
     for h in cookie_headers:
-        assert "\r" not in h and "\n" not in h and "evil" not in h
-        assert "42" in h
+        assert "\r" not in h and "\n" not in h and "evil" not in h and "bad" not in h
+        assert "HttpOnly" in h
+        m = re.match(r"^(?:KOMGA-SESSION|SESSION|remember-me)=([^;]+);", h)
+        assert m is not None
+        val = m.group(1)
+        assert re.fullmatch(r"[A-Za-z0-9_\-]{32,}", val)
+        issued_vals.add(val)
+
+    assert len(issued_vals) == 1
+    opaque_id = next(iter(issued_vals))
+    try:
+        assert opaque_id in _cookie_sessions
+        assert _cookie_sessions[opaque_id][0].user_id == 42
+    finally:
+        _cookie_sessions.pop(opaque_id, None)
+
+
+@pytest.mark.asyncio
+async def test_opaque_cookie_persists_in_sqlite_and_revokes_on_logout():
+    import asyncio
+    from app.main import app, db
+    from app.services.auth import AuthService, _cookie_sessions, _hash_cookie_token
+
+    await db.connect()
+    await db.upsert_user(
+        user_id=742,
+        username="opaque_user",
+        token="upstream_jwt_secret_value",
+        is_admin=False,
+        assigned_libraries=[],
+    )
+    user = _session(742, "upstream_jwt_secret_value")
+    user.username = "opaque_user"
+    AuthService.cache_session(user)
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            r_me = await client.get(
+                "/api/v1/users/me",
+                headers={"Authorization": "Bearer upstream_jwt_secret_value"},
+            )
+            assert r_me.status_code == 200
+            opaque_val = r_me.cookies.get("KOMGA-SESSION")
+            assert opaque_val
+            assert opaque_val != "upstream_jwt_secret_value"
+            assert "upstream_jwt_secret_value" not in r_me.headers.get("set-cookie", "")
+
+            await asyncio.sleep(0.05)
+            # Clear in-memory cookie registry to simulate proxy restart
+            _cookie_sessions.pop(opaque_val, None)
+            assert await db.get_proxy_session_user_id(_hash_cookie_token(opaque_val)) == 742
+
+            resolved = await AuthService.get_session_from_token(opaque_val)
+            assert resolved is not None
+            assert resolved.user_id == 742
+            assert resolved.token == "upstream_jwt_secret_value"
+
+            r_logout = await client.get("/api/logout", cookies={"KOMGA-SESSION": opaque_val})
+            assert r_logout.status_code == 204
+            await asyncio.sleep(0.05)
+            assert opaque_val not in _cookie_sessions
+            assert await db.get_proxy_session_user_id(_hash_cookie_token(opaque_val)) is None
+    finally:
+        await db.delete_proxy_sessions_for_user(742)
+        AuthService.purge_user_sessions(742)

@@ -1,6 +1,6 @@
 import asyncio
 import logging
-import re
+import secrets
 from typing import Dict, List
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
@@ -68,15 +68,9 @@ def _map_user_to_dto(user: UserSession) -> UserDto:
     )
 
 
-_SAFE_COOKIE_VAL_RE = re.compile(r"^[A-Za-z0-9_\-\.~]{1,1024}$")
-
-
 def _set_session_cookies(response: Response, user: UserSession) -> None:
-    token_str = (user.token or "").strip()
-    if token_str and _SAFE_COOKIE_VAL_RE.fullmatch(token_str):
-        cookie_val = token_str
-    else:
-        cookie_val = str(int(user.user_id))
+    cookie_val = secrets.token_urlsafe(32)
+    AuthService.register_cookie_session(cookie_val, user, max_age_seconds=86400 * 30)
 
     for name in ["KOMGA-SESSION", "SESSION", "remember-me"]:
         response.set_cookie(
@@ -182,13 +176,14 @@ async def set_cookie_login(
 
 
 @router.get("/api/logout", status_code=status.HTTP_204_NO_CONTENT, operation_id="logout_get")
-async def logout(response: Response) -> Response:
+async def logout(request: Request, response: Response) -> Response:
     for name in ["KOMGA-SESSION", "SESSION", "remember-me"]:
+        AuthService.revoke_cookie_session(request.cookies.get(name))
         response.delete_cookie(key=name)
     response.status_code = status.HTTP_204_NO_CONTENT
     return response
 
 
 @router.post("/api/logout", status_code=status.HTTP_204_NO_CONTENT, operation_id="logout_post")
-async def logout_post(response: Response) -> Response:
-    return await logout(response)
+async def logout_post(request: Request, response: Response) -> Response:
+    return await logout(request, response)

@@ -7,7 +7,7 @@ import logging
 import secrets
 import time
 from datetime import datetime, timezone, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from fastapi import Depends, HTTPException, Request, Response, status
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
@@ -22,6 +22,8 @@ security_basic = HTTPBasic(auto_error=False)
 
 # In-memory session cache: token/session_key -> UserSession
 _active_sessions: Dict[str, UserSession] = {}
+# Opaque cookie sessions: cookie_id -> (UserSession, cookie_expires_at)
+_cookie_sessions: Dict[str, Tuple[UserSession, datetime]] = {}
 # Cache keyed-hash(username, password) -> token for quick Basic Auth re-use
 _credential_tokens: Dict[str, str] = {}
 _last_user_touch: Dict[int, float] = {}
@@ -29,6 +31,11 @@ _last_user_touch: Dict[int, float] = {}
 # Per-process random key for hashing cached credentials
 _CREDENTIAL_CACHE_KEY = secrets.token_bytes(32)
 _MAX_CACHED_SESSIONS = 5000
+_MAX_COOKIE_SESSIONS_PER_USER = 16
+
+
+def _hash_cookie_token(cookie_id: str) -> str:
+    return hashlib.sha256(cookie_id.encode("utf-8")).hexdigest()
 
 # Failed-login throttling (per client IP + username)
 _failed_logins: Dict[str, List[float]] = {}
@@ -74,8 +81,55 @@ class AuthService:
         now = datetime.now(timezone.utc)
         for token in [t for t, s in list(_active_sessions.items()) if s.expires_at <= now]:
             _active_sessions.pop(token, None)
+        for cid in [c for c, (_, exp) in list(_cookie_sessions.items()) if exp <= now]:
+            _cookie_sessions.pop(cid, None)
         for key in [k for k, t in list(_credential_tokens.items()) if t not in _active_sessions]:
             _credential_tokens.pop(key, None)
+
+    @classmethod
+    def register_cookie_session(
+        cls,
+        cookie_id: str,
+        session: UserSession,
+        max_age_seconds: int = 86400 * 30,
+    ) -> None:
+        """Registers an opaque server-generated cookie ID mapped to `session`."""
+        now = datetime.now(timezone.utc)
+        expires_at = now + timedelta(seconds=max(60, int(max_age_seconds)))
+        if len(_cookie_sessions) >= _MAX_CACHED_SESSIONS:
+            cls._prune_expired()
+        user_cookie_ids = [cid for cid, (s, _) in _cookie_sessions.items() if s.user_id == session.user_id]
+        while len(user_cookie_ids) >= _MAX_COOKIE_SESSIONS_PER_USER:
+            oldest = user_cookie_ids.pop(0)
+            _cookie_sessions.pop(oldest, None)
+        _cookie_sessions[cookie_id] = (session, expires_at)
+        try:
+            loop = asyncio.get_running_loop()
+            from app.main import db
+
+            token_hash = _hash_cookie_token(cookie_id)
+            loop.create_task(db.upsert_proxy_session(token_hash, session.user_id, expires_at.isoformat()))
+        except RuntimeError:
+            pass
+        except Exception as e:
+            logger.debug(f"Could not persist proxy cookie session: {e}")
+
+    @classmethod
+    def revoke_cookie_session(cls, cookie_id: Optional[str]) -> None:
+        """Revokes an opaque server-generated cookie ID from memory and SQLite."""
+        if not cookie_id:
+            return
+        _cookie_sessions.pop(cookie_id, None)
+        try:
+            loop = asyncio.get_running_loop()
+            from app.main import db
+
+            token_hash = _hash_cookie_token(cookie_id)
+            loop.create_task(db.delete_proxy_session(token_hash))
+        except RuntimeError:
+            pass
+        except Exception as e:
+            logger.debug(f"Could not revoke proxy cookie session: {e}")
 
     @classmethod
     def prune_stale_state(cls) -> int:
@@ -84,6 +138,10 @@ class AuthService:
         expired_tokens = [t for t, s in list(_active_sessions.items()) if s.expires_at <= now_dt]
         for token in expired_tokens:
             _active_sessions.pop(token, None)
+            removed += 1
+        expired_cookies = [c for c, (_, exp) in list(_cookie_sessions.items()) if exp <= now_dt]
+        for cid in expired_cookies:
+            _cookie_sessions.pop(cid, None)
             removed += 1
         for key in [k for k, t in list(_credential_tokens.items()) if t not in _active_sessions]:
             _credential_tokens.pop(key, None)
@@ -147,10 +205,26 @@ class AuthService:
         for token in tokens_to_remove:
             _active_sessions.pop(token, None)
 
+        cookies_to_remove = [
+            cid for cid, (session, _) in list(_cookie_sessions.items())
+            if session.user_id == user_id
+        ]
+        for cid in cookies_to_remove:
+            _cookie_sessions.pop(cid, None)
+        try:
+            loop = asyncio.get_running_loop()
+            from app.main import db
+
+            loop.create_task(db.delete_proxy_sessions_for_user(user_id))
+        except RuntimeError:
+            pass
+        except Exception:
+            pass
+
         # Credential cache entries are hashed, so match them via the token they resolve to.
         for key in [k for k, t in list(_credential_tokens.items()) if t in tokens_to_remove]:
             _credential_tokens.pop(key, None)
-        return len(tokens_to_remove)
+        return len(tokens_to_remove) + len(cookies_to_remove)
 
     @classmethod
     async def touch_user_activity(cls, user_id: int) -> None:
@@ -225,9 +299,47 @@ class AuthService:
 
     @classmethod
     async def get_session_from_token(cls, token: str) -> Optional[UserSession]:
+        cookie_entry = _cookie_sessions.get(token)
+        if cookie_entry is not None:
+            session, exp = cookie_entry
+            if exp > datetime.now(timezone.utc):
+                return session
+            _cookie_sessions.pop(token, None)
+
         cached = cls.get_cached_session(token)
         if cached:
             return cached
+
+        # Check persisted opaque cookie sessions (survive proxy restarts)
+        try:
+            from app.main import db
+            proxy_uid = await db.get_proxy_session_user_id(_hash_cookie_token(token))
+            if proxy_uid is not None:
+                user_row = await db.get_user_by_id(proxy_uid)
+                if user_row:
+                    assigned_libs = []
+                    try:
+                        assigned_libs = json.loads(user_row.get("assigned_libraries") or "[]")
+                    except Exception:
+                        pass
+                    user_token = user_row.get("token") or ""
+                    if settings.sync_username and user_row["username"] == settings.sync_username:
+                        try:
+                            user_token = await grimmory_client.get_sync_token()
+                        except Exception:
+                            pass
+                    session = UserSession(
+                        user_id=user_row["id"],
+                        username=user_row["username"],
+                        token=user_token,
+                        is_admin=bool(user_row["is_admin"]),
+                        assigned_library_ids=assigned_libs,
+                        expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+                    )
+                    _cookie_sessions[token] = (session, datetime.now(timezone.utc) + timedelta(days=30))
+                    return session
+        except Exception as e:
+            logger.debug(f"Error checking SQLite proxy_sessions for token: {e}")
 
         # Check SQLite if user was previously stored with this token
         try:

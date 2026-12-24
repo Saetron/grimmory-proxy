@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Aligned `MetadataRuleService.push_writebacks()` concurrency with `grimmory_write_concurrency` and recognized MariaDB `SnapshotIsolationException` / deadlock markers in `_is_retryable_writeback_error()`.
   - Gated background `pageCount` metadata writebacks in `PageCalculator` behind `page_calc_writeback_enabled`.
 
+### Security
+- **Opaque Komga Session Cookies (CodeQL `py/cookie-injection` #21)**: Replaced echoing upstream `user.token` into `KOMGA-SESSION`, `SESSION`, and `remember-me` cookies in `app/routers/komga_auth.py` with opaque server-generated IDs (`secrets.token_urlsafe(32)`), tracked in memory and persisted as SHA-256 hashes in the new SQLite `proxy_sessions` table. Logout (`/api/logout`) and session purges revoke cookies from both memory and SQLite.
+
 ---
 
 ## [1.14.8] - 2026-12-23

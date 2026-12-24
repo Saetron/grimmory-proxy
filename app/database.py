@@ -81,6 +81,15 @@ CREATE TABLE IF NOT EXISTS users (
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS proxy_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_proxy_sessions_user ON proxy_sessions(user_id);
+
 CREATE TABLE IF NOT EXISTS read_progress (
     user_id INTEGER NOT NULL,
     book_id INTEGER NOT NULL,
@@ -2121,6 +2130,60 @@ class Database:
             cursor = await db.execute("SELECT * FROM users WHERE token = ?", (token,))
             row = await cursor.fetchone()
             return dict(row) if row else None
+
+    async def upsert_proxy_session(self, token_hash: str, user_id: int, expires_at: str) -> None:
+        async with self.write_db() as db:
+            await db.execute(
+                """
+                INSERT INTO proxy_sessions (token_hash, user_id, expires_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(token_hash) DO UPDATE SET
+                    user_id = excluded.user_id,
+                    expires_at = excluded.expires_at
+                """,
+                (token_hash, int(user_id), expires_at),
+            )
+            await db.commit()
+
+    async def get_proxy_session_user_id(self, token_hash: str) -> Optional[int]:
+        if not token_hash:
+            return None
+        async with self.get_db() as db:
+            cursor = await db.execute(
+                "SELECT user_id, expires_at FROM proxy_sessions WHERE token_hash = ?",
+                (token_hash,),
+            )
+            row = await cursor.fetchone()
+        if not row:
+            return None
+        user_id, expires_at = int(row[0]), str(row[1] or "")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if not expires_at or expires_at <= now_iso:
+            await self.delete_proxy_session(token_hash)
+            return None
+        return user_id
+
+    async def delete_proxy_session(self, token_hash: str) -> None:
+        if not token_hash:
+            return
+        async with self.write_db() as db:
+            await db.execute("DELETE FROM proxy_sessions WHERE token_hash = ?", (token_hash,))
+            await db.commit()
+
+    async def delete_proxy_sessions_for_user(self, user_id: int) -> None:
+        async with self.write_db() as db:
+            await db.execute("DELETE FROM proxy_sessions WHERE user_id = ?", (int(user_id),))
+            await db.commit()
+
+    async def prune_expired_proxy_sessions(self) -> int:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        async with self.write_db() as db:
+            cursor = await db.execute(
+                "DELETE FROM proxy_sessions WHERE expires_at <= ?",
+                (now_iso,),
+            )
+            await db.commit()
+            return cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
 
     async def get_all_users(self) -> List[Dict[str, Any]]:
         async with self.get_db() as db:
