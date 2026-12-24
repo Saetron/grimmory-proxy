@@ -805,6 +805,7 @@ class Database:
             except Exception:
                 pass
             for alter_sql in (
+                "ALTER TABLE books ADD COLUMN release_date TEXT",
                 "ALTER TABLE books ADD COLUMN age_rating INTEGER",
                 "ALTER TABLE books ADD COLUMN upstream_raw_json TEXT",
                 "ALTER TABLE series ADD COLUMN age_rating INTEGER",

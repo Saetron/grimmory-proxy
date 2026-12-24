@@ -485,6 +485,45 @@ async def test_homepage_series_search_sorting_modes(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_series_search_migrates_legacy_books_without_release_date(tmp_path):
+    legacy_db_path = tmp_path / "legacy_no_rel_date.db"
+    raw = sqlite3.connect(str(legacy_db_path))
+    raw.executescript(
+        """
+        CREATE TABLE libraries (id INTEGER PRIMARY KEY, name TEXT NOT NULL, root TEXT, organization_mode TEXT, raw_json TEXT, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE series (id TEXT PRIMARY KEY, library_id INTEGER NOT NULL, name TEXT NOT NULL, slug TEXT NOT NULL, sort_title TEXT, books_count INTEGER DEFAULT 0, created TEXT, last_modified TEXT, release_date TEXT, age_rating INTEGER, raw_json TEXT, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE books (id INTEGER PRIMARY KEY, series_id TEXT NOT NULL, library_id INTEGER NOT NULL, name TEXT NOT NULL, number REAL DEFAULT 1.0, book_type TEXT, file_path TEXT, file_size_kb INTEGER DEFAULT 0, page_count INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0, released TEXT, koreader_hash TEXT, created TEXT, last_modified TEXT, age_rating INTEGER, upstream_raw_json TEXT, raw_json TEXT, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+        INSERT INTO libraries (id, name) VALUES (1, 'Manga');
+        INSERT INTO series (id, library_id, name, slug, books_count) VALUES ('1-leg', 1, 'Legacy Series', 'legacy', 1);
+        INSERT INTO books (id, series_id, library_id, name, number, deleted, released, created) VALUES (10, '1-leg', 1, 'Legacy Vol. 1', 1.0, 0, '2024-01-01', '2024-01-02T00:00:00Z');
+        """
+    )
+    raw.commit()
+    raw.close()
+
+    db = Database(str(legacy_db_path))
+    await db.connect()
+
+    # Confirm migration added books.release_date
+    async with db.get_db() as conn:
+        cols = [r[1] for r in await (await conn.execute("PRAGMA table_info(books)")).fetchall()]
+    assert "release_date" in cols
+
+    app = FastAPI()
+    app.include_router(get_admin_router(db, None, None, None))
+    with patch("app.routers.admin_webui.require_admin_session", new=AsyncMock(return_value=_admin_user())):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            r = await client.get("/admin/api/series/search?sort=latest_book_desc")
+            assert r.status_code == 200
+            assert [s["id"] for s in r.json()["series"]] == ["1-leg"]
+            r_rel = await client.get("/admin/api/series/search?sort=release_desc")
+            assert r_rel.status_code == 200
+            assert [s["id"] for s in r_rel.json()["series"]] == ["1-leg"]
+
+    await db.close()
+
+
+@pytest.mark.asyncio
 async def test_bidirectional_auto_backlink_toggle(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "mapping_auto_apply_bookwalker_mangabaka_url", False)
 

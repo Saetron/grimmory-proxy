@@ -1268,7 +1268,7 @@ def get_admin_router(
                         GROUP_CONCAT(DISTINCT UPPER(COALESCE(NULLIF(book_type, ''), 'EPUB'))) AS book_types_csv,
                         MAX(COALESCE(NULLIF(created, ''), NULLIF(last_modified, ''), '')) AS latest_book_created,
                         MAX(id) AS latest_book_id,
-                        MAX(COALESCE(NULLIF(released, ''), NULLIF(release_date, ''), '')) AS latest_release_date
+                        MAX(COALESCE(NULLIF(released, ''), '')) AS latest_release_date
                     FROM books
                     WHERE deleted = 0
                     GROUP BY series_id
