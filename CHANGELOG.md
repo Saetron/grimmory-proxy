@@ -11,6 +11,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.14.9] - 2026-12-24
+
+### Added
+- **Upstream Grimmory Write Serialization & Conflict Protection**: Added configurable settings (`GRIMMORY_WRITE_CONCURRENCY=1`, `GRIMMORY_WRITE_DELAY_MS=50`, `GRIMMORY_PROGRESS_DEBOUNCE_MS=1500`, `PAGE_CALC_WRITEBACK_ENABLED=true`) in `app/config.py`, `Dockerfile`, and `/settings` to prevent overlapping MariaDB transactions and `SnapshotIsolationException` (error `1020`) conflicts when editing metadata in Grimmory (see upstream `grimmory-tools/grimmory#3165` / `#3415`).
+
+### Fixed
+- **Grimmory Database Lockups / `SnapshotIsolationException` Contention**:
+  - Routed all mutating Grimmory API calls in `GrimmoryClient` (`update_book_metadata`, `consolidate_metadata`, `update_read_progress`, `update_read_status`, `reset_read_progress`, `create_reading_session`, `update_koreader_progress`) through a global write semaphore, per-book lock, minimum inter-write pause, and automatic jittered backoff retries on transient DB/lock conflicts (`409`, `423`, `429`, `5xx`, and `400` responses containing `SnapshotIsolation` / error `1020` / deadlock markers).
+  - Eliminated concurrent progress/status/KOReader writes on the same book by sequencing `update_read_progress` → `update_read_status` → `send_koreader_progress_sync()` in `komga_progress.py` and `komga_books.py`, and replacing `asyncio.gather()` in `_sync_series_books_read_to_grimmory()` with sequential updates followed by a single status update.
+  - Added leading+trailing-edge coalescing for rapid page-turn upstream progress syncs in `komga_books.py` (local SQLite still updates immediately; first page turn and book completion flush with zero delay).
+  - Aligned `MetadataRuleService.push_writebacks()` concurrency with `grimmory_write_concurrency` and recognized MariaDB `SnapshotIsolationException` / deadlock markers in `_is_retryable_writeback_error()`.
+  - Gated background `pageCount` metadata writebacks in `PageCalculator` behind `page_calc_writeback_enabled`.
+
+---
+
 ## [1.14.8] - 2026-12-23
 
 ### Added
@@ -736,7 +751,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-[Unreleased]: https://github.com/Saetron/grimmory-proxy/compare/v1.14.8...HEAD
+[Unreleased]: https://github.com/Saetron/grimmory-proxy/compare/v1.14.9...HEAD
+[1.14.9]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.9
 [1.14.8]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.8
 [1.14.7]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.7
 [1.14.6]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.6

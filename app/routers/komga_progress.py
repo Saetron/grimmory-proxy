@@ -2,7 +2,7 @@ import asyncio
 from datetime import datetime, timezone
 import json
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, status
 
 from app.clients.grimmory import grimmory_client
@@ -19,7 +19,7 @@ from app.services.auth import AuthService
 from app.services.filter_utils import require_library_access
 from app.services.koreader_utils import (
     build_grimmory_progress_request,
-    schedule_koreader_progress_sync,
+    send_koreader_progress_sync,
 )
 from app.services.mapper import KomgaMapper, parse_raw_json
 from app.services.reading_sessions import reading_session_tracker
@@ -44,7 +44,12 @@ async def _reset_book_progress_on_grimmory(book_ids: List[int], token: Optional[
 
 
 async def _sync_book_progress_to_grimmory(
-    req: Any, book_id: int, completed: bool, token: str, username: str
+    req: Any,
+    book_id: int,
+    completed: bool,
+    token: Optional[str],
+    username: str,
+    koreader_sync: Optional[Tuple[Optional[Dict[str, Any]], int, int, float]] = None,
 ) -> None:
     try:
         success = await grimmory_client.update_read_progress(req, token=token)
@@ -53,10 +58,15 @@ async def _sync_book_progress_to_grimmory(
             logger.warning(f"Failed to update progress on Grimmory for book {book_id} and user {username}")
     except Exception as e:
         logger.warning(f"Error calling Grimmory update_read_progress for book {book_id}: {e}")
+    if koreader_sync is not None:
+        rec, page_num, page_count, percentage = koreader_sync
+        await send_koreader_progress_sync(rec, book_id, page_num, page_count, percentage, token)
 
 
-async def _sync_series_books_read_to_grimmory(token: str, books: List[Dict[str, Any]], date_finished: str) -> None:
-    tasks = []
+async def _sync_series_books_read_to_grimmory(
+    token: Optional[str], books: List[Dict[str, Any]], date_finished: str
+) -> None:
+    """Sequentially updates progress for each book, then sets READ status once to avoid DB snapshot conflicts."""
     book_ids = [b["id"] for b in books]
     for b in books:
         p_count = b.get("page_count", 0) or 1
@@ -67,13 +77,15 @@ async def _sync_series_books_read_to_grimmory(token: str, books: List[Dict[str, 
             completed=True,
             timestamp=date_finished,
         )
-        tasks.append(grimmory_client.update_read_progress(req, token=token))
-    tasks.append(grimmory_client.update_read_status(book_ids, "READ", token=token))
-    if tasks:
         try:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await grimmory_client.update_read_progress(req, token=token)
         except Exception as e:
-            logger.debug(f"Background series read sync to Grimmory encountered error: {e}")
+            logger.debug(f"Background series read progress sync failed for book {b['id']}: {e}")
+    if book_ids:
+        try:
+            await grimmory_client.update_read_status(book_ids, "READ", token=token)
+        except Exception as e:
+            logger.debug(f"Background series read status sync encountered error: {e}")
 
 
 def get_progress_router(db: Database) -> APIRouter:
@@ -233,7 +245,14 @@ def get_progress_router(db: Database) -> APIRouter:
         )
 
         asyncio.create_task(
-            _sync_book_progress_to_grimmory(req, book_id, completed, _effective_user_token(user), user.username)
+            _sync_book_progress_to_grimmory(
+                req,
+                book_id,
+                completed,
+                _effective_user_token(user),
+                user.username,
+                koreader_sync=(record, page_num, page_count, percentage),
+            )
         )
         await asyncio.sleep(0)
 
@@ -246,8 +265,6 @@ def get_progress_router(db: Database) -> APIRouter:
             progress=percentage,
             completed=completed,
         )
-
-        schedule_koreader_progress_sync(record, book_id, page_num, page_count, percentage, _effective_user_token(user))
 
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -573,7 +590,14 @@ def get_progress_router(db: Database) -> APIRouter:
             cfi=cfi,
         )
         asyncio.create_task(
-            _sync_book_progress_to_grimmory(req, book_id, completed, _effective_user_token(user), user.username)
+            _sync_book_progress_to_grimmory(
+                req,
+                book_id,
+                completed,
+                _effective_user_token(user),
+                user.username,
+                koreader_sync=(record, page_num, page_count, percentage),
+            )
         )
         await asyncio.sleep(0)
 
@@ -586,8 +610,6 @@ def get_progress_router(db: Database) -> APIRouter:
             progress=percentage,
             completed=completed,
         )
-
-        schedule_koreader_progress_sync(record, book_id, page_num, page_count, percentage, _effective_user_token(user))
 
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 

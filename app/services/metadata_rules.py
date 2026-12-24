@@ -219,13 +219,28 @@ def find_taxonomy_duplicates(items: List[Dict[str, Any]], kind: str) -> List[Dic
     return groups
 
 
+_RETRYABLE_DB_CONFLICT_MARKERS = (
+    "snapshotisolation",
+    "record has changed",
+    "1020",
+    "deadlock",
+    "lock wait timeout",
+    "try restarting transaction",
+    "could not execute statement",
+    "optimisticlock",
+    "objectoptimisticlockingfailure",
+)
+
+
 def _is_retryable_writeback_error(exc: Exception) -> Tuple[bool, str]:
     """Classifies upstream Grimmory writeback exceptions as transient/retryable vs permanent."""
     if isinstance(exc, httpx.HTTPStatusError):
         code = exc.response.status_code
         body_snippet = (exc.response.text or "").strip().replace("\n", " ")[:120]
+        lower_body = body_snippet.lower()
         detail = f"HTTP {code}" + (f" ({body_snippet})" if body_snippet else "")
-        return (code in RETRYABLE_WRITEBACK_STATUS_CODES), detail
+        is_db_conflict = code == 400 and any(m in lower_body for m in _RETRYABLE_DB_CONFLICT_MARKERS)
+        return (code in RETRYABLE_WRITEBACK_STATUS_CODES or is_db_conflict), detail
     if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, TimeoutError)):
         return True, exc.__class__.__name__
     return False, str(exc)
@@ -2384,8 +2399,8 @@ class MetadataRuleService:
         if not items:
             return 0, 0
 
-        # Cap concurrent PUT /metadata requests to reduce Grimmory JPA/DB contention
-        concurrency = min(max(1, settings.sync_concurrency), 3)
+        # Bound concurrent PUT /metadata requests to match global Grimmory write serialization
+        concurrency = max(1, int(getattr(settings, "grimmory_write_concurrency", 1) or 1))
         sem = asyncio.Semaphore(concurrency)
         total_attempts = 1 + max(0, int(max_retries))
         written = 0

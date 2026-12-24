@@ -28,7 +28,7 @@ from app.services.filter_utils import (
 from app.services.image_compressor import image_compressor
 from app.services.koreader_utils import (
     build_grimmory_progress_request,
-    schedule_koreader_progress_sync,
+    send_koreader_progress_sync,
 )
 from app.services.mapper import KomgaMapper, parse_raw_json
 from app.services.page_calculator import PageCalculator
@@ -37,6 +37,9 @@ from app.services.reading_sessions import reading_session_tracker
 logger = logging.getLogger("grimmory_proxy.komga_books")
 
 _page_progress_locks: Dict[tuple, asyncio.Lock] = {}
+_pending_upstream_progress: Dict[tuple, Dict[str, Any]] = {}
+_upstream_progress_tasks: Dict[tuple, asyncio.Task] = {}
+_upstream_progress_flush_events: Dict[tuple, asyncio.Event] = {}
 
 
 def prune_page_progress_locks() -> int:
@@ -45,7 +48,72 @@ def prune_page_progress_locks() -> int:
         if not lock.locked():
             _page_progress_locks.pop(key, None)
             removed += 1
+    for key, task in list(_upstream_progress_tasks.items()):
+        if task.done():
+            _upstream_progress_tasks.pop(key, None)
+            if key not in _pending_upstream_progress:
+                _upstream_progress_flush_events.pop(key, None)
+            removed += 1
+    for key in list(_upstream_progress_flush_events.keys()):
+        if key not in _upstream_progress_tasks and key not in _pending_upstream_progress:
+            _upstream_progress_flush_events.pop(key, None)
+            removed += 1
     return removed
+
+
+async def _drain_upstream_page_progress(lock_key: tuple) -> None:
+    """
+    Drains coalesced page-turn progress updates for a single (user_id, book_id).
+    Leading edge flushes immediately; subsequent rapid page turns coalesce into
+    a single trailing update after `grimmory_progress_debounce_ms`. Completion
+    wakes any active cooldown immediately.
+    """
+    try:
+        while True:
+            payload = _pending_upstream_progress.pop(lock_key, None)
+            if payload is None:
+                break
+            b_id = payload["book_id"]
+            completed = payload["completed"]
+            eff_token = payload["token"]
+            try:
+                await grimmory_client.update_read_progress(payload["req"], token=eff_token)
+                await grimmory_client.update_read_status(
+                    [b_id], "READ" if completed else "READING", token=eff_token
+                )
+            except Exception as e:
+                logger.debug(f"Error syncing page progress to Grimmory for book {b_id}: {e}")
+            await send_koreader_progress_sync(
+                payload["record"],
+                b_id,
+                payload["page"],
+                payload["page_count"],
+                payload["percentage"],
+                eff_token,
+            )
+
+            if completed:
+                continue
+
+            debounce_ms = max(0, int(getattr(settings, "grimmory_progress_debounce_ms", 0) or 0))
+            if debounce_ms > 0:
+                ev = _upstream_progress_flush_events.get(lock_key)
+                if ev is None:
+                    ev = asyncio.Event()
+                    _upstream_progress_flush_events[lock_key] = ev
+                ev.clear()
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=debounce_ms / 1000.0)
+                except asyncio.TimeoutError:
+                    pass
+    finally:
+        cur_task = asyncio.current_task()
+        if _upstream_progress_tasks.get(lock_key) is cur_task:
+            _upstream_progress_tasks.pop(lock_key, None)
+        if lock_key not in _pending_upstream_progress:
+            _upstream_progress_flush_events.pop(lock_key, None)
+        elif lock_key not in _upstream_progress_tasks:
+            _upstream_progress_tasks[lock_key] = asyncio.create_task(_drain_upstream_page_progress(lock_key))
 
 
 def _make_page_thumbnail(raw_bytes: bytes) -> bytes:
@@ -526,8 +594,6 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
                 timestamp=now_str,
             )
             eff_token = None if (settings.sync_username and user_session.username == settings.sync_username) else user_session.token
-            await grimmory_client.update_read_progress(req, token=eff_token)
-            await grimmory_client.update_read_status([b_id], "READ" if completed else "READING", token=eff_token)
 
             reading_session_tracker.record_activity(
                 user_id=user_session.user_id,
@@ -539,7 +605,22 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
                 completed=completed,
             )
 
-            schedule_koreader_progress_sync(record, b_id, p_num, page_count, perc, eff_token)
+            _pending_upstream_progress[lock_key] = {
+                "book_id": b_id,
+                "record": record,
+                "page": p_num,
+                "page_count": page_count,
+                "percentage": perc,
+                "completed": completed,
+                "req": req,
+                "token": eff_token,
+            }
+            ev = _upstream_progress_flush_events.setdefault(lock_key, asyncio.Event())
+            if completed:
+                ev.set()
+            existing_task = _upstream_progress_tasks.get(lock_key)
+            if existing_task is None or existing_task.done():
+                _upstream_progress_tasks[lock_key] = asyncio.create_task(_drain_upstream_page_progress(lock_key))
         except Exception as e:
             logger.debug(f"Error recording page progress for book {b_id}: {e}")
         finally:

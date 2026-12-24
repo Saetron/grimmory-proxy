@@ -343,14 +343,17 @@ class PageCalculator:
             # 3. Clear any previously recorded error for this book now that it succeeded
             await self.db.delete_page_calc_error(book_id)
 
-            # 4. Update Grimmory metadata upstream (best-effort with timeout)
-            try:
-                await asyncio.wait_for(
-                    grimmory_client.update_book_metadata(book_id, {"pageCount": page_count}),
-                    timeout=30.0,
-                )
-            except Exception as e:
-                self.log(f"Warning: Could not push updated pageCount to Grimmory for book {book_id}: {e}", level="warning")
+            # 4. Update Grimmory metadata upstream (best-effort with timeout, opt-out via settings)
+            if settings.page_calc_writeback_enabled:
+                try:
+                    await asyncio.wait_for(
+                        grimmory_client.update_book_metadata(book_id, {"pageCount": page_count}),
+                        timeout=30.0,
+                    )
+                except Exception as e:
+                    self.log(f"Warning: Could not push updated pageCount to Grimmory for book {book_id}: {e}", level="warning")
+            else:
+                logger.debug(f"Skipping upstream pageCount writeback for book {book_id} (page_calc_writeback_enabled=False)")
 
             return "updated"
         except asyncio.TimeoutError:

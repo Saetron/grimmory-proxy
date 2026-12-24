@@ -17,6 +17,10 @@ CONFIG_FIELDS: List[str] = [
     "sync_on_startup",
     "sync_concurrency",
     "sync_include_audiobooks",
+    "grimmory_write_concurrency",
+    "grimmory_write_delay_ms",
+    "grimmory_progress_debounce_ms",
+    "page_calc_writeback_enabled",
     "user_sync_interval_minutes",
     "database_path",
     "thumbnails_dir",
@@ -311,6 +315,28 @@ class Settings(BaseSettings):
     sync_concurrency: int = Field(
         default=6,
         description="Concurrency limit for background series/book page inspection",
+    )
+    grimmory_write_concurrency: int = Field(
+        default=1,
+        ge=1,
+        le=8,
+        description="Max concurrent mutating HTTP requests sent to Grimmory (1 = strictly serialized to prevent MariaDB SnapshotIsolationException conflicts)",
+    )
+    grimmory_write_delay_ms: int = Field(
+        default=50,
+        ge=0,
+        le=5000,
+        description="Minimum pause in milliseconds between consecutive upstream Grimmory write requests (0 to disable)",
+    )
+    grimmory_progress_debounce_ms: int = Field(
+        default=1500,
+        ge=0,
+        le=15000,
+        description="Cooldown window in milliseconds to coalesce rapid page-turn progress updates before forwarding to Grimmory (first page turn and completion flush immediately)",
+    )
+    page_calc_writeback_enabled: bool = Field(
+        default=True,
+        description="Whether background page calculation pushes computed pageCount back to Grimmory via PUT /metadata (disable for proxy-only page counts with zero background DB writes)",
     )
     sync_include_audiobooks: bool = Field(
         default=False,

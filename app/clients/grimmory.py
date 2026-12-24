@@ -1,6 +1,8 @@
 import asyncio
 import logging
+import random
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 import httpx
@@ -14,6 +16,50 @@ from app.models.grimmory import (
 
 logger = logging.getLogger("grimmory_proxy.grimmory_client")
 
+_RETRYABLE_WRITE_STATUS_CODES = {409, 423, 429, 500, 502, 503, 504}
+_DB_CONFLICT_MARKERS = (
+    "snapshotisolation",
+    "record has changed",
+    "1020",
+    "deadlock",
+    "lock wait timeout",
+    "try restarting transaction",
+    "could not execute statement",
+    "optimisticlock",
+    "objectoptimisticlockingfailure",
+)
+
+
+def _is_transient_write_conflict(
+    resp: Optional[httpx.Response] = None,
+    exc: Optional[Exception] = None,
+) -> Tuple[bool, str]:
+    """Classifies upstream Grimmory write responses/errors as transient DB/lock conflicts."""
+    if exc is not None:
+        if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, TimeoutError)):
+            reason = str(exc).strip() or type(exc).__name__
+            return True, reason
+        return False, str(exc).strip() or type(exc).__name__
+
+    if resp is None:
+        return False, "no response"
+
+    code = resp.status_code
+    if code in _RETRYABLE_WRITE_STATUS_CODES:
+        snippet = (resp.text or "").strip().replace("\n", " ")[:120]
+        lower = snippet.lower()
+        if any(marker in lower for marker in _DB_CONFLICT_MARKERS):
+            return True, f"HTTP {code} DB conflict ({snippet})"
+        return True, f"HTTP {code}" + (f" ({snippet})" if snippet else "")
+
+    if code == 400:
+        body_text = (resp.text or "").strip().replace("\n", " ")
+        lower = body_text.lower()
+        if any(marker in lower for marker in _DB_CONFLICT_MARKERS):
+            return True, f"HTTP 400 DB conflict ({body_text[:120]})"
+
+    return False, f"HTTP {code}"
+
 
 class GrimmoryClient:
     def __init__(self, base_url: str):
@@ -22,6 +68,11 @@ class GrimmoryClient:
         self._sync_token_expires_at: Optional[datetime] = None
         self._lock: Optional[asyncio.Lock] = None
         self._lock_loop = None
+        self._write_sem: Optional[asyncio.Semaphore] = None
+        self._write_sem_key: Optional[Tuple[Any, int]] = None
+        self._book_write_locks: Dict[int, asyncio.Lock] = {}
+        self._book_write_locks_loop = None
+        self._last_write_end_ts: float = 0.0
         self._user_favorites_cache: Dict[int, Tuple[float, List[int]]] = {}
         self._http_client = httpx.AsyncClient(
             base_url=self.base_url,
@@ -310,7 +361,137 @@ class GrimmoryClient:
             if now - cache_ts >= 30.0:
                 self._user_favorites_cache.pop(uid, None)
                 removed += 1
+        for bid, lock in list(self._book_write_locks.items()):
+            if not lock.locked():
+                self._book_write_locks.pop(bid, None)
+                removed += 1
         return removed
+
+    def _get_write_semaphore(self) -> asyncio.Semaphore:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        limit = max(1, int(getattr(settings, "grimmory_write_concurrency", 1) or 1))
+        key = (loop, limit)
+        if self._write_sem is None or self._write_sem_key != key:
+            self._write_sem = asyncio.Semaphore(limit)
+            self._write_sem_key = key
+        return self._write_sem
+
+    def _get_book_write_lock(self, book_id: int) -> asyncio.Lock:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if self._book_write_locks_loop is not loop:
+            self._book_write_locks.clear()
+            self._book_write_locks_loop = loop
+        if len(self._book_write_locks) > 256:
+            for bid, lck in list(self._book_write_locks.items()):
+                if bid != book_id and not lck.locked():
+                    self._book_write_locks.pop(bid, None)
+        return self._book_write_locks.setdefault(book_id, asyncio.Lock())
+
+    @asynccontextmanager
+    async def _acquire_book_lock(self, book_id: Optional[int]) -> AsyncIterator[None]:
+        if book_id is None:
+            yield
+            return
+        lock = self._get_book_write_lock(book_id)
+        async with lock:
+            try:
+                yield
+            finally:
+                if self._book_write_locks.get(book_id) is lock and not lock.locked():
+                    self._book_write_locks.pop(book_id, None)
+
+    async def _write_with_retry(
+        self,
+        method: str,
+        url: str,
+        *,
+        token: Optional[str] = None,
+        retry_always: bool = False,
+        book_id: Optional[int] = None,
+        max_retries: int = 2,
+        base_delay: float = 0.35,
+        pace: bool = True,
+        **kwargs: Any,
+    ) -> Tuple[httpx.Response, str]:
+        """
+        Executes a mutating HTTP request against Grimmory through the global write
+        semaphore (and optional per-book lock), pacing consecutive writes and retrying
+        transient MariaDB SnapshotIsolation / lock / timeout conflicts with jittered backoff.
+        """
+        total_attempts = 1 + max(0, int(max_retries))
+        delay_ms = max(0, int(getattr(settings, "grimmory_write_delay_ms", 0) or 0))
+        min_gap_s = delay_ms / 1000.0
+
+        async with self._acquire_book_lock(book_id):
+            for attempt in range(total_attempts):
+                sem = self._get_write_semaphore()
+                resp: Optional[httpx.Response] = None
+                auth_token = ""
+                caught_exc: Optional[Exception] = None
+                async with sem:
+                    if pace and min_gap_s > 0 and self._last_write_end_ts > 0:
+                        elapsed = time.monotonic() - self._last_write_end_ts
+                        remaining = min_gap_s - elapsed
+                        if remaining > 0:
+                            await asyncio.sleep(remaining)
+                    try:
+                        resp, auth_token = await self._request_with_auth(
+                            method,
+                            url,
+                            token=token,
+                            retry_always=retry_always,
+                            **kwargs,
+                        )
+                    except Exception as exc:
+                        caught_exc = exc
+                    finally:
+                        self._last_write_end_ts = time.monotonic()
+
+                if caught_exc is not None:
+                    retryable, reason = _is_transient_write_conflict(exc=caught_exc)
+                    if retryable and (attempt + 1) < total_attempts:
+                        delay = (
+                            base_delay * (2 ** attempt) + random.uniform(0.0, base_delay * 0.25)
+                            if base_delay > 0
+                            else 0.0
+                        )
+                        logger.warning(
+                            f"Grimmory write conflict on {method} {url} ({reason}), "
+                            f"attempt {attempt + 1}/{total_attempts}; retrying in {delay:.2f}s"
+                        )
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                        continue
+                    raise caught_exc
+
+                assert resp is not None
+                if resp.status_code < 400:
+                    return resp, auth_token
+
+                retryable, reason = _is_transient_write_conflict(resp=resp)
+                if retryable and (attempt + 1) < total_attempts:
+                    delay = (
+                        base_delay * (2 ** attempt) + random.uniform(0.0, base_delay * 0.25)
+                        if base_delay > 0
+                        else 0.0
+                    )
+                    logger.warning(
+                        f"Grimmory write conflict on {method} {url} ({reason}), "
+                        f"attempt {attempt + 1}/{total_attempts}; retrying in {delay:.2f}s"
+                    )
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    continue
+
+                return resp, auth_token
+
+        raise RuntimeError(f"Exhausted write retries for {method} {url}")
 
     # ---------------- Streaming & Media ----------------
 
@@ -363,7 +544,14 @@ class GrimmoryClient:
         payload: Dict[str, Any] = {"metadata": metadata}
         if clear_flags:
             payload["clearFlags"] = clear_flags
-        resp, _ = await self._request_with_auth("PUT", url, token=token, retry_always=True, json=payload)
+        resp, _ = await self._write_with_retry(
+            "PUT",
+            url,
+            token=token,
+            retry_always=True,
+            book_id=book_id,
+            json=payload,
+        )
         resp.raise_for_status()
         return resp.json()
 
@@ -445,7 +633,7 @@ class GrimmoryClient:
             "selectAll": False,
             "selectionValid": True,
         }
-        resp, _ = await self._request_with_auth(
+        resp, _ = await self._write_with_retry(
             "POST",
             "/api/v1/books/metadata/manage/consolidate",
             token=token,
@@ -457,7 +645,13 @@ class GrimmoryClient:
     async def update_read_progress(self, progress_req: GrimmoryReadProgressRequest, token: Optional[str] = None) -> bool:
         """Update read progress for the specific authenticated user."""
         payload = progress_req.model_dump(exclude_none=True)
-        resp, _ = await self._request_with_auth("POST", "/api/v1/books/progress", token=token, json=payload)
+        resp, _ = await self._write_with_retry(
+            "POST",
+            "/api/v1/books/progress",
+            token=token,
+            book_id=progress_req.bookId,
+            json=payload,
+        )
         if resp.status_code not in (200, 204):
             logger.warning(f"Grimmory update_read_progress failed ({resp.status_code}): {resp.text[:200]}")
             return False
@@ -468,7 +662,13 @@ class GrimmoryClient:
         if not book_ids:
             return True
         payload = {"bookIds": book_ids, "status": status}
-        resp, _ = await self._request_with_auth("POST", "/api/v1/books/status", token=token, json=payload)
+        resp, _ = await self._write_with_retry(
+            "POST",
+            "/api/v1/books/status",
+            token=token,
+            book_id=book_ids[0] if len(book_ids) == 1 else None,
+            json=payload,
+        )
         if resp.status_code not in (200, 204):
             logger.warning(f"Grimmory update_read_status({status}) failed ({resp.status_code}): {resp.text[:200]}")
             return False
@@ -478,16 +678,25 @@ class GrimmoryClient:
         """Reset read progress and status for the specific authenticated user."""
         if not book_ids:
             return True
-        resp, auth_token = await self._request_with_auth(
-            "POST", "/api/v1/books/reset-progress?type=BOOKLORE", token=token, json=book_ids
+        single_book_id = book_ids[0] if len(book_ids) == 1 else None
+        resp, auth_token = await self._write_with_retry(
+            "POST",
+            "/api/v1/books/reset-progress?type=BOOKLORE",
+            token=token,
+            book_id=single_book_id,
+            json=book_ids,
         )
         reset_ok = resp.status_code in (200, 204)
         if not reset_ok:
             logger.warning(f"Grimmory reset-progress failed ({resp.status_code}) for books {book_ids}: {resp.text[:200]}")
         # Also reset KOReader progress if present (best-effort)
         try:
-            await self._request_with_auth(
-                "POST", "/api/v1/books/reset-progress?type=KOREADER", token=auth_token, json=book_ids
+            await self._write_with_retry(
+                "POST",
+                "/api/v1/books/reset-progress?type=KOREADER",
+                token=auth_token,
+                book_id=single_book_id,
+                json=book_ids,
             )
         except Exception:
             pass
@@ -521,7 +730,13 @@ class GrimmoryClient:
             "endProgress": round(float(end_progress), 2),
             "progressDelta": round(float(end_progress) - float(start_progress), 2),
         }
-        resp, _ = await self._request_with_auth("POST", "/api/v1/reading-sessions", token=token, json=payload)
+        resp, _ = await self._write_with_retry(
+            "POST",
+            "/api/v1/reading-sessions",
+            token=token,
+            book_id=book_id,
+            json=payload,
+        )
         if resp.status_code not in (200, 201, 204):
             logger.warning(f"Grimmory create_reading_session failed ({resp.status_code}): {resp.text[:200]}")
             return False
@@ -545,8 +760,11 @@ class GrimmoryClient:
             "device_id": device_id,
         }
         try:
-            resp, _ = await self._request_with_auth(
-                "PUT", "/api/koreader/syncs/progress", token=token, json=payload
+            resp, _ = await self._write_with_retry(
+                "PUT",
+                "/api/koreader/syncs/progress",
+                token=token,
+                json=payload,
             )
             return resp.status_code in [200, 204]
         except Exception as e:

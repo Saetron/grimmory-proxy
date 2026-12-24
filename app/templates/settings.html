@@ -184,6 +184,33 @@
           </select>
           <span style="font-size: 0.75rem; color: var(--color-text-muted);">Whether to automatically sync the catalog upon application boot.</span>
         </div>
+
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="grimmory_write_concurrency">Grimmory Write Concurrency</label>
+          <input type="number" id="grimmory_write_concurrency" name="grimmory_write_concurrency" class="form-control" value="{{ settings.grimmory_write_concurrency }}" min="1" max="8">
+          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Max concurrent writes to Grimmory. Keep at <code>1</code> to prevent MariaDB <code>SnapshotIsolationException</code> lock conflicts.</span>
+        </div>
+
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="grimmory_write_delay_ms">Grimmory Write Delay (ms)</label>
+          <input type="number" id="grimmory_write_delay_ms" name="grimmory_write_delay_ms" class="form-control" value="{{ settings.grimmory_write_delay_ms }}" min="0" max="5000">
+          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Minimum pause between consecutive upstream writes so UI edits can commit cleanly (0 to disable).</span>
+        </div>
+
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="grimmory_progress_debounce_ms">Progress Sync Cooldown (ms)</label>
+          <input type="number" id="grimmory_progress_debounce_ms" name="grimmory_progress_debounce_ms" class="form-control" value="{{ settings.grimmory_progress_debounce_ms }}" min="0" max="15000">
+          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Coalesces rapid page turns into one upstream sync. First page turn and completion still flush immediately.</span>
+        </div>
+
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="page_calc_writeback_enabled">Push Page Counts to Grimmory</label>
+          <select id="page_calc_writeback_enabled" name="page_calc_writeback_enabled" class="form-control">
+            <option value="true" {% if settings.page_calc_writeback_enabled %}selected{% endif %}>Enabled (Write computed pageCount upstream)</option>
+            <option value="false" {% if not settings.page_calc_writeback_enabled %}selected{% endif %}>Disabled (Store pageCount in proxy SQLite only)</option>
+          </select>
+          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Disable to avoid background metadata writes while editing books in Grimmory.</span>
+        </div>
       </div>
     </div>
 

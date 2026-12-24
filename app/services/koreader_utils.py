@@ -112,6 +112,32 @@ def build_grimmory_progress_request(
     )
 
 
+async def send_koreader_progress_sync(
+    record: Optional[Dict[str, Any]],
+    book_id: int,
+    page: int,
+    page_count: int,
+    percentage: float,
+    token: Optional[str],
+) -> None:
+    """Forwards reading progress to the upstream Grimmory KOReader endpoint sequentially."""
+    try:
+        book_row = record or {"id": book_id}
+        koreader_prog_str = format_koreader_progress(
+            book_row.get("book_type"), page, page_count, percentage
+        )
+        known_hash = book_row.get("koreader_hash")
+        doc_hash = str(known_hash) if known_hash else await asyncio.to_thread(resolve_koreader_doc_hash, book_row)
+        await grimmory_client.update_koreader_progress(
+            doc_hash,
+            koreader_prog_str,
+            percentage / 100.0,
+            token=token,
+        )
+    except Exception as e:
+        logger.debug(f"Could not forward KOReader progress for book {book_id}: {e}")
+
+
 def schedule_koreader_progress_sync(
     record: Optional[Dict[str, Any]],
     book_id: int,
@@ -122,21 +148,8 @@ def schedule_koreader_progress_sync(
 ) -> None:
     """Asynchronously forwards reading progress to the upstream Grimmory KOReader endpoint."""
     try:
-        book_row = record or {"id": book_id}
-        koreader_prog_str = format_koreader_progress(
-            book_row.get("book_type"), page, page_count, percentage
+        asyncio.create_task(
+            send_koreader_progress_sync(record, book_id, page, page_count, percentage, token)
         )
-        known_hash = book_row.get("koreader_hash")
-
-        async def _send() -> None:
-            doc_hash = str(known_hash) if known_hash else await asyncio.to_thread(resolve_koreader_doc_hash, book_row)
-            await grimmory_client.update_koreader_progress(
-                doc_hash,
-                koreader_prog_str,
-                percentage / 100.0,
-                token=token,
-            )
-
-        asyncio.create_task(_send())
     except Exception as e:
         logger.debug(f"Could not forward KOReader progress for book {book_id}: {e}")
