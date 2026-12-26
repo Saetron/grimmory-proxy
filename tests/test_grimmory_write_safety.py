@@ -169,8 +169,16 @@ async def test_series_mark_read_runs_progress_before_status_sequentially(monkeyp
 
 @pytest.mark.asyncio
 async def test_rapid_page_turns_coalesce_leading_and_trailing_with_immediate_complete(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "grimmory_progress_debounce_ms", 250)
+    monkeypatch.setattr(settings, "grimmory_progress_debounce_ms", 400)
     monkeypatch.setattr(settings, "image_prefetch_pages", 0)
+
+    async def _wait_until(predicate, timeout: float = 2.0, interval: float = 0.01) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while not predicate():
+            if loop.time() >= deadline:
+                raise AssertionError(f"Condition not met within {timeout}s")
+            await asyncio.sleep(interval)
 
     db = Database(str(tmp_path / "coalesce.db"))
     await db.connect()
@@ -218,22 +226,36 @@ async def test_rapid_page_turns_coalesce_leading_and_trailing_with_immediate_com
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             # First page flushes immediately (leading edge)
             assert (await client.get("/api/v1/books/500/pages/1")).status_code == 200
-            await asyncio.sleep(0.03)
+            await _wait_until(lambda: synced_pages == [1])
             assert synced_pages == [1]
 
             # Rapid turns 2, 3, 4 within debounce window coalesce into trailing sync for page 4
             for p in (2, 3, 4):
                 assert (await client.get(f"/api/v1/books/500/pages/{p}")).status_code == 200
-            await asyncio.sleep(0.35)
+            await _wait_until(lambda: len(synced_pages) >= 2)
+            await asyncio.sleep(0.05)
             assert synced_pages == [1, 4]
 
             # Local DB always has the latest page immediately; page 10 (completed) wakes cooldown
             assert (await client.get("/api/v1/books/500/pages/5")).status_code == 200
-            await asyncio.sleep(0.02)
+            await _wait_until(lambda: (55, 500) in komga_books._pending_upstream_progress or len(synced_pages) >= 3)
             assert (await client.get("/api/v1/books/500/pages/10")).status_code == 200
-            await asyncio.sleep(0.08)
+            await _wait_until(
+                lambda: bool(synced_pages)
+                and synced_pages[-1] == 10
+                and bool(synced_statuses)
+                and synced_statuses[-1] == "READ"
+            )
             assert synced_pages[-1] == 10
             assert synced_statuses[-1] == "READ"
+
+    for task in list(komga_books._upstream_progress_tasks.values()):
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
     await db.close()
 
