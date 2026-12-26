@@ -197,3 +197,44 @@ async def test_ui_rework_pages_and_book_search():
             assert resp_pull.json()["page"] == 55
             assert resp_pull.json()["action"] == "pull"
 
+
+@pytest.mark.asyncio
+async def test_favicon_and_responsive_header():
+    """Verify Grimmory SVG favicon routes and responsive header markup."""
+    await db.connect()
+    user = UserSession(
+        user_id=902,
+        username="header_tester_admin",
+        token="tok_header_tester",
+        is_admin=True,
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+    AuthService.cache_session(user)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test", cookies={"admin_session": "tok_header_tester"}) as client:
+        resp_ico = await client.get("/favicon.ico")
+        assert resp_ico.status_code == 200
+        assert "image/svg+xml" in resp_ico.headers.get("content-type", "")
+        assert "#FF2126" in resp_ico.text
+
+        resp_svg = await client.get("/static/favicon.svg")
+        assert resp_svg.status_code == 200
+        assert "image/svg+xml" in resp_svg.headers.get("content-type", "")
+        assert "#FF2126" in resp_svg.text
+
+        resp_admin = await client.get("/admin")
+        assert resp_admin.status_code == 200
+        assert "/static/favicon.svg" in resp_admin.text
+        assert 'aria-current="page"' in resp_admin.text
+        assert 'id="header-nav-menu"' in resp_admin.text
+        assert 'class="header-actions"' in resp_admin.text
+
+    async with AsyncClient(transport=transport, base_url="http://test") as anon_client:
+        resp_login = await anon_client.get("/admin/login")
+        assert resp_login.status_code == 200
+        assert "/static/favicon.svg" in resp_login.text
+        assert 'id="header-nav-menu"' not in resp_login.text
+        assert 'class="header-actions"' not in resp_login.text
+
+

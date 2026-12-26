@@ -6,7 +6,7 @@ import re
 from urllib.parse import quote, urlparse
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.clients.grimmory import grimmory_client
@@ -145,6 +145,15 @@ app.add_middleware(
 # Mount Static Files
 static_dir = Path(__file__).parent / "static"
 app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    return FileResponse(
+        static_dir / "favicon.svg",
+        media_type="image/svg+xml",
+        headers={"Cache-Control": "no-cache, must-revalidate"},
+    )
 
 
 @app.middleware("http")

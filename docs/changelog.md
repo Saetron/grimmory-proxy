@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Lock-Free API-Key Auth & Caching**: Moved `Database.get_user_id_by_api_key()` off `write_lock` onto the read pool with 60s-throttled background `last_used_at` updates, and added a 60s hashed in-memory API-key session cache invalidated immediately on key deletion or user purge.
 
 ### Fixed
+- **Top Header Pills & Responsive Navigation (`app/templates/base.html`, `app/static/style.css`)**: Replaced the wrapped two-line `KOMGA BRIDGE` brand badge and multi-row navigation links with a clean stacked brand subtitle, uniform single-line header pills (`Grimmory UI`, username, `Sign Out`), and a single-row `<nav>` with `aria-current="page"` that automatically collapses into a native popover menu when horizontal space is tight.
+- **Grimmory SVG Favicon (`app/static/favicon.svg`, `app/main.py`, `app/templates/base.html`)**: Added the official Grimmory SVG icon served at both `/static/favicon.svg` and `/favicon.ico` (with `no-cache` headers) so browsers no longer fall back to cached Komga favicons.
 - **Token-Refresh Stampede on Expired JWTs**: Prevented concurrent `401`/`403` responses on expired user cookie or API-key tokens from triggering repeated forced Grimmory logins; media reads proactively use the auto-renewed sync token when configured (after Komga library access checks pass), concurrent sync-token refreshes share a single login, and Basic Auth logins are deduplicated per credential.
 - **Disk Page Cache Lookup**: Fixed `DiskPageCache.has_key()` referencing non-existent attributes and guarded against invalid page numbers (`< 1`) before hitting Grimmory.
 
