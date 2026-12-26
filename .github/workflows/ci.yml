@@ -2,11 +2,6 @@ name: Build & Release
 
 on:
   workflow_dispatch:
-    inputs:
-      version_override:
-        description: "Explicit version override (leave empty to automatically increase by 0.1)"
-        required: false
-        default: ""
 
 permissions:
   contents: write
@@ -14,7 +9,7 @@ permissions:
 
 jobs:
   release:
-    name: Test, Bump Version & Build Image
+    name: Test & Build Release Image
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -34,66 +29,20 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Bump version by 0.1
-        id: bump
+      - name: Read version from VERSION
+        id: version
         run: |
-          NEW_VER=$(python -c "
-          import sys
-          from decimal import Decimal
-          from pathlib import Path
-
-          ver_file = Path('VERSION')
-          current = ver_file.read_text(encoding='utf-8').strip() if ver_file.exists() else '0.1'
-          override = '${{ github.event.inputs.version_override }}'.strip()
-
-          if override:
-              new_ver = override
-          else:
-              try:
-                  parts = [int(p) for p in current.split('.')]
-                  if len(parts) >= 3:
-                      parts[2] += 1
-                      new_ver = '.'.join(str(p) for p in parts[:3])
-                  elif len(parts) == 2:
-                      new_ver = f'{parts[0]}.{parts[1] + 1}'
-                  else:
-                      new_ver = f'{parts[0]}.1'
-              except Exception:
-                  new_ver = '1.14.11'
-
-          ver_file.write_text(new_ver + '\n', encoding='utf-8')
-
-          # Also update docs/openapi.json version
-          openapi_file = Path('docs/openapi.json')
-          if openapi_file.exists():
-              import json
-              oa = json.loads(openapi_file.read_text(encoding='utf-8'))
-              if isinstance(oa.get('info'), dict):
-                  oa['info']['version'] = new_ver
-                  openapi_file.write_text(json.dumps(oa, indent=2), encoding='utf-8')
-
-          # Also update README.md badge
-          readme_file = Path('README.md')
-          if readme_file.exists():
-              import re
-              txt = readme_file.read_text(encoding='utf-8')
-              txt = re.sub(r'badge/Version-v[0-9.]+-orange\.svg', f'badge/Version-v{new_ver}-orange.svg', txt)
-              readme_file.write_text(txt, encoding='utf-8')
-
-          # Also update SECURITY.md supported version table
-          sec_file = Path('SECURITY.md')
-          if sec_file.exists():
-              import re
-              minor_series = '.'.join(new_ver.split('.')[:2])
-              sec_txt = sec_file.read_text(encoding='utf-8')
-              sec_txt = re.sub(r'\| [0-9.]+\.x\s*\| :white_check_mark:', f'| {minor_series}.x  | :white_check_mark:', sec_txt)
-              sec_txt = re.sub(r'\| < [0-9.]+\s*\| :x:', f'| < {minor_series}  | :x:', sec_txt)
-              sec_file.write_text(sec_txt, encoding='utf-8')
-
-          print(new_ver)
-          ")
-          echo "version=$NEW_VER" >> $GITHUB_OUTPUT
-          echo "New Version: $NEW_VER"
+          if [ ! -f VERSION ]; then
+            echo "Error: VERSION file not found." >&2
+            exit 1
+          fi
+          VER=$(python -c "from pathlib import Path; print(Path('VERSION').read_text(encoding='utf-8').strip().lstrip('v'))")
+          if [ -z "$VER" ]; then
+            echo "Error: VERSION file is empty." >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "Release Version: $VER"
 
       - name: Run Test Suite
         env:
@@ -102,17 +51,16 @@ jobs:
         run: |
           pytest -v
 
-      - name: Commit and tag new release version
+      - name: Ensure release tag exists
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add VERSION README.md SECURITY.md docs/openapi.json
-          if ! git diff-index --quiet HEAD --; then
-            git commit -m "chore(release): bump version to ${{ steps.bump.outputs.version }} [skip ci]"
-            git tag -f "v${{ steps.bump.outputs.version }}"
-            git push origin HEAD --tags -f || git push origin "v${{ steps.bump.outputs.version }}" || true
+          TAG="v${{ steps.version.outputs.version }}"
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "Tag ${TAG} already exists; skipping."
           else
-            echo "Release version already committed and tagged."
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git tag "${TAG}"
+            git push origin "${TAG}"
           fi
 
       - name: Set up QEMU
@@ -134,7 +82,7 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=raw,value=${{ steps.bump.outputs.version }}
+            type=raw,value=${{ steps.version.outputs.version }}
             type=raw,value=latest
 
       - name: Build and push Docker image
@@ -145,14 +93,14 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            APP_VERSION=${{ steps.bump.outputs.version }}
+            APP_VERSION=${{ steps.version.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Create or update GitHub Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_VERSION: ${{ steps.bump.outputs.version }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
           VERSION="${RELEASE_VERSION}"
           TAG="v${VERSION}"
