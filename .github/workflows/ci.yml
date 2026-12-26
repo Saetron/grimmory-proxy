@@ -50,14 +50,27 @@ jobs:
               new_ver = override
           else:
               try:
-                  parts = current.split('.')
-                  major = int(parts[0])
-                  minor = int(parts[1]) + 1
-                  new_ver = str(major) + '.' + str(minor)
+                  parts = [int(p) for p in current.split('.')]
+                  if len(parts) >= 3:
+                      parts[2] += 1
+                      new_ver = '.'.join(str(p) for p in parts[:3])
+                  elif len(parts) == 2:
+                      new_ver = f'{parts[0]}.{parts[1] + 1}'
+                  else:
+                      new_ver = f'{parts[0]}.1'
               except Exception:
-                  new_ver = '1.12'
+                  new_ver = '1.14.11'
 
           ver_file.write_text(new_ver + '\n', encoding='utf-8')
+
+          # Also update docs/openapi.json version
+          openapi_file = Path('docs/openapi.json')
+          if openapi_file.exists():
+              import json
+              oa = json.loads(openapi_file.read_text(encoding='utf-8'))
+              if isinstance(oa.get('info'), dict):
+                  oa['info']['version'] = new_ver
+                  openapi_file.write_text(json.dumps(oa, indent=2), encoding='utf-8')
 
           # Also update README.md badge
           readme_file = Path('README.md')
@@ -71,9 +84,10 @@ jobs:
           sec_file = Path('SECURITY.md')
           if sec_file.exists():
               import re
+              minor_series = '.'.join(new_ver.split('.')[:2])
               sec_txt = sec_file.read_text(encoding='utf-8')
-              sec_txt = re.sub(r'\| [0-9.]+\.x\s*\| :white_check_mark:', f'| {new_ver}.x  | :white_check_mark:', sec_txt)
-              sec_txt = re.sub(r'\| < [0-9.]+\s*\| :x:', f'| < {new_ver}  | :x:', sec_txt)
+              sec_txt = re.sub(r'\| [0-9.]+\.x\s*\| :white_check_mark:', f'| {minor_series}.x  | :white_check_mark:', sec_txt)
+              sec_txt = re.sub(r'\| < [0-9.]+\s*\| :x:', f'| < {minor_series}  | :x:', sec_txt)
               sec_file.write_text(sec_txt, encoding='utf-8')
 
           print(new_ver)
@@ -92,7 +106,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add VERSION README.md SECURITY.md
+          git add VERSION README.md SECURITY.md docs/openapi.json
           if ! git diff-index --quiet HEAD --; then
             git commit -m "chore(release): bump version to ${{ steps.bump.outputs.version }} [skip ci]"
             git tag -f "v${{ steps.bump.outputs.version }}"

@@ -185,12 +185,17 @@
             <span>{{ prov_labels.get(prov, prov) }}</span>
           </label>
         {% endfor %}
-        <a href="/settings#mapping-providers-settings" id="koakuma-key-pill" class="chip-pill {{ 'chip-pill-success' if koakuma_status.has_api_key else '' }}" style="text-decoration: none;" title="Configure Koakuma URL & API key in Settings">
-          {{ 'Koakuma: API Key Set' if koakuma_status.has_api_key else 'Koakuma: Add API Key' }}
-        </a>
-        <a href="/settings#mapping-providers-settings" id="googlebooks-key-pill" class="chip-pill {{ 'chip-pill-success' if googlebooks_status and googlebooks_status.has_api_key else '' }}" style="text-decoration: none;" title="Configure optional Google Books API key in Settings">
-          {{ 'Google Books: API Key Set' if googlebooks_status and googlebooks_status.has_api_key else 'Google Books: Optional API Key' }}
-        </a>
+      </div>
+
+      <div id="provider-health-strip" style="display: flex; gap: 0.45rem; flex-wrap: wrap; align-items: center; font-size: 0.76rem; margin-bottom: 0.7rem;">
+        <span style="color: var(--color-text-muted);">Status:</span>
+        {% for ph in (provider_health or []) %}
+          {% set pill_cls = 'chip-pill-success' if ph.state == 'ok' else ('chip-pill-danger' if ph.state == 'warn' else '') %}
+          {% set pill_id = 'koakuma-key-pill' if ph.provider == 'koakuma' else ('googlebooks-key-pill' if ph.provider == 'googlebooks' else ('health-pill-' ~ ph.provider)) %}
+          <a href="{{ ph.href or '/settings#mapping-providers-settings' }}" id="{{ pill_id }}" class="chip-pill {{ pill_cls }}" style="text-decoration: none;" title="{{ ph.label }} status">
+            {{ ph.label }}: {{ ph.summary }}
+          </a>
+        {% endfor %}
       </div>
 
       <div style="display: flex; gap: 1rem; flex-wrap: wrap; font-size: 0.8rem; margin-bottom: 0.85rem;">
@@ -216,8 +221,28 @@
         <button type="button" id="btn-crossmatch-bw-mb" class="btn btn-secondary btn-sm" title="Cross-match all BOOK☆WALKER-linked series and books to MangaBaka offline">Cross-Match MangaBaka</button>
         {% set weblink_providers = (provider_descriptors or []) | selectattr('supports_weblink_autolink') | list %}
         <button type="button" id="btn-scan-weblinks" class="btn btn-secondary btn-sm" title="Scan books for ComicInfo Web Link URLs ({{ weblink_providers | map(attribute='label') | join(', ') }})">Link Web Links</button>
+        <button type="button" id="btn-scan-isbn" class="btn btn-secondary btn-sm" title="Scan unlinked books with ISBN-13/ISBN-10 and queue lookups via Google Books, Open Library, and Amazon">Auto-Match by ISBN</button>
       </div>
   </div>
+
+  <!-- Read-Only URL Tester -->
+  <details class="panel-card" style="margin-bottom: 1rem;">
+    <summary style="cursor: pointer; font-weight: 700; font-size: 0.9rem; color: var(--color-text-strong); list-style: none; display: flex; justify-content: space-between; align-items: center;">
+      <span>Test Provider URL (Read-Only Preview)</span>
+      <span class="chip-pill">No Queue / No Write</span>
+    </summary>
+    <div style="margin-top: 0.85rem; padding-top: 0.85rem; border-top: 1px solid var(--color-border);">
+      <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.65rem;">
+        <input type="text" id="test-url-input" class="form-control" style="flex: 1; min-width: 260px;" placeholder="Paste any supported provider URL (e.g. amazon.de/dp/..., jnc-nina.eu/..., nhentai.net/g/..., hanashi.media/...)">
+        <select id="test-url-target-type" class="form-control" style="width: auto;">
+          <option value="book">Book</option>
+          <option value="series">Series</option>
+        </select>
+        <button type="button" id="btn-test-url" class="btn btn-secondary btn-sm">Inspect URL</button>
+      </div>
+      <div id="test-url-result" style="display: none; font-size: 0.82rem;"></div>
+    </div>
+  </details>
 
   <!-- Default Merge / Overwrite Policies -->
   {% set prefs = mapping_preferences or {} %}
@@ -712,14 +737,32 @@
         </div>
       </div>
 
+      <!-- Bulk Actions Bar (shown when rows are selected) -->
+      <div id="manual-bulk-bar" style="display: none; align-items: center; gap: 0.5rem; flex-wrap: wrap; padding: 0.55rem 0.75rem; margin-bottom: 0.75rem; border-radius: var(--radius-md); background: rgba(245, 158, 11, 0.08); border: 1px solid var(--color-border); font-size: 0.8rem;">
+        <strong id="manual-bulk-count" style="color: var(--color-text-strong);">0 selected</strong>
+        <button type="button" id="btn-manual-bulk-reapply" class="btn btn-secondary btn-sm">Bulk Reapply</button>
+        <button type="button" id="btn-manual-bulk-queue" class="btn btn-secondary btn-sm">Bulk Queue</button>
+        <select id="manual-bulk-unlink-provider" class="form-control" style="width: auto; min-width: 145px; font-size: 0.78rem; padding: 0.25rem 0.45rem;">
+          <option value="">Provider to unlink…</option>
+          {% for prov in all_providers %}
+            <option value="{{ prov }}">{{ prov_labels.get(prov, prov) }}</option>
+          {% endfor %}
+        </select>
+        <button type="button" id="btn-manual-bulk-unlink" class="btn btn-danger-ghost btn-sm">Bulk Unlink</button>
+        <button type="button" id="btn-manual-bulk-clear" class="btn btn-ghost btn-sm">Clear</button>
+      </div>
+
       <!-- Scrollable Table Container -->
       <div id="manual-match-scroll" class="manual-match-scroll">
         <table class="data-table manual-match-table" style="width: 100%; border-collapse: collapse; font-size: 0.82rem;">
           <thead>
             <tr>
-              <th style="text-align: left; width: 27%;">Book / Series</th>
-              <th style="text-align: left; width: 23%;">Current Metadata</th>
-              <th style="text-align: left; width: 32%;">Drop or Paste Provider Link</th>
+              <th style="text-align: center; width: 34px;">
+                <input type="checkbox" id="manual-select-all" aria-label="Select all visible rows">
+              </th>
+              <th style="text-align: left; width: 26%;">Book / Series</th>
+              <th style="text-align: left; width: 22%;">Current Metadata</th>
+              <th style="text-align: left; width: 31%;">Drop or Paste Provider Link</th>
               <th style="text-align: left; width: 18%;">Status &amp; Action</th>
             </tr>
           </thead>

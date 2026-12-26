@@ -6,8 +6,6 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 import httpx
-
-from app import config as _app_config
 from app.services.metadata_providers.base import (
     BaseMetadataProvider,
     MetadataCandidate,
@@ -116,12 +114,19 @@ class KoakumaProvider(BaseMetadataProvider):
         self._search_lock: Optional[asyncio.Lock] = None
 
     def _resolve_base_url(self) -> str:
-        raw = self._base_url if self._base_url is not None else _app_config.settings.koakuma_url
+        if self._base_url is not None:
+            return (self._base_url or "https://koakuma.moe").strip().rstrip("/")
+        from app import config as _app_config
+
+        raw = _app_config.settings.koakuma_url
         return (raw or "https://koakuma.moe").strip().rstrip("/")
 
     def _resolve_api_key(self) -> str:
-        raw = self._api_key if self._api_key is not None else _app_config.settings.koakuma_api_key
-        return str(raw or "").strip()
+        if self._api_key is not None:
+            return str(self._api_key or "").strip()
+        from app import config as _app_config
+
+        return str(_app_config.settings.koakuma_api_key or "").strip()
 
     def _get_search_lock(self) -> asyncio.Lock:
         try:

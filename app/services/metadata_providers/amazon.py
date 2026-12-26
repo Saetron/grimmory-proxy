@@ -341,7 +341,7 @@ class AmazonProvider(BaseMetadataProvider):
     supported_target_types = ("series", "book")
     default_enabled = False
     manual_search_order = 55
-    supports_series_volume_mapping = False
+    supports_series_volume_mapping = True
 
     def __init__(
         self,
@@ -416,6 +416,88 @@ class AmazonProvider(BaseMetadataProvider):
 
     def supports_url(self, url: str) -> bool:
         return self.extract_domain_and_asin(url) is not None
+
+    @staticmethod
+    def parse_url_info(url: str) -> Optional[Tuple[str, str]]:
+        raw = str(url or "").strip()
+        if not raw:
+            return None
+        m_short = _SHORTHAND_RE.match(raw)
+        if m_short:
+            tld = (m_short.group(1) or "").lower()
+            asin = m_short.group(2).upper()
+            domain = f"amazon.{tld}" if tld else "amazon.com"
+            if domain not in _AMAZON_DOMAIN_SET:
+                return None
+            return ("dp", f"{domain}:{asin}")
+        parsed = urlparse(raw)
+        if not parsed.scheme and "/" in raw and "." in raw.split("/", 1)[0]:
+            parsed = urlparse(f"https://{raw}")
+        if parsed.scheme.lower() not in ("http", "https"):
+            return None
+        host = (parsed.netloc or "").split(":")[0].lower()
+        for prefix in ("www.", "smile.", "m."):
+            if host.startswith(prefix):
+                host = host[len(prefix):]
+        if host not in _AMAZON_DOMAIN_SET:
+            return None
+        m_asin = _ASIN_PATH_RE.search(parsed.path or "")
+        if not m_asin:
+            return None
+        return ("dp", f"{host}:{m_asin.group(1).upper()}")
+
+    def is_series_volume_mapping_url(self, url: str) -> bool:
+        # Amazon uses /dp/<ASIN> for both single books and series pages;
+        # series detection happens from parsed HTML (`extra["is_series_page"]`).
+        return False
+
+    @staticmethod
+    def _extract_series_child_entries(html_text: str, domain: str) -> List[Dict[str, Any]]:
+        entries: List[Dict[str, Any]] = []
+        seen_asins = set()
+        for m in re.finditer(r'itemBookTitle_(\d+)[^>]*href="([^"]+)"[^>]*>(.*?)</a>', html_text, re.S | re.I):
+            pos_str, raw_href, raw_title = m.group(1), _html.unescape(m.group(2)), m.group(3)
+            item_title = _clean_text(raw_title)
+            if not item_title:
+                continue
+            m_asin = _ASIN_PATH_RE.search(raw_href)
+            if not m_asin:
+                continue
+            child_asin = m_asin.group(1).upper()
+            if child_asin in seen_asins:
+                continue
+            seen_asins.add(child_asin)
+            vol_num = extract_volume_number(item_title)
+            if vol_num is None:
+                try:
+                    vol_num = float(pos_str)
+                except ValueError:
+                    vol_num = None
+            entries.append({
+                "title": item_title,
+                "url": f"https://www.{domain}/dp/{child_asin}",
+                "number": vol_num,
+                "kind": "volume",
+                "asin": child_asin,
+            })
+        return entries
+
+    async def fetch_series_entries(self, series_url: str) -> Dict[str, Any]:
+        parsed = self.extract_domain_and_asin(series_url)
+        if not parsed:
+            raise ValueError(f"Unsupported Amazon URL: {series_url}")
+        domain, asin = parsed
+        html_text = await self._fetch_html(f"https://www.{domain}/dp/{asin}", domain)
+        if not html_text:
+            raise ValueError(f"Amazon series page not found: {series_url}")
+        cand = self._parse_series_html(html_text, domain, asin, confidence=1.0)
+        if cand is None or not cand.extra.get("is_series_page"):
+            raise ValueError(f"URL does not appear to be an Amazon series page: {series_url}")
+        return {
+            "series_title": cand.title,
+            "series_url": cand.url,
+            "entries": list(cand.extra.get("child_entries") or []),
+        }
 
     @staticmethod
     def _is_bot_challenge(resp: httpx.Response) -> bool:
@@ -552,11 +634,8 @@ class AmazonProvider(BaseMetadataProvider):
         if not series_title:
             return None
 
-        child_items: List[str] = []
-        for m in re.finditer(r'itemBookTitle_(\d+)[^>]*href="([^"]+)"[^>]*>(.*?)</a>', html_text, re.S | re.I):
-            item_title = _clean_text(m.group(3))
-            if item_title:
-                child_items.append(item_title)
+        child_entries = self._extract_series_child_entries(html_text, domain)
+        child_items = [e["title"] for e in child_entries]
 
         return MetadataCandidate(
             provider=self.name,
@@ -573,8 +652,9 @@ class AmazonProvider(BaseMetadataProvider):
                 "domain": domain,
                 "asin": asin,
                 "is_series_page": True,
-                "child_count": len(child_items),
+                "child_count": len(child_entries),
                 "child_titles": child_items[:20],
+                "child_entries": child_entries,
             },
         )
 

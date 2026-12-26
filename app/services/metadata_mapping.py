@@ -1223,6 +1223,65 @@ class MetadataMappingService:
             "has_api_key": bool((settings.google_books_api_key or "").strip()),
         }
 
+    def get_amazon_status(self) -> Dict[str, Any]:
+        from app.services.metadata_providers.amazon import normalize_amazon_domain
+
+        return {
+            "domain": normalize_amazon_domain(getattr(settings, "amazon_domain", "amazon.com")),
+        }
+
+    def get_provider_health_summary(self) -> List[Dict[str, Any]]:
+        mb = self.get_mangabaka_status()
+        bw = self.get_bookwalker_status()
+        koa = self.get_koakuma_status()
+        nh = self.get_nhentai_status()
+        gb = self.get_googlebooks_status()
+        amz = self.get_amazon_status()
+        return [
+            {
+                "provider": "mangabaka",
+                "label": "MangaBaka",
+                "state": "ok" if mb.get("installed") else "warn",
+                "summary": f"DB {mb.get('dump_date')}" if mb.get("installed") and mb.get("dump_date") else ("Installed" if mb.get("installed") else "Not downloaded"),
+                "href": "/mapping",
+            },
+            {
+                "provider": "bookwalker",
+                "label": "BOOK☆WALKER",
+                "state": "ok" if bw.get("installed") else "warn",
+                "summary": f"DB {bw.get('dump_date')}" if bw.get("installed") and bw.get("dump_date") else ("Installed" if bw.get("installed") else "Not downloaded"),
+                "href": "/mapping",
+            },
+            {
+                "provider": "koakuma",
+                "label": "Koakuma",
+                "state": "ok" if koa.get("has_api_key") else "neutral",
+                "summary": "API Key Set" if koa.get("has_api_key") else "Add API Key",
+                "href": "/settings#mapping-providers-settings",
+            },
+            {
+                "provider": "nhentai",
+                "label": "nhentai",
+                "state": "ok",
+                "summary": "API Key Set" if nh.get("has_api_key") else "Public API v2",
+                "href": "/settings#mapping-providers-settings",
+            },
+            {
+                "provider": "googlebooks",
+                "label": "Google Books",
+                "state": "ok" if gb.get("has_api_key") else "neutral",
+                "summary": "API Key Set" if gb.get("has_api_key") else "Optional API Key",
+                "href": "/settings#mapping-providers-settings",
+            },
+            {
+                "provider": "amazon",
+                "label": "Amazon",
+                "state": "ok",
+                "summary": amz.get("domain") or "amazon.com",
+                "href": "/settings#mapping-providers-settings",
+            },
+        ]
+
     @staticmethod
     def get_library_providers(library_id: Optional[int]) -> Optional[List[str]]:
         if library_id is None:
@@ -1724,11 +1783,16 @@ class MetadataMappingService:
         sel_prov = str(fetched.get("selected_provider") or "").strip().lower()
         sel_url = str(fetched.get("selected_url") or "")
         sel_provider_obj = self.providers.get(sel_prov)
+        sel_pm = fetched.get("proposed_metadata") if isinstance(fetched.get("proposed_metadata"), dict) else {}
+        sel_extra = sel_pm.get("extra") if isinstance(sel_pm.get("extra"), dict) else {}
         is_bw_series = bool(
             fetched.get("target_type") == "series"
             and fetched.get("status") == "pending_review"
             and sel_provider_obj is not None
-            and sel_provider_obj.is_series_volume_mapping_url(sel_url)
+            and (
+                sel_provider_obj.is_series_volume_mapping_url(sel_url)
+                or (sel_provider_obj.supports_series_volume_mapping and bool(sel_extra.get("is_series_page")))
+            )
         )
         if is_bw_series:
             return {
@@ -1786,8 +1850,16 @@ class MetadataMappingService:
             and bool(raw_pm.get("auto_weblink"))
             and bool(item.get("selected_url"))
         )
+        is_isbn_fetch = (
+            (not has_custom_query)
+            and isinstance(raw_pm, dict)
+            and bool(raw_pm.get("auto_isbn"))
+            and bool(raw_pm.get("isbn"))
+        )
         if is_weblink_fetch:
             query_text = str(item["selected_url"]).strip()
+        elif is_isbn_fetch:
+            query_text = str(raw_pm["isbn"]).strip()
         else:
             query_text = (
                 custom_query.strip()
@@ -2310,7 +2382,7 @@ class MetadataMappingService:
             try:
                 norm_book_url = sel_url.split("?")[0].rstrip("/")
                 info = sel_prov_obj.parse_url_info(norm_book_url)
-                if info and info[0] in ("volume", "chapter"):
+                if info and (info[0] in ("volume", "chapter") or (sel_prov == "amazon" and info[0] == "dp")):
                     await self.db.upsert_book_provider_mappings(
                         [(int(item["target_id"]), sel_prov, norm_book_url)]
                     )
@@ -2642,7 +2714,7 @@ class MetadataMappingService:
         if not series_url or active_provider is None:
             raise ValueError("Queue item is not linked to a provider that supports series-to-volume mapping")
         info = active_provider.parse_url_info(series_url)
-        if not info or info[0] != "series":
+        if not info or (info[0] != "series" and not (series_prov == "amazon" and info[0] == "dp")):
             raise ValueError(f"Selected {series_prov} URL is not a series URL")
 
         books = await self.db.get_active_books_by_series_for_rules(str(item["target_id"]))
@@ -2798,7 +2870,7 @@ class MetadataMappingService:
 
             if entry_url:
                 info = active_provider.parse_url_info(entry_url)
-                if not info or info[0] not in ("volume", "chapter"):
+                if not info or (info[0] not in ("volume", "chapter") and not (series_prov == "amazon" and info[0] == "dp")):
                     fetch_errors.append(f"Book {bid}: unsupported {series_prov} URL '{entry_url}'")
                     continue
                 if entry_url in fetched_cache:
@@ -4078,6 +4150,105 @@ class MetadataMappingService:
         return await self.queue_provider_weblink_books(
             "nhentai", book_ids=book_ids, auto_start_worker=auto_start_worker, force=force
         )
+
+    @staticmethod
+    def extract_book_isbn_from_raw(raw: Any) -> str:
+        from app.services.metadata_providers.base import clean_isbn
+
+        if not isinstance(raw, dict):
+            return ""
+        meta = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else raw
+        if not isinstance(meta, dict):
+            return ""
+        for key in ("isbn13", "isbn10", "isbn"):
+            val = clean_isbn(meta.get(key))
+            if val:
+                return val
+        return ""
+
+    async def queue_isbn_books(
+        self,
+        providers: Optional[List[str]] = None,
+        library_id: Optional[int] = None,
+        book_ids: Optional[List[int]] = None,
+        auto_start_worker: bool = True,
+        limit: int = 200,
+    ) -> Dict[str, Any]:
+        """
+        Scans unlinked books that already have an ISBN-13/ISBN-10 in Grimmory metadata
+        and queues them for ISBN lookup via Google Books, Open Library, and/or Amazon.
+        """
+        default_isbn_provs = [p for p in ("googlebooks", "openlibrary", "amazon") if p in self.providers]
+        req_provs = self._normalize_providers(providers) if providers else default_isbn_provs
+        if not req_provs:
+            req_provs = default_isbn_provs
+
+        rows = await self.db.get_books_with_isbn_candidates(
+            req_provs,
+            library_id=library_id,
+            book_ids=book_ids,
+            limit=limit,
+        )
+        matched = 0
+        queued = 0
+        skipped_existing = 0
+
+        for row in rows:
+            raw = parse_raw_json(row.get("raw_json"))
+            isbn = self.extract_book_isbn_from_raw(raw)
+            if not isbn:
+                continue
+            matched += 1
+
+            bid_str = str(row["id"])
+            existing_q = await self.db.get_mapping_queue_item_by_target("book", bid_str)
+            if existing_q:
+                ex_status = str(existing_q.get("status") or "")
+                if ex_status in ("pending_fetch", "fetching", "pending_review"):
+                    skipped_existing += 1
+                    continue
+
+            q_item = await self.db.upsert_manual_mapping_item(
+                {
+                    "target_type": "book",
+                    "target_id": bid_str,
+                    "library_id": int(row.get("library_id") or 1),
+                    "target_name": str(row.get("name") or f"Book {bid_str}"),
+                    "series_name": row.get("series_name"),
+                    "volume_number": row.get("number"),
+                    "providers": list(req_provs),
+                }
+            )
+            await self.db.update_mapping_queue_item(
+                int(q_item["id"]),
+                {
+                    "status": "pending_fetch",
+                    "selected_provider": None,
+                    "selected_external_id": None,
+                    "selected_url": None,
+                    "confidence": 0.0,
+                    "proposed_metadata": {
+                        "auto_isbn": True,
+                        "isbn": isbn,
+                    },
+                    "error_message": None,
+                },
+            )
+            queued += 1
+
+        worker_started = False
+        if queued > 0 and auto_start_worker:
+            self.start_worker()
+            worker_started = True
+
+        return {
+            "scanned": len(rows),
+            "matched": matched,
+            "queued": queued,
+            "skipped_existing": skipped_existing,
+            "providers": list(req_provs),
+            "worker_started": worker_started,
+        }
 
     async def reapply_queue(
         self,

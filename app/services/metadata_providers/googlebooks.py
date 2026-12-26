@@ -6,8 +6,6 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 import httpx
-
-from app import config as _app_config
 from app.services.metadata_providers.base import (
     BaseMetadataProvider,
     MetadataCandidate,
@@ -97,8 +95,11 @@ class GoogleBooksProvider(BaseMetadataProvider):
         self._rate_lock: Optional[asyncio.Lock] = None
 
     def _resolve_api_key(self) -> str:
-        raw = self._api_key if self._api_key is not None else _app_config.settings.google_books_api_key
-        return str(raw or "").strip()
+        if self._api_key is not None:
+            return str(self._api_key or "").strip()
+        from app import config as _app_config
+
+        return str(_app_config.settings.google_books_api_key or "").strip()
 
     def _ensure_client(self) -> httpx.AsyncClient:
         if self._client is None:

@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [1.14.11] - 2026-12-26
+
+### Added
+- **Automatic PR & Push CI (`.github/workflows/tests.yml`)**: Added a dedicated workflow on `push` and `pull_request` (`main`, `dev`) running `pytest`, `node --check` on WebUI scripts, changelog/version/OpenAPI parity checks, and standalone metadata provider import verification.
+- **Release Helper Script (`scripts/release.py`)**: Added `python scripts/release.py <version> [--date YYYY-MM-DD] [--dry-run]` to atomically update `VERSION`, `README.md`, `SECURITY.md`, `docs/openapi.json`, `CHANGELOG.md`, and `docs/changelog.md`.
+- **Amazon Series-to-Volume Mapping**: Enabled `supports_series_volume_mapping` on `AmazonProvider` (`fetch_series_entries()`, structured `child_entries`) so Amazon series pages (`/dp/<ASIN>`) open cleanly in the interactive Series-to-Volume mapping modal.
+- **Read-Only "Test Provider URL" Inspector (`/mapping`, `POST /admin/api/mapping/test-url`)**: Added a collapsible preview panel to test any supported provider URL and inspect the parsed `MetadataCandidate` (plus raw JSON) without queueing items or writing to the database.
+- **Auto-Match by ISBN Scanner (`/mapping`, `POST /admin/api/mapping/scan-isbn`)**: Added `Database.get_books_with_isbn_candidates()`, `MetadataMappingService.queue_isbn_books()`, and an **Auto-Match by ISBN** button that scans unlinked books with existing `isbn13`/`isbn10` values and queues lookups across Google Books, Open Library, and Amazon.
+- **Manual Match Table Bulk Selection Actions (`/mapping`, `POST /admin/api/mapping/manual/bulk-action`)**: Added row checkboxes, select-all, and a contextual bulk toolbar supporting **Bulk Reapply**, **Bulk Queue**, and **Bulk Unlink** for selected series/books.
+- **Provider Health & Config Status Strip (`/mapping`)**: Added `#provider-health-strip` (via `get_provider_health_summary()`) showing live status pills for MangaBaka, BOOK☆WALKER, Koakuma, nhentai, Google Books, and Amazon storefront domain.
+
+### Changed
+- **Grouped Dependabot Updates (`.github/dependabot.yml`)**: Consolidated duplicate `pip` configs (`/` and `/docs`) and grouped both `pip` and `github-actions` updates into single weekly PRs.
+- **SemVer Patch Bump Fix (`.github/workflows/ci.yml`)**: Fixed automatic bumping when `version_override` is empty to increment the patch segment for 3-part versions (e.g. `1.14.10` → `1.14.11`) and keep `docs/openapi.json` updated.
+- **Standalone Provider Imports**: Moved `from app import config as _app_config` inside methods across `bookwalker.py`, `koakuma.py`, `googlebooks.py`, `mangabaka.py`, and `nhentai.py` (matching `amazon.py`) so `app.services.metadata_providers` imports cleanly without circular import errors.
+
 ### Fixed
 - **CI Release Notes Extraction (`.github/workflows/ci.yml`)**: Stripped trailing `---` horizontal rules and reference links when generating `release_notes.md` from `CHANGELOG.md` so automated GitHub Releases match changelog sections cleanly.
 
@@ -807,7 +825,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-[Unreleased]: https://github.com/Saetron/grimmory-proxy/compare/v1.14.10...HEAD
+[Unreleased]: https://github.com/Saetron/grimmory-proxy/compare/v1.14.11...HEAD
+[1.14.11]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.11
 [1.14.10]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.10
 [1.14.9]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.9
 [1.14.8]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.8

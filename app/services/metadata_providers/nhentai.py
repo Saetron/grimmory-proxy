@@ -7,8 +7,6 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 import httpx
-
-from app import config as _app_config
 from app.services.metadata_providers.base import (
     BaseMetadataProvider,
     MetadataCandidate,
@@ -135,10 +133,15 @@ class NhentaiProvider(BaseMetadataProvider):
         self._rate_lock_loop: Any = None
 
     def _resolve_api_key(self) -> str:
-        raw = self._api_key if self._api_key is not None else _app_config.settings.nhentai_api_key
-        return str(raw or "").strip()
+        if self._api_key is not None:
+            return str(self._api_key or "").strip()
+        from app import config as _app_config
+
+        return str(_app_config.settings.nhentai_api_key or "").strip()
 
     def _user_agent(self) -> str:
+        from app import config as _app_config
+
         ver = str(getattr(_app_config.settings, "app_version", "1.14.10") or "1.14.10").strip()
         return f"grimmory-proxy/{ver} (https://github.com/jbudz/grimmory-proxy)"
 

@@ -12,8 +12,6 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import httpx
-
-from app import config as _app_config
 from app.services.metadata_providers.base import (
     BaseMetadataProvider,
     MetadataCandidate,
@@ -63,7 +61,12 @@ class MangaBakaDumpManager:
     """Manages downloading, SHA-256 verifying, extracting, and tracking the local MangaBaka v2 SQLite dump."""
 
     def __init__(self, db_path: Optional[str] = None):
-        self.db_path = db_path or _app_config.settings.mangabaka_db_path
+        if db_path:
+            self.db_path = db_path
+        else:
+            from app import config as _app_config
+
+            self.db_path = _app_config.settings.mangabaka_db_path
         self._task: Optional[asyncio.Task] = None
         self.status: Dict[str, Any] = {
             "is_downloading": False,
@@ -77,7 +80,11 @@ class MangaBakaDumpManager:
         }
 
     def resolve_db_path(self) -> Path:
-        return Path(self.db_path or _app_config.settings.mangabaka_db_path)
+        if self.db_path:
+            return Path(self.db_path)
+        from app import config as _app_config
+
+        return Path(_app_config.settings.mangabaka_db_path)
 
     def _sidecar_path(self) -> Path:
         p = self.resolve_db_path()

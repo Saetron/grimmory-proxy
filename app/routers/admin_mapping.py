@@ -15,6 +15,7 @@ from app.services.metadata_mapping import MAPPING_FIELDS, MetadataMappingService
 from app.services.metadata_providers.registry import (
     get_default_provider_names,
     get_provider_descriptors,
+    get_provider_domain_hints,
     get_provider_labels,
     get_provider_names,
 )
@@ -109,6 +110,25 @@ class MappingPreferencesRequest(BaseModel):
 
 class ScanWeblinksRequest(BaseModel):
     provider: Optional[str] = None
+
+
+class TestProviderUrlRequest(BaseModel):
+    url: str
+    target_type: Literal["series", "book"] = "book"
+
+
+class ScanIsbnRequest(BaseModel):
+    providers: Optional[List[str]] = None
+    library_id: Optional[int] = None
+    limit: int = 200
+
+
+class ManualBulkActionRequest(BaseModel):
+    action: Literal["reapply", "unlink", "queue"]
+    items: List[Dict[str, str]] = Field(default_factory=list)
+    provider: Optional[str] = None
+    providers: Optional[List[str]] = None
+    writeback: Optional[bool] = None
 
 
 class UnlinkProviderRequest(BaseModel):
@@ -216,7 +236,10 @@ def get_admin_mapping_router(
                 "mangabaka_status": mapping_service.get_mangabaka_status(),
                 "bookwalker_status": mapping_service.get_bookwalker_status(),
                 "koakuma_status": mapping_service.get_koakuma_status(),
+                "nhentai_status": mapping_service.get_nhentai_status(),
                 "googlebooks_status": mapping_service.get_googlebooks_status(),
+                "amazon_status": mapping_service.get_amazon_status(),
+                "provider_health": mapping_service.get_provider_health_summary(),
                 "worker_status": mapping_service.get_worker_status(),
                 "apply_status": mapping_service.get_apply_status(),
                 "all_providers": list(get_provider_names()),
@@ -239,7 +262,10 @@ def get_admin_mapping_router(
             "mangabaka_status": mapping_service.get_mangabaka_status(),
             "bookwalker_status": mapping_service.get_bookwalker_status(),
             "koakuma_status": mapping_service.get_koakuma_status(),
+            "nhentai_status": mapping_service.get_nhentai_status(),
             "googlebooks_status": mapping_service.get_googlebooks_status(),
+            "amazon_status": mapping_service.get_amazon_status(),
+            "provider_health": mapping_service.get_provider_health_summary(),
             "worker_status": mapping_service.get_worker_status(),
             "apply_status": mapping_service.get_apply_status(),
             "all_providers": list(get_provider_names()),
@@ -603,6 +629,189 @@ def get_admin_mapping_router(
     async def scan_nhentai_weblinks_endpoint(request: Request) -> Dict[str, Any]:
         await require_admin_session(request)
         return await _run_weblink_scan_for_provider("nhentai")
+
+    @router.post("/admin/api/mapping/test-url")
+    async def test_provider_url_endpoint(
+        request: Request,
+        body: TestProviderUrlRequest,
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        raw_url = str(body.url or "").strip()
+        if not raw_url:
+            raise HTTPException(status_code=400, detail="Please provide a provider URL.")
+        matched_prov = None
+        for prov in mapping_service.providers.values():
+            if prov.supports_url(raw_url):
+                matched_prov = prov
+                break
+        if matched_prov is None:
+            hints = ", ".join(get_provider_domain_hints())
+            raise HTTPException(status_code=400, detail=f"URL is not from a supported provider ({hints}).")
+        try:
+            cand = await matched_prov.fetch_by_url(raw_url, target_type=body.target_type)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"{matched_prov.label}: {exc}") from exc
+        if cand is None:
+            return {
+                "matched": False,
+                "provider": matched_prov.name,
+                "provider_label": matched_prov.label or matched_prov.name,
+                "candidate": None,
+                "is_series_volume_mapping": False,
+            }
+        extra = cand.extra if isinstance(cand.extra, dict) else {}
+        is_svm = bool(
+            matched_prov.is_series_volume_mapping_url(cand.url or raw_url)
+            or (matched_prov.supports_series_volume_mapping and bool(extra.get("is_series_page")))
+        )
+        return {
+            "matched": True,
+            "provider": matched_prov.name,
+            "provider_label": matched_prov.label or matched_prov.name,
+            "candidate": cand.to_dict(),
+            "is_series_volume_mapping": is_svm,
+        }
+
+    @router.post("/admin/api/mapping/scan-isbn")
+    async def scan_isbn_endpoint(
+        request: Request,
+        body: Optional[ScanIsbnRequest] = None,
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        req = body or ScanIsbnRequest()
+        res = await mapping_service.queue_isbn_books(
+            providers=req.providers,
+            library_id=req.library_id,
+            auto_start_worker=True,
+            limit=req.limit,
+        )
+        counts = await db.get_mapping_queue_counts()
+        return {**res, "counts": counts, "worker_status": mapping_service.get_worker_status()}
+
+    @router.post("/admin/api/mapping/manual/bulk-action")
+    async def manual_bulk_action_endpoint(
+        request: Request,
+        body: ManualBulkActionRequest,
+    ) -> Dict[str, Any]:
+        user = await require_admin_session(request)
+        clean_items: List[Dict[str, str]] = []
+        seen = set()
+        for raw_it in body.items or []:
+            ttype = str(raw_it.get("target_type") or "").strip().lower()
+            tid = str(raw_it.get("target_id") or "").strip()
+            if ttype not in ("series", "book") or not tid or (ttype, tid) in seen:
+                continue
+            seen.add((ttype, tid))
+            clean_items.append({"target_type": ttype, "target_id": tid})
+        if not clean_items:
+            raise HTTPException(status_code=400, detail="No valid items selected.")
+
+        prefs = mapping_service.get_mapping_preferences()
+        eff_wb = bool(prefs["mapping_writeback_enabled"]) if body.writeback is None else bool(body.writeback)
+        token = getattr(user, "token", None)
+
+        if body.action == "unlink":
+            prov_key = str(body.provider or "").strip().lower()
+            if not prov_key:
+                raise HTTPException(status_code=400, detail="provider is required for bulk unlink.")
+            unlinked = 0
+            skipped = 0
+            errors: List[str] = []
+            for it in clean_items:
+                try:
+                    res = await mapping_service.unlink_provider(
+                        target_type=it["target_type"],  # type: ignore[arg-type]
+                        target_id=it["target_id"],
+                        provider=prov_key,
+                    )
+                    if res.get("removed_link") or res.get("removed_volumes") or res.get("removed_missing"):
+                        unlinked += 1
+                    else:
+                        skipped += 1
+                except Exception as exc:
+                    errors.append(f"{it['target_type']}:{it['target_id']} ({exc})")
+            counts = await db.get_mapping_queue_counts()
+            missing_count = await db.get_missing_series_books_count()
+            return {
+                "action": "unlink",
+                "provider": prov_key,
+                "processed": len(clean_items),
+                "unlinked": unlinked,
+                "skipped": skipped,
+                "errors": errors,
+                "counts": counts,
+                "missing_count": missing_count,
+            }
+
+        if body.action == "reapply":
+            updated = 0
+            skipped = 0
+            errors = []
+            for it in clean_items:
+                try:
+                    res = await mapping_service.reapply_target_links(
+                        target_type=it["target_type"],  # type: ignore[arg-type]
+                        target_id=it["target_id"],
+                        merge_mode="fill_missing",
+                        field_modes=prefs["mapping_field_modes"],
+                        apply_rules=bool(prefs["mapping_apply_rules"]),
+                        writeback=eff_wb,
+                        token=token,
+                    )
+                    if res is None:
+                        skipped += 1
+                    else:
+                        updated += 1
+                except Exception as exc:
+                    errors.append(f"{it['target_type']}:{it['target_id']} ({exc})")
+            counts = await db.get_mapping_queue_counts()
+            missing_count = await db.get_missing_series_books_count()
+            return {
+                "action": "reapply",
+                "processed": len(clean_items),
+                "updated": updated,
+                "skipped": skipped,
+                "errors": errors,
+                "counts": counts,
+                "missing_count": missing_count,
+            }
+
+        # body.action == "queue"
+        series_ids = [it["target_id"] for it in clean_items if it["target_type"] == "series"]
+        book_ids = [it["target_id"] for it in clean_items if it["target_type"] == "book"]
+        queued = 0
+        skipped = 0
+        if series_ids:
+            rs = await mapping_service.enqueue_from_catalog(
+                target_type="series",
+                target_ids=series_ids,
+                providers=body.providers,
+                missing_only=False,
+                include_rejected=True,
+            )
+            queued += int(rs.get("queued") or 0)
+            skipped += int(rs.get("skipped") or 0)
+        if book_ids:
+            rb = await mapping_service.enqueue_from_catalog(
+                target_type="book",
+                target_ids=book_ids,
+                providers=body.providers,
+                missing_only=False,
+                include_rejected=True,
+            )
+            queued += int(rb.get("queued") or 0)
+            skipped += int(rb.get("skipped") or 0)
+        counts = await db.get_mapping_queue_counts()
+        missing_count = await db.get_missing_series_books_count()
+        return {
+            "action": "queue",
+            "processed": len(clean_items),
+            "queued": queued,
+            "skipped": skipped,
+            "errors": [],
+            "counts": counts,
+            "missing_count": missing_count,
+        }
 
     @router.delete("/admin/api/mapping/queue/{queue_id}")
     async def delete_mapping_item(queue_id: int, request: Request) -> Dict[str, Any]:

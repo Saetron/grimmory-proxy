@@ -1626,7 +1626,7 @@ async def test_provider_registry_single_registration_extensibility(tmp_path):
     assert "hanashi" in get_provider_names()
     assert set(get_default_provider_names()) == {"mangabaka", "jnovel", "bookwalker"}
     assert get_provider_labels()["bookwalker"] == "BOOK☆WALKER"
-    assert set(get_series_volume_mapping_provider_names()) == {"bookwalker", "hanashi", "jncnina"}
+    assert set(get_series_volume_mapping_provider_names()) == {"bookwalker", "hanashi", "jncnina", "amazon"}
     assert any(d["name"] == "hanashi" and d["supports_series_volume_mapping"] for d in get_provider_descriptors())
 
     closed_flag = {"closed": False}
@@ -2689,3 +2689,242 @@ async def test_amazon_provider_fetch_search_and_bot_detection(monkeypatch):
         await prov.fetch_by_url("amazon.de:0000000503")
 
     await mock_client.aclose()
+
+
+def test_standalone_provider_imports_and_release_script_dry_run():
+    import subprocess
+    import sys
+
+    r_imp = subprocess.run(
+        [sys.executable, "-c", "import app.services.metadata_providers"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_imp.returncode == 0, f"Circular/standalone import failed: {r_imp.stderr}"
+
+    r_rel = subprocess.run(
+        [sys.executable, "scripts/release.py", "1.14.11", "--date", "2026-12-27", "--dry-run"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_rel.returncode == 0, f"release.py dry-run failed: {r_rel.stderr}"
+    assert "DRY RUN" in r_rel.stdout
+    assert "VERSION: would update" in r_rel.stdout
+    assert "docs/openapi.json: would update" in r_rel.stdout
+
+
+@pytest.mark.asyncio
+async def test_amazon_series_to_volume_mapping(tmp_path, monkeypatch):
+    import httpx
+    from app.services.metadata_providers.amazon import AmazonProvider
+
+    series_html = """
+    <html><head><title>Makeine: Too Many Loosing Heroines! (Serie mit 2 Büchern) Kindle-Ausgabe</title></head><body>
+      <div id="series-childAsin-item_1"><a id="itemBookTitle_1" href="/gp/product/3987452773?ref=1">Makeine, Band 01</a></div>
+      <div id="series-childAsin-item_2"><a id="itemBookTitle_2" href="/dp/B0HX8VYW19">Makeine, Band 02</a></div>
+    </body></html>
+    """
+    vol1_html = """
+    <html><body>
+      <span id="productTitle">Makeine, Band 01</span>
+      <div id="rpi-attribute-book_details-publisher"><div class="rpi-attribute-value">Dokico</div></div>
+      <div id="rpi-attribute-language"><div class="rpi-attribute-value">Deutsch</div></div>
+      <div id="rpi-attribute-book_details-isbn13"><div class="rpi-attribute-value">978-3987452772</div></div>
+    </body></html>
+    """
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/dp/B0FYHHB6KT":
+            return httpx.Response(200, text=series_html)
+        if request.url.path == "/dp/3987452773":
+            return httpx.Response(200, text=vol1_html)
+        return httpx.Response(404, text="Not found")
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    monkeypatch.setattr(settings, "amazon_domain", "amazon.de")
+    prov = AmazonProvider(http_client=mock_client, min_request_interval=0.0)
+
+    db = Database(str(tmp_path / "amz_svm.db"))
+    await db.connect()
+    await db.upsert_libraries([{"id": 1, "name": "Light Novels", "paths": []}])
+    await db.upsert_series_batch([
+        {"id": "1-amz", "library_id": 1, "name": "Makeine", "slug": "makeine", "books_count": 1},
+    ])
+    await db.upsert_books_batch([
+        {"id": 8801, "series_id": "1-amz", "library_id": 1, "name": "Makeine Vol. 1", "number": 1.0, "book_type": "EPUB", "raw_json": json.dumps({"metadata": {"title": "Makeine Vol. 1"}})},
+    ])
+
+    svc = MetadataMappingService(db, MetadataRuleService(db))
+    svc.providers["amazon"] = prov
+
+    mm = await svc.manual_match_by_url("series", "1-amz", "https://www.amazon.de/dp/B0FYHHB6KT")
+    assert mm["needs_bookwalker_series_mapping"] is True
+    qid = int(mm["item"]["id"])
+
+    plan = await svc.get_bookwalker_series_mapping_plan(qid)
+    assert plan["provider"] == "amazon"
+    assert plan["books"][0]["suggested_url"] == "https://www.amazon.de/dp/3987452773"
+
+    applied = await svc.apply_bookwalker_series_mapping(
+        queue_id=qid,
+        mappings=[{"book_id": 8801, "url": "https://www.amazon.de/dp/3987452773"}],
+        merge_mode="fill_missing",
+        apply_rules=False,
+        writeback=False,
+    )
+    assert applied["status"] == "applied"
+    b8801 = await db.get_book_by_id(8801)
+    assert json.loads(b8801["raw_json"])["metadata"]["publisher"] == "Dokico"
+
+    await mock_client.aclose()
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_qol_url_tester_isbn_scan_bulk_actions_and_health_strip(tmp_path, monkeypatch):
+    from app.services.metadata_providers.base import MetadataCandidate
+
+    db = Database(str(tmp_path / "qol_all.db"))
+    await db.connect()
+    await db.upsert_libraries([{"id": 1, "name": "Light Novels", "paths": []}])
+    await db.upsert_series_batch([
+        {"id": "1-q1", "library_id": 1, "name": "QoL Series 1", "slug": "q1", "books_count": 1},
+        {"id": "1-q2", "library_id": 1, "name": "QoL Series 2", "slug": "q2", "books_count": 1},
+    ])
+    await db.upsert_books_batch([
+        {
+            "id": 9301,
+            "series_id": "1-q1",
+            "library_id": 1,
+            "name": "QoL Book 1",
+            "number": 1.0,
+            "book_type": "EPUB",
+            "raw_json": json.dumps({"metadata": {"title": "QoL Book 1", "isbn13": "978-3987452772"}}),
+        },
+        {
+            "id": 9302,
+            "series_id": "1-q2",
+            "library_id": 1,
+            "name": "QoL Book 2",
+            "number": 1.0,
+            "book_type": "EPUB",
+            "raw_json": json.dumps({"metadata": {"title": "QoL Book 2"}}),
+        },
+    ])
+
+    svc = MetadataMappingService(db, MetadataRuleService(db))
+    monkeypatch.setattr(settings, "amazon_domain", "amazon.de")
+
+    app = FastAPI()
+    app.include_router(get_admin_mapping_router(db, svc))
+
+    async def _fake_amz_fetch(url, target_type="book", volume_number=None):
+        return MetadataCandidate(
+            provider="amazon",
+            external_id="amazon.de:3987452773",
+            url=url,
+            title="Preview Title",
+            authors=["Author One"],
+            publisher="Dokico",
+            isbn="9783987452772",
+            confidence=1.0,
+            match_type="book",
+        )
+
+    async def _fake_ol_search(query, target_type="book", volume_number=None, limit=4):
+        return [
+            MetadataCandidate(
+                provider="openlibrary",
+                external_id="OL123W",
+                url="https://openlibrary.org/works/OL123W",
+                title="ISBN Match Book",
+                isbn=query,
+                confidence=0.95,
+                match_type="book",
+            )
+        ]
+
+    with (
+        patch("app.routers.admin_mapping.require_admin_session", new=AsyncMock(return_value=_admin_user())),
+        patch.object(svc.providers["amazon"], "fetch_by_url", side_effect=_fake_amz_fetch),
+        patch.object(svc.providers["openlibrary"], "search", side_effect=_fake_ol_search),
+        patch.object(svc, "start_worker", return_value={"status": "started"}),
+    ):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # 1. Provider health strip in status endpoint
+            rst = await client.get("/admin/api/mapping/status")
+            assert rst.status_code == 200
+            health = {h["provider"]: h for h in rst.json()["provider_health"]}
+            assert health["amazon"]["summary"] == "amazon.de"
+            assert "nhentai" in health and "koakuma" in health and "mangabaka" in health
+
+            # 2. Read-only URL tester (must NOT create queue rows)
+            rt_bad = await client.post("/admin/api/mapping/test-url", json={"url": "https://unknown.example/x"})
+            assert rt_bad.status_code == 400
+            rt_ok = await client.post("/admin/api/mapping/test-url", json={"url": "https://www.amazon.de/dp/3987452773"})
+            assert rt_ok.status_code == 200
+            assert rt_ok.json()["matched"] is True
+            assert rt_ok.json()["provider"] == "amazon"
+            assert rt_ok.json()["candidate"]["publisher"] == "Dokico"
+            assert (await db.get_mapping_queue_counts())["total"] == 0
+
+            # 3. Auto-Match by ISBN scanner + fetch_item with auto_isbn
+            ri = await client.post("/admin/api/mapping/scan-isbn", json={"providers": ["openlibrary"]})
+            assert ri.status_code == 200
+            assert ri.json()["matched"] == 1
+            assert ri.json()["queued"] == 1
+            q_isbn = await db.get_mapping_queue_item_by_target("book", "9301")
+            assert q_isbn is not None
+            fetched = await svc.fetch_item(int(q_isbn["id"]))
+            assert fetched["status"] == "pending_review"
+            assert fetched["selected_provider"] == "openlibrary"
+
+            # 4. Manual Match Table bulk actions: queue, reapply, unlink
+            r_bq = await client.post(
+                "/admin/api/mapping/manual/bulk-action",
+                json={
+                    "action": "queue",
+                    "items": [
+                        {"target_type": "series", "target_id": "1-q1"},
+                        {"target_type": "series", "target_id": "1-q2"},
+                    ],
+                    "providers": ["openlibrary"],
+                },
+            )
+            assert r_bq.status_code == 200
+            assert r_bq.json()["queued"] == 2
+
+            await db.upsert_target_provider_link(
+                "book",
+                "9302",
+                "amazon",
+                "https://www.amazon.de/dp/3987452773",
+                library_id=1,
+                proposed_metadata={"provider": "amazon", "title": "QoL Book 2", "publisher": "Dokico"},
+            )
+            r_br = await client.post(
+                "/admin/api/mapping/manual/bulk-action",
+                json={
+                    "action": "reapply",
+                    "items": [{"target_type": "book", "target_id": "9302"}],
+                    "writeback": False,
+                },
+            )
+            assert r_br.status_code == 200
+            assert r_br.json()["updated"] == 1
+
+            r_bu = await client.post(
+                "/admin/api/mapping/manual/bulk-action",
+                json={
+                    "action": "unlink",
+                    "provider": "amazon",
+                    "items": [{"target_type": "book", "target_id": "9302"}],
+                },
+            )
+            assert r_bu.status_code == 200
+            assert r_bu.json()["unlinked"] == 1
+            assert await db.get_target_provider_links("book", "9302") == []
+
+    await db.close()

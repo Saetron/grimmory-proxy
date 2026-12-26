@@ -1,22 +1,23 @@
 version: 2
 updates:
-  # Keep Python dependencies in requirements.txt up to date
+  # Keep Python dependencies in requirements.txt up to date (grouped to avoid noisy PR storms)
   - package-ecosystem: "pip"
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 10
-
-  # Keep documentation dependencies (Zensical) up to date
-  - package-ecosystem: "pip"
-    directory: "/docs"
-    schedule:
-      interval: "weekly"
     open-pull-requests-limit: 5
+    groups:
+      python-dependencies:
+        patterns:
+          - "*"
 
   # Keep GitHub Actions workflow actions up to date
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"

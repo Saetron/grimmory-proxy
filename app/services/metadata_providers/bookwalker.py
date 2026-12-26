@@ -13,8 +13,6 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import httpx
-
-from app import config as _app_config
 from app.services.metadata_providers.base import (
     BaseMetadataProvider,
     MetadataCandidate,
@@ -226,7 +224,12 @@ class BookWalkerDumpManager:
         db_path: Optional[str] = None,
         dump_url: str = BOOKWALKER_DB_DUMP_URL,
     ):
-        self.db_path = db_path or _app_config.settings.bookwalker_db_path
+        if db_path:
+            self.db_path = db_path
+        else:
+            from app import config as _app_config
+
+            self.db_path = _app_config.settings.bookwalker_db_path
         self.dump_url = dump_url
         self._task: Optional[asyncio.Task] = None
         self.status: Dict[str, Any] = {
@@ -242,7 +245,11 @@ class BookWalkerDumpManager:
         }
 
     def resolve_db_path(self) -> Path:
-        return Path(self.db_path or _app_config.settings.bookwalker_db_path)
+        if self.db_path:
+            return Path(self.db_path)
+        from app import config as _app_config
+
+        return Path(_app_config.settings.bookwalker_db_path)
 
     def is_available(self) -> bool:
         p = self.resolve_db_path()
