@@ -1,0 +1,62 @@
+name: Cleanup GHCR Packages
+
+on:
+  schedule:
+    - cron: '0 3 * * 0' # Weekly on Sunday at 03:00 UTC
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Preview versions to keep/delete without deleting"
+        required: false
+        type: boolean
+        default: true
+      keep_tags:
+        description: "Number of most recent tagged releases to keep (in addition to latest)"
+        required: false
+        type: string
+        default: "5"
+      delete_untagged:
+        description: "Delete orphaned untagged manifests not referenced by kept tags"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  cleanup:
+    name: Prune Old GHCR Versions
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Run GHCR cleanup
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_KEEP_TAGS: ${{ inputs.keep_tags }}
+          INPUT_DELETE_UNTAGGED: ${{ inputs.delete_untagged }}
+        run: |
+          KEEP_TAGS="${INPUT_KEEP_TAGS:-5}"
+          ARGS=(
+            --owner "${{ github.repository_owner }}"
+            --owner-type user
+            --package grimmory-proxy
+            --keep-tags "${KEEP_TAGS}"
+          )
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_DRY_RUN}" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_DELETE_UNTAGGED}" = "false" ]; then
+            ARGS+=(--no-delete-untagged)
+          fi
+          python scripts/cleanup_ghcr.py "${ARGS[@]}"

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **GHCR Container Cleanup Workflow (`.github/workflows/cleanup-packages.yml`, `scripts/cleanup_ghcr.py`)**: Added a weekly + manual (`workflow_dispatch`, default `dry_run: true`) cleanup workflow and stdlib-only Python helper that keeps `latest` plus the newest `keep_tags` tagged releases (default `5`), inspects kept multi-arch OCI indexes / BuildKit attestations to protect referenced child manifests, skips untagged deletions as a fail-safe if manifest inspection fails, and writes a Markdown report to `GITHUB_STEP_SUMMARY`.
+
 ---
 
 ## [1.14.11] - 2026-12-26
