@@ -9,8 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [1.14.12] - 2026-12-26
+
 ### Added
 - **GHCR Container Cleanup Workflow (`.github/workflows/cleanup-packages.yml`, `scripts/cleanup_ghcr.py`)**: Added a weekly and manual (`workflow_dispatch`, default `dry_run: true`) workflow that keeps `latest` plus the newest `keep_tags` releases (default `5`), inspects kept multi-arch OCI indexes / BuildKit attestations to protect referenced child manifests, skips untagged deletions as a fail-safe if manifest inspection fails, and writes a summary to `GITHUB_STEP_SUMMARY`.
+
+### Changed
+- **CI & Release Workflows (`.github/workflows/ci.yml`, `.github/workflows/tests.yml`)**: Updated `Build & Release` to read the target release version directly from `VERSION` and enabled concurrency cancellation for superseded `Tests & Consistency Checks` runs.
 
 ### Performance
 - **Fast Reader Page Streaming & Caching**:
@@ -844,7 +851,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-[Unreleased]: https://github.com/Saetron/grimmory-proxy/compare/v1.14.11...HEAD
+[Unreleased]: https://github.com/Saetron/grimmory-proxy/compare/v1.14.12...HEAD
+[1.14.12]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.12
 [1.14.11]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.11
 [1.14.10]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.10
 [1.14.9]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.9
