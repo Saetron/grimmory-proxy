@@ -114,6 +114,11 @@ class NhentaiProvider(BaseMetadataProvider):
     default_enabled = False
     manual_search_order = 85
     supports_series_volume_mapping = False
+    supports_weblink_autolink = True
+    weblink_host_patterns = ("nhentai.net",)
+    weblink_default_enabled = True
+    weblink_label_hint = ""
+    weblink_legacy_setting = "mapping_auto_link_nhentai_weblink"
 
     def __init__(
         self,
@@ -194,6 +199,12 @@ class NhentaiProvider(BaseMetadataProvider):
 
     def supports_url(self, url: str) -> bool:
         return self.extract_gallery_id_from_url(url) is not None
+
+    def normalize_weblink_url(self, url: str) -> Optional[str]:
+        return self.normalize_gallery_url(url)
+
+    def extract_weblink_external_id(self, url: str) -> Optional[str]:
+        return self.extract_gallery_id_from_url(url)
 
     @staticmethod
     def _extract_authors_from_title(title: str) -> List[str]:
@@ -477,32 +488,4 @@ def extract_nhentai_url_from_book_raw(raw: Any, provider: NhentaiProvider) -> Op
     Extracts and normalizes an nhentai gallery URL from a Grimmory book's ComicInfo.xml
     Web Link (`metadata.comicMetadata.webLink`) or related web/external URL fields.
     """
-    if not isinstance(raw, dict):
-        return None
-    meta = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else raw
-    if not isinstance(meta, dict):
-        return None
-    comic_meta = meta.get("comicMetadata") if isinstance(meta.get("comicMetadata"), dict) else {}
-    comic_info = meta.get("comicInfo") if isinstance(meta.get("comicInfo"), dict) else {}
-
-    candidates = [
-        comic_meta.get("webLink"),
-        comic_info.get("web"),
-        meta.get("webLink"),
-        meta.get("web"),
-        meta.get("externalUrl"),
-    ]
-    for raw_val in candidates:
-        if not raw_val:
-            continue
-        text = str(raw_val).strip()
-        if not text:
-            continue
-        for tok in re.split(r"[\s,;]+", text):
-            cleaned = tok.strip("<>[]()'\"")
-            if not cleaned:
-                continue
-            normalized = provider.normalize_gallery_url(cleaned)
-            if normalized:
-                return normalized
-    return None
+    return provider.extract_weblink_url_from_book_raw(raw)

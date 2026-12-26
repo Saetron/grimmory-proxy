@@ -67,11 +67,13 @@ CONFIG_FIELDS: List[str] = [
     "koakuma_api_key",
     "nhentai_api_key",
     "google_books_api_key",
+    "amazon_domain",
     "mapping_library_providers",
     "mapping_provider_priority",
     "mapping_field_provider_priority",
     "mapping_provider_field_modes",
     "mapping_auto_apply_manual_url",
+    "mapping_auto_link_weblinks",
     "mapping_auto_link_koakuma_weblink",
     "mapping_auto_link_nhentai_weblink",
     "mapping_auto_crossmatch_bookwalker_mangabaka",
@@ -257,6 +259,35 @@ def normalize_mapping_field_provider_priority(raw: Any) -> Dict[str, List[str]]:
     return result
 
 
+def normalize_mapping_auto_link_weblinks(raw: Any) -> Dict[str, bool]:
+    """Normalizes per-provider Web Link auto-linking booleans keyed by provider name."""
+    from app.services.metadata_providers.registry import get_weblink_autolink_provider_names
+
+    valid_provs = set(get_weblink_autolink_provider_names())
+    if raw is None:
+        return {}
+    data = raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return {}
+        try:
+            data = json.loads(stripped)
+        except Exception:
+            return {}
+    result: Dict[str, bool] = {}
+    if isinstance(data, dict):
+        for prov_key, val in data.items():
+            pk = str(prov_key or "").strip().lower()
+            if pk not in valid_provs:
+                continue
+            if isinstance(val, str):
+                result[pk] = val.strip().lower() in ("true", "1", "yes", "on")
+            else:
+                result[pk] = bool(val)
+    return result
+
+
 def _cast_setting_value(field_name: str, value: Any, current_val: Any) -> Any:
     if value is None:
         return current_val
@@ -273,6 +304,8 @@ def _cast_setting_value(field_name: str, value: Any, current_val: Any) -> Any:
             return normalize_mapping_field_provider_priority(value)
         if field_name == "mapping_provider_field_modes":
             return normalize_mapping_provider_field_modes(value)
+        if field_name == "mapping_auto_link_weblinks":
+            return normalize_mapping_auto_link_weblinks(value)
         if field_name == "metadata_taxonomy_case_modes":
             return normalize_taxonomy_case_modes(value)
         if isinstance(value, str):
@@ -315,6 +348,10 @@ def _cast_setting_value(field_name: str, value: Any, current_val: Any) -> Any:
             return current_val
     if isinstance(current_val, str):
         val_str = str(value)
+        if field_name == "amazon_domain":
+            from app.services.metadata_providers.amazon import normalize_amazon_domain
+
+            return normalize_amazon_domain(val_str)
         if field_name in (
             "grimmory_url",
             "grimmory_public_url",
@@ -485,6 +522,10 @@ class Settings(BaseSettings):
         default="",
         description="Optional Google Books API key for higher search rate limits",
     )
+    amazon_domain: str = Field(
+        default="amazon.com",
+        description="Default Amazon storefront domain for searches (e.g. amazon.com, amazon.de, amazon.co.uk, amazon.co.jp)",
+    )
     mapping_library_providers: Dict[str, List[str]] = Field(
         default_factory=dict,
         description="Per-library default metadata search providers keyed by library ID",
@@ -504,6 +545,10 @@ class Settings(BaseSettings):
     mapping_auto_apply_manual_url: bool = Field(
         default=True,
         description="Automatically apply pulled metadata (using default field policies) when manually dropping or pasting a non-series provider URL",
+    )
+    mapping_auto_link_weblinks: Annotated[Dict[str, bool], NoDecode] = Field(
+        default_factory=dict,
+        description="Per-provider toggles for automatic ComicInfo Web Link linking ({provider: bool})",
     )
     mapping_auto_link_koakuma_weblink: bool = Field(
         default=True,
@@ -740,11 +785,61 @@ class Settings(BaseSettings):
         except (PermissionError, OSError):
             return Path("config.json")
 
+    def get_weblink_autolink_map(self) -> Dict[str, bool]:
+        """Returns effective Web Link auto-linking booleans for all registered Web Link providers."""
+        from app.services.metadata_providers.registry import get_registered_provider_classes
+
+        stored = normalize_mapping_auto_link_weblinks(self.mapping_auto_link_weblinks)
+        result: Dict[str, bool] = {}
+        for cls in get_registered_provider_classes():
+            if not bool(getattr(cls, "supports_weblink_autolink", False)):
+                continue
+            pname = str(getattr(cls, "name", "") or "").strip().lower()
+            legacy_attr = str(getattr(cls, "weblink_legacy_setting", "") or "").strip()
+            default_on = bool(getattr(cls, "weblink_default_enabled", True))
+            if legacy_attr and hasattr(self, legacy_attr):
+                result[pname] = bool(getattr(self, legacy_attr))
+            elif pname in stored:
+                result[pname] = bool(stored[pname])
+            else:
+                result[pname] = default_on
+        return result
+
+    def is_weblink_autolink_enabled(self, provider: str) -> bool:
+        pkey = str(provider or "").strip().lower()
+        return bool(self.get_weblink_autolink_map().get(pkey, False))
+
+    def _sync_weblink_legacy_settings(self, *, prefer_map: bool = False) -> None:
+        """Keeps `mapping_auto_link_weblinks` and legacy per-provider boolean fields in sync."""
+        from app.services.metadata_providers.registry import get_registered_provider_classes
+
+        stored = normalize_mapping_auto_link_weblinks(self.mapping_auto_link_weblinks)
+        effective: Dict[str, bool] = {}
+        for cls in get_registered_provider_classes():
+            if not bool(getattr(cls, "supports_weblink_autolink", False)):
+                continue
+            pname = str(getattr(cls, "name", "") or "").strip().lower()
+            legacy_attr = str(getattr(cls, "weblink_legacy_setting", "") or "").strip()
+            default_on = bool(getattr(cls, "weblink_default_enabled", True))
+            if prefer_map and pname in stored:
+                val = bool(stored[pname])
+                if legacy_attr and hasattr(self, legacy_attr):
+                    setattr(self, legacy_attr, val)
+            elif legacy_attr and hasattr(self, legacy_attr):
+                val = bool(getattr(self, legacy_attr))
+            elif pname in stored:
+                val = bool(stored[pname])
+            else:
+                val = default_on
+            effective[pname] = val
+        self.mapping_auto_link_weblinks = effective
+
     def to_config_dict(self) -> Dict[str, Any]:
         """Export all configurable settings into a dictionary."""
         result = {}
         for field in CONFIG_FIELDS:
             result[field] = getattr(self, field, None)
+        result["mapping_auto_link_weblinks"] = self.get_weblink_autolink_map()
         return result
 
     def load_or_create_config_file(self) -> Path:
@@ -760,6 +855,7 @@ class Settings(BaseSettings):
                 data = json.loads(content)
                 if isinstance(data, dict):
                     needs_resave = False
+                    has_map_in_file = "mapping_auto_link_weblinks" in data
                     for field in CONFIG_FIELDS:
                         if field in data:
                             curr_val = getattr(self, field, None)
@@ -768,6 +864,15 @@ class Settings(BaseSettings):
                         else:
                             # Setting added in a newer version; merge into file
                             needs_resave = True
+                    from app.services.metadata_providers.registry import get_registered_provider_classes
+
+                    has_legacy_only = any(
+                        bool(getattr(cls, "weblink_legacy_setting", ""))
+                        and getattr(cls, "weblink_legacy_setting", "") in data
+                        for cls in get_registered_provider_classes()
+                        if bool(getattr(cls, "supports_weblink_autolink", False))
+                    )
+                    self._sync_weblink_legacy_settings(prefer_map=has_map_in_file and not has_legacy_only)
                     if needs_resave:
                         self.save_config_file()
                 logger.info(f"Loaded configuration from {cfg_path} (precedes environment variables)")
@@ -775,6 +880,7 @@ class Settings(BaseSettings):
                 logger.warning(f"Error loading config file from {cfg_path}: {e}")
         else:
             try:
+                self._sync_weblink_legacy_settings(prefer_map=bool(self.mapping_auto_link_weblinks))
                 self.save_config_file()
                 logger.info(f"Created initial config file at {cfg_path} based on environment variables")
             except Exception as e:
@@ -786,13 +892,48 @@ class Settings(BaseSettings):
         Updates in-memory settings and writes the updated dictionary to config.json.
         """
         if updates:
+            from app.services.metadata_providers.registry import get_registered_provider_classes
+
+            legacy_to_prov = {
+                str(getattr(cls, "weblink_legacy_setting", "")).strip(): str(getattr(cls, "name", "")).strip().lower()
+                for cls in get_registered_provider_classes()
+                if bool(getattr(cls, "supports_weblink_autolink", False)) and getattr(cls, "weblink_legacy_setting", "")
+            }
+            explicit_legacy_provs = set()
+            merged_map = self.get_weblink_autolink_map()
+            map_updated = False
+
             for k, v in updates.items():
-                if k in CONFIG_FIELDS:
-                    if k in ("sync_password", "koakuma_api_key", "nhentai_api_key", "google_books_api_key", "notification_pushover_token") and (v is None or v == ""):
-                        continue  # Keep existing secret if blank
-                    curr_val = getattr(self, k, None)
-                    casted = _cast_setting_value(k, v, curr_val)
-                    setattr(self, k, casted)
+                if k not in CONFIG_FIELDS:
+                    continue
+                if k in ("sync_password", "koakuma_api_key", "nhentai_api_key", "google_books_api_key", "notification_pushover_token") and (v is None or v == ""):
+                    continue  # Keep existing secret if blank
+                if k == "mapping_auto_link_weblinks":
+                    casted_map = normalize_mapping_auto_link_weblinks(v)
+                    merged_map.update(casted_map)
+                    map_updated = True
+                    continue
+                curr_val = getattr(self, k, None)
+                casted = _cast_setting_value(k, v, curr_val)
+                setattr(self, k, casted)
+                if k in legacy_to_prov:
+                    prov_name = legacy_to_prov[k]
+                    merged_map[prov_name] = bool(casted)
+                    explicit_legacy_provs.add(prov_name)
+
+            if map_updated or explicit_legacy_provs:
+                for cls in get_registered_provider_classes():
+                    if not bool(getattr(cls, "supports_weblink_autolink", False)):
+                        continue
+                    pname = str(getattr(cls, "name", "") or "").strip().lower()
+                    legacy_attr = str(getattr(cls, "weblink_legacy_setting", "") or "").strip()
+                    if pname in explicit_legacy_provs:
+                        continue
+                    if map_updated and pname in merged_map and legacy_attr and hasattr(self, legacy_attr):
+                        setattr(self, legacy_attr, bool(merged_map[pname]))
+                self.mapping_auto_link_weblinks = merged_map
+        else:
+            self._sync_weblink_legacy_settings(prefer_map=False)
 
         cfg_path = self.resolve_config_path()
         try:

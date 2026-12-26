@@ -91,6 +91,7 @@ class ManualMatchRequest(BaseModel):
 
 class MappingPreferencesRequest(BaseModel):
     mapping_auto_apply_manual_url: Optional[bool] = None
+    mapping_auto_link_weblinks: Optional[Dict[str, bool]] = None
     mapping_auto_link_koakuma_weblink: Optional[bool] = None
     mapping_auto_link_nhentai_weblink: Optional[bool] = None
     mapping_auto_crossmatch_bookwalker_mangabaka: Optional[bool] = None
@@ -104,6 +105,10 @@ class MappingPreferencesRequest(BaseModel):
     mapping_provider_field_modes: Optional[Dict[str, Dict[str, str]]] = None
     mangabaka_update_interval_hours: Optional[int] = None
     bookwalker_update_interval_hours: Optional[int] = None
+
+
+class ScanWeblinksRequest(BaseModel):
+    provider: Optional[str] = None
 
 
 class UnlinkProviderRequest(BaseModel):
@@ -254,6 +259,8 @@ def get_admin_mapping_router(
         updates: Dict[str, Any] = {}
         if body.mapping_auto_apply_manual_url is not None:
             updates["mapping_auto_apply_manual_url"] = body.mapping_auto_apply_manual_url
+        if body.mapping_auto_link_weblinks is not None:
+            updates["mapping_auto_link_weblinks"] = body.mapping_auto_link_weblinks
         if body.mapping_auto_link_koakuma_weblink is not None:
             updates["mapping_auto_link_koakuma_weblink"] = body.mapping_auto_link_koakuma_weblink
         if body.mapping_auto_link_nhentai_weblink is not None:
@@ -559,21 +566,43 @@ def get_admin_mapping_router(
         counts = await db.get_mapping_queue_counts()
         return {**res, "counts": counts}
 
+    async def _run_weblink_scan_for_provider(prov_key: str) -> Dict[str, Any]:
+        key = str(prov_key or "").strip().lower()
+        prov_inst = mapping_service.providers.get(key)
+        if prov_inst is None or not bool(getattr(prov_inst, "supports_weblink_autolink", False)):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Provider '{prov_key}' does not support ComicInfo Web Link auto-linking.",
+            )
+        is_ready, _reason, msg = prov_inst.check_weblink_ready()
+        if not is_ready:
+            raise HTTPException(status_code=400, detail=msg or f"Provider '{key}' is not ready for Web Link scanning.")
+        res = await mapping_service.queue_provider_weblink_books(key, auto_start_worker=True, force=True)
+        counts = await db.get_mapping_queue_counts()
+        return {**res, "counts": counts, "worker_status": mapping_service.get_worker_status()}
+
+    @router.post("/admin/api/mapping/scan-weblinks")
+    async def scan_weblinks_endpoint(
+        request: Request,
+        body: Optional[ScanWeblinksRequest] = None,
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        req_prov = str(body.provider).strip().lower() if body and body.provider else ""
+        if req_prov:
+            return await _run_weblink_scan_for_provider(req_prov)
+        res = await mapping_service.queue_all_weblink_books(auto_start_worker=True, force=True)
+        counts = await db.get_mapping_queue_counts()
+        return {**res, "counts": counts, "worker_status": mapping_service.get_worker_status()}
+
     @router.post("/admin/api/mapping/scan-koakuma-weblinks")
     async def scan_koakuma_weblinks_endpoint(request: Request) -> Dict[str, Any]:
         await require_admin_session(request)
-        if not str(settings.koakuma_api_key or "").strip():
-            raise HTTPException(status_code=400, detail="KOAKUMA_API_KEY is not configured in Settings.")
-        res = await mapping_service.queue_koakuma_weblink_books(auto_start_worker=True, force=True)
-        counts = await db.get_mapping_queue_counts()
-        return {**res, "counts": counts, "worker_status": mapping_service.get_worker_status()}
+        return await _run_weblink_scan_for_provider("koakuma")
 
     @router.post("/admin/api/mapping/scan-nhentai-weblinks")
     async def scan_nhentai_weblinks_endpoint(request: Request) -> Dict[str, Any]:
         await require_admin_session(request)
-        res = await mapping_service.queue_nhentai_weblink_books(auto_start_worker=True, force=True)
-        counts = await db.get_mapping_queue_counts()
-        return {**res, "counts": counts, "worker_status": mapping_service.get_worker_status()}
+        return await _run_weblink_scan_for_provider("nhentai")
 
     @router.delete("/admin/api/mapping/queue/{queue_id}")
     async def delete_mapping_item(queue_id: int, request: Request) -> Dict[str, Any]:

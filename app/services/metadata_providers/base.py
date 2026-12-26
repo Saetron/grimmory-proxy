@@ -18,6 +18,41 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _TAG_STRIP_RE = re.compile(r"<[^>]+>")
 _BR_TAG_RE = re.compile(r"(?i)<\s*(?:br\s*/?|/p\s*|p\s*)>")
 _PURE_ISBN_RE = re.compile(r"^[0-9]{9}[0-9Xx]$|^(?:978|979)[0-9]{10}$")
+_WEBLINK_SPLIT_RE = re.compile(r"[\s,;]+")
+
+
+def extract_weblink_tokens_from_book_raw(raw: Any) -> List[str]:
+    """
+    Extracts cleaned URL/identifier tokens from a Grimmory book's ComicInfo.xml
+    Web Link (`metadata.comicMetadata.webLink`) or related web/external URL fields.
+    """
+    if not isinstance(raw, dict):
+        return []
+    meta = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else raw
+    if not isinstance(meta, dict):
+        return []
+    comic_meta = meta.get("comicMetadata") if isinstance(meta.get("comicMetadata"), dict) else {}
+    comic_info = meta.get("comicInfo") if isinstance(meta.get("comicInfo"), dict) else {}
+
+    candidates = (
+        comic_meta.get("webLink"),
+        comic_info.get("web"),
+        meta.get("webLink"),
+        meta.get("web"),
+        meta.get("externalUrl"),
+    )
+    tokens: List[str] = []
+    for raw_val in candidates:
+        if not raw_val:
+            continue
+        text = str(raw_val).strip()
+        if not text:
+            continue
+        for tok in _WEBLINK_SPLIT_RE.split(text):
+            cleaned = tok.strip("<>[]()'\"")
+            if cleaned:
+                tokens.append(cleaned)
+    return tokens
 
 
 def clean_isbn(raw: Any) -> str:
@@ -205,6 +240,11 @@ class BaseMetadataProvider(ABC):
     default_enabled: bool = False
     manual_search_order: int = 100
     supports_series_volume_mapping: bool = False
+    supports_weblink_autolink: bool = False
+    weblink_host_patterns: Tuple[str, ...] = ()
+    weblink_default_enabled: bool = True
+    weblink_label_hint: str = ""
+    weblink_legacy_setting: str = ""
 
     def _get_rate_lock(self) -> asyncio.Lock:
         try:
@@ -242,6 +282,31 @@ class BaseMetadataProvider(ABC):
             return info[0] == "series"
         return "/series/" in str(url).lower()
 
+    def get_weblink_host_patterns(self) -> List[str]:
+        """Returns SQL LIKE host/substring patterns used to pre-filter ComicInfo Web Link candidates."""
+        return [str(p).strip() for p in (self.weblink_host_patterns or ()) if str(p).strip()]
+
+    def check_weblink_ready(self) -> Tuple[bool, str, str]:
+        """Returns `(is_ready, reason_code, human_message)` for Web Link auto-linking."""
+        return (True, "", "")
+
+    def normalize_weblink_url(self, url: str) -> Optional[str]:
+        """Normalizes a candidate Web Link token into a canonical provider URL, or None if unmatched."""
+        raw = str(url or "").strip()
+        return raw if raw and self.supports_url(raw) else None
+
+    def extract_weblink_external_id(self, url: str) -> Optional[str]:
+        """Extracts the provider's external ID from a normalized Web Link URL, if applicable."""
+        return None
+
+    def extract_weblink_url_from_book_raw(self, raw: Any) -> Optional[str]:
+        """Extracts and normalizes the first matching provider URL from a book's raw metadata."""
+        for cleaned in extract_weblink_tokens_from_book_raw(raw):
+            norm = self.normalize_weblink_url(cleaned)
+            if norm:
+                return norm
+        return None
+
     @classmethod
     def descriptor(cls) -> Dict[str, Any]:
         """Serializable metadata describing this provider's UI label and capabilities."""
@@ -254,6 +319,9 @@ class BaseMetadataProvider(ABC):
             "default_enabled": bool(cls.default_enabled),
             "manual_search_order": int(cls.manual_search_order),
             "supports_series_volume_mapping": bool(cls.supports_series_volume_mapping),
+            "supports_weblink_autolink": bool(cls.supports_weblink_autolink),
+            "weblink_default_enabled": bool(cls.weblink_default_enabled),
+            "weblink_label_hint": str(cls.weblink_label_hint or ""),
         }
 
     @abstractmethod

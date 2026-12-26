@@ -2287,3 +2287,405 @@ async def test_nhentai_weblink_auto_link_and_api_endpoint(tmp_path, monkeypatch)
             assert json.loads(cfg_path.read_text())["mapping_auto_link_nhentai_weblink"] is False
 
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_generic_weblink_autolink_capability_and_scan_endpoint(tmp_path, monkeypatch):
+    import re
+    from app.services.metadata_providers.base import BaseMetadataProvider, MetadataCandidate
+    from app.services.metadata_providers.registry import (
+        get_weblink_autolink_provider_names,
+        register_provider,
+        unregister_provider,
+    )
+
+    class _DummyWeblinkProvider(BaseMetadataProvider):
+        name = "dummywl"
+        label = "Dummy WL"
+        url_prefixes = ("dummywl:",)
+        domain_hint = "dummywl.example"
+        supports_weblink_autolink = True
+        weblink_host_patterns = ("dummywl.example",)
+        weblink_default_enabled = True
+        weblink_legacy_setting = ""
+
+        def supports_url(self, url: str) -> bool:
+            return "dummywl.example/item/" in str(url)
+
+        def normalize_weblink_url(self, url: str):
+            m = re.search(r"dummywl\.example/item/(\d+)", str(url))
+            return f"https://dummywl.example/item/{m.group(1)}" if m else None
+
+        def extract_weblink_external_id(self, url: str):
+            m = re.search(r"/item/(\d+)", str(url))
+            return m.group(1) if m else None
+
+        async def search(self, query, target_type="series", volume_number=None, limit=5):
+            return []
+
+        async def fetch_by_url(self, url, target_type="series", volume_number=None):
+            eid = self.extract_weblink_external_id(url) or "0"
+            return MetadataCandidate(
+                provider=self.name,
+                external_id=eid,
+                url=url,
+                title=f"Dummy {eid}",
+                confidence=1.0,
+                match_type="book",
+            )
+
+    register_provider(_DummyWeblinkProvider)
+    try:
+        assert "dummywl" in get_weblink_autolink_provider_names()
+        wl_map = settings.get_weblink_autolink_map()
+        assert wl_map["koakuma"] is bool(settings.mapping_auto_link_koakuma_weblink)
+        assert wl_map["nhentai"] is bool(settings.mapping_auto_link_nhentai_weblink)
+        assert wl_map["dummywl"] is True
+
+        db = Database(str(tmp_path / "generic_wl.db"))
+        await db.connect()
+        await db.upsert_libraries([{"id": 1, "name": "Doujin", "paths": []}])
+        await db.upsert_series_batch([
+            {"id": "1-gwl", "library_id": 1, "name": "Generic WL Series", "slug": "gwl", "books_count": 3},
+        ])
+        await db.upsert_books_batch([
+            {
+                "id": 9101,
+                "series_id": "1-gwl",
+                "library_id": 1,
+                "name": "Book Koakuma",
+                "number": 1.0,
+                "book_type": "CBZ",
+                "raw_json": json.dumps({"metadata": {"comicMetadata": {"webLink": "https://koakuma.moe/g/11111"}}}),
+            },
+            {
+                "id": 9102,
+                "series_id": "1-gwl",
+                "library_id": 1,
+                "name": "Book nhentai",
+                "number": 2.0,
+                "book_type": "CBZ",
+                "raw_json": json.dumps({"metadata": {"comicMetadata": {"webLink": "https://nhentai.net/g/708907/"}}}),
+            },
+            {
+                "id": 9103,
+                "series_id": "1-gwl",
+                "library_id": 1,
+                "name": "Book Dummy",
+                "number": 3.0,
+                "book_type": "CBZ",
+                "raw_json": json.dumps({"metadata": {"comicMetadata": {"webLink": "dummywl.example/item/42"}}}),
+            },
+        ])
+
+        cfg_path = tmp_path / "cfg_gwl.json"
+        monkeypatch.setattr(settings, "config_path", str(cfg_path))
+        monkeypatch.setattr(settings, "koakuma_api_key", "")
+        monkeypatch.setattr(settings, "mapping_auto_link_koakuma_weblink", True)
+        monkeypatch.setattr(settings, "mapping_auto_link_nhentai_weblink", True)
+        monkeypatch.setattr(settings, "mapping_auto_link_weblinks", {})
+
+        svc = MetadataMappingService(db, MetadataRuleService(db))
+        app = FastAPI()
+        app.include_router(get_admin_mapping_router(db, svc))
+
+        with (
+            patch("app.routers.admin_mapping.require_admin_session", new=AsyncMock(return_value=_admin_user())),
+            patch.object(svc, "start_worker", return_value={"status": "started"}),
+        ):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                # Unified scan without Koakuma API key skips koakuma gracefully and queues nhentai + dummywl
+                r_all = await client.post("/admin/api/mapping/scan-weblinks")
+                assert r_all.status_code == 200
+                body = r_all.json()
+                assert body["by_provider"]["koakuma"]["skipped_reason"] == "no_api_key"
+                assert body["by_provider"]["nhentai"]["queued"] == 1
+                assert body["by_provider"]["dummywl"]["queued"] == 1
+                assert body["queued"] == 2
+
+                # Specific scan for unready koakuma returns 400
+                r_koa_400 = await client.post("/admin/api/mapping/scan-weblinks", json={"provider": "koakuma"})
+                assert r_koa_400.status_code == 400
+
+                # Specific scan for unsupported provider returns 400
+                r_bad_400 = await client.post("/admin/api/mapping/scan-weblinks", json={"provider": "mangabaka"})
+                assert r_bad_400.status_code == 400
+
+                # With Koakuma key set, specific scan succeeds
+                monkeypatch.setattr(settings, "koakuma_api_key", "key-ok")
+                r_koa_200 = await client.post("/admin/api/mapping/scan-weblinks", json={"provider": "koakuma"})
+                assert r_koa_200.status_code == 200
+                assert r_koa_200.json()["queued"] == 1
+
+                # Generic preferences map updates both dynamic providers and legacy booleans
+                r_pref = await client.post(
+                    "/admin/api/mapping/preferences",
+                    json={
+                        "mapping_auto_link_weblinks": {
+                            "koakuma": False,
+                            "nhentai": True,
+                            "dummywl": False,
+                        }
+                    },
+                )
+                assert r_pref.status_code == 200
+                prefs = r_pref.json()["mapping_preferences"]
+                assert prefs["mapping_auto_link_weblinks"]["koakuma"] is False
+                assert prefs["mapping_auto_link_weblinks"]["nhentai"] is True
+                assert prefs["mapping_auto_link_weblinks"]["dummywl"] is False
+                assert prefs["mapping_auto_link_koakuma_weblink"] is False
+                assert prefs["mapping_auto_link_nhentai_weblink"] is True
+                saved_cfg = json.loads(cfg_path.read_text())
+                assert saved_cfg["mapping_auto_link_weblinks"]["dummywl"] is False
+                assert saved_cfg["mapping_auto_link_koakuma_weblink"] is False
+
+        await db.close()
+    finally:
+        unregister_provider("dummywl")
+
+
+@pytest.mark.asyncio
+async def test_mapping_provider_stats_uses_book_pk_index_and_counts_all_providers(tmp_path):
+    db = Database(str(tmp_path / "provider_stats_pk.db"))
+    await db.connect()
+    await db.upsert_libraries([{"id": 1, "name": "Library", "paths": []}])
+    await db.upsert_series_batch([
+        {"id": "1-s1", "library_id": 1, "name": "Series One", "slug": "s1", "books_count": 3},
+        {"id": "1-s2", "library_id": 1, "name": "Series Two", "slug": "s2", "books_count": 1},
+    ])
+    await db.upsert_books_batch([
+        {"id": 101, "series_id": "1-s1", "library_id": 1, "name": "Book 101", "number": 1.0, "book_type": "CBZ"},
+        {"id": 102, "series_id": "1-s1", "library_id": 1, "name": "Book 102", "number": 2.0, "book_type": "CBZ"},
+        {"id": 103, "series_id": "1-s1", "library_id": 1, "name": "Book 103", "number": 3.0, "book_type": "EPUB"},
+        {"id": 12, "series_id": "1-s2", "library_id": 1, "name": "Book 12", "number": 1.0, "book_type": "CBZ"},
+    ])
+
+    await db.upsert_target_provider_link("book", "101", "koakuma", "https://koakuma.moe/g/1", library_id=1)
+    await db.upsert_target_provider_link("book", "102", "nhentai", "https://nhentai.net/g/708907/", library_id=1)
+    # Guard against prefix-numeric non-canonical target_id matching book id 12
+    await db.upsert_target_provider_link("book", "12abc", "nhentai", "https://nhentai.net/g/999/", library_id=1)
+    await db.upsert_target_provider_link("series", "1-s1", "mangabaka", "https://mangabaka.org/1", library_id=1)
+    await db.upsert_book_provider_mappings([
+        (103, "jncnina", "https://jnc-nina.eu/de/read/b1")
+    ])
+
+    stats = await db.get_mapping_provider_stats()
+    by_prov = {r["provider"]: r for r in stats["providers"]}
+    assert by_prov["koakuma"]["books"] == 1
+    assert by_prov["nhentai"]["books"] == 1  # "12abc" must NOT match book 12
+    assert by_prov["jncnina"]["books"] == 1
+    assert by_prov["mangabaka"]["series"] == 1
+    assert by_prov["mangabaka"]["books"] == 3
+
+    async with db.get_db() as conn:
+        plan_rows = await (
+            await conn.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT provider, COUNT(DISTINCT book_id) FROM (
+                    SELECT LOWER(TRIM(tpl.provider)) AS provider, b.id AS book_id
+                    FROM target_provider_links tpl
+                    JOIN books b ON b.id = CAST(tpl.target_id AS INTEGER) AND CAST(b.id AS TEXT) = TRIM(tpl.target_id) AND b.deleted = 0
+                    WHERE tpl.target_type = 'book' AND tpl.provider IS NOT NULL AND TRIM(tpl.provider) != ''
+                    UNION ALL
+                    SELECT LOWER(TRIM(q.selected_provider)) AS provider, b.id AS book_id
+                    FROM metadata_mapping_queue q
+                    JOIN books b ON b.id = CAST(q.target_id AS INTEGER) AND CAST(b.id AS TEXT) = TRIM(q.target_id) AND b.deleted = 0
+                    WHERE q.target_type = 'book' AND q.status = 'applied'
+                      AND q.selected_provider IS NOT NULL AND TRIM(q.selected_provider) != ''
+                )
+                GROUP BY provider
+                """
+            )
+        ).fetchall()
+        details = [str(r[3]) for r in plan_rows]
+        assert sum("SEARCH b USING" in d and "rowid=?" in d for d in details) == 2
+        assert not any("SCAN b" in d for d in details)
+
+    await db.close()
+
+
+def test_amazon_provider_registry_url_parsing_and_dates(monkeypatch):
+    from app.services.metadata_providers.amazon import (
+        AmazonProvider,
+        _parse_localized_date,
+        normalize_amazon_domain,
+    )
+    from app.services.metadata_providers.registry import get_default_provider_names, get_provider_names
+
+    assert "amazon" in get_provider_names()
+    assert "amazon" not in get_default_provider_names()
+
+    monkeypatch.setattr(settings, "amazon_domain", "amazon.de")
+    prov = AmazonProvider()
+
+    assert prov.extract_domain_and_asin("https://www.amazon.de/dp/3987452773") == ("amazon.de", "3987452773")
+    assert prov.extract_domain_and_asin("https://amazon.com/Spice-Wolf/dp/0759531048/ref=sr_1_1") == ("amazon.com", "0759531048")
+    assert prov.extract_domain_and_asin("https://www.amazon.co.jp/gp/product/B09ABC1234") == ("amazon.co.jp", "B09ABC1234")
+    assert prov.extract_domain_and_asin("amazon.de/dp/b0hx8vyw19") == ("amazon.de", "B0HX8VYW19")
+    assert prov.extract_domain_and_asin("amazon:B0HX8VYW19") == ("amazon.de", "B0HX8VYW19")
+    assert prov.extract_domain_and_asin("amazon.com:0759531048") == ("amazon.com", "0759531048")
+    assert prov.extract_domain_and_asin("https://www.thalia.de/shop/home/artikeldetails/A1079026471") is None
+    assert prov.extract_domain_and_asin("https://www.amazon.de/s?k=makeine") is None
+
+    assert normalize_amazon_domain("https://www.amazon.de/") == "amazon.de"
+    assert normalize_amazon_domain("invalid.example") == "amazon.com"
+
+    assert _parse_localized_date("15. Dezember 2026") == "2026-12-15"
+    assert _parse_localized_date("3. März 2025") == "2025-03-03"
+    assert _parse_localized_date("1. Okt. 2024") == "2024-10-01"
+    assert _parse_localized_date("December 15, 2009") == "2009-12-15"
+    assert _parse_localized_date("15 décembre 2026") == "2026-12-15"
+    assert _parse_localized_date("2026年12月15日") == "2026-12-15"
+    assert _parse_localized_date("2026-08-05") == "2026-08-05"
+
+
+@pytest.mark.asyncio
+async def test_amazon_provider_fetch_search_and_bot_detection(monkeypatch):
+    import httpx
+    from app.services.metadata_providers.amazon import AmazonProvider
+
+    de_print_html = """
+    <html><body>
+      <span id="productTitle">Makeine: Too Many Loosing Heroines! (Light Novel), Doppelband 01</span>
+      <div id="bylineInfo">
+        <span class="author notFaded"><a class="a-link-normal" href="/s">Dokico</a><span class="contribution"><span class="a-color-secondary">(Herausgeber)</span></span></span>
+        <span class="author notFaded"><a class="a-link-normal" href="/s">Takibi Amamori</a><span class="contribution"><span class="a-color-secondary">(Autor)</span></span></span>
+        <span class="author notFaded"><a class="a-link-normal" href="/s">IMIGIMURU</a><span class="contribution"><span class="a-color-secondary">(Illustrator)</span></span></span>
+        <span class="author"><a class="a-link-normal" href="/s">Andre Podzierski</a><span class="contribution"><span class="a-color-secondary">(Übersetzer)</span></span></span>
+      </div>
+      <div id="rpi-attribute-book_details-series"><div class="rpi-attribute-value"><a href="/dp/B0FYHHB6KT">Makeine: Too Many Loosing Heroines!</a></div></div>
+      <div id="rpi-attribute-book_details-publisher"><div class="rpi-attribute-value">Dokico</div></div>
+      <div id="rpi-attribute-book_details-publication_date"><div class="rpi-attribute-value">15. Dezember 2026</div></div>
+      <div id="rpi-attribute-language"><div class="rpi-attribute-value">Deutsch</div></div>
+      <div id="rpi-attribute-book_details-fiona_pages"><div class="rpi-attribute-value">452 Seiten</div></div>
+      <div id="rpi-attribute-book_details-isbn10"><div class="rpi-attribute-value">3987452773</div></div>
+      <div id="rpi-attribute-book_details-isbn13"><div class="rpi-attribute-value">978-3987452772</div></div>
+      <div id="wayfinding-breadcrumbs_feature_div"><ul><li><a href="#">Bücher</a></li><li><a href="#">Literatur &amp; Fiktion</a></li><li><a href="#">Light Novels</a></li></ul></div>
+      <div id="bookDescription_feature_div"><div><p>Anna Yanami wird abserviert.</p></div></div>
+    </body></html>
+    """
+
+    de_kindle_html = """
+    <html><body>
+      <span id="productTitle">Makeine: Too Many Loosing Heroines! (Light Novel), Band 02</span>
+      <div id="bylineInfo">
+        <span class="author notFaded"><a class="a-link-normal" href="/s">Takibi Amamori</a><span class="contribution"><span class="a-color-secondary">(Autor)</span></span></span>
+      </div>
+      <div id="detailBullets_feature_div"><ul>
+        <li>ASIN : B0HX8VYW19</li>
+        <li>Herausgeber : Dokico</li>
+        <li>Erscheinungstermin : 22. Dezember 2026</li>
+        <li>Sprache : Deutsch</li>
+        <li>Seitenzahl der Print-Ausgabe : 314 Seiten</li>
+        <li>ISBN-13 : 978-3987452802</li>
+        <li>Lesealter : 14 Jahre und älter</li>
+        <li>Buch 2 von 2 : Makeine: Too Many Loosing Heroines! (Light Novel)</li>
+      </ul></div>
+    </body></html>
+    """
+
+    us_print_html = """
+    <html><body>
+      <span id="productTitle">Spice and Wolf, Vol. 1 - light novel</span>
+      <div id="bylineInfo">
+        <span class="author notFaded"><a class="a-link-normal" href="/s">Isuna Hasekura</a><span class="contribution"><span class="a-color-secondary">(Author)</span></span></span>
+        <span class="author notFaded"><a class="a-link-normal" href="/s">Ju Ayakura</a><span class="contribution"><span class="a-color-secondary">(Illustrator)</span></span></span>
+      </div>
+      <div id="rpi-attribute-book_details-publisher"><div class="rpi-attribute-value">Yen Press</div></div>
+      <div id="rpi-attribute-book_details-publication_date"><div class="rpi-attribute-value">December 15, 2009</div></div>
+      <div id="rpi-attribute-language"><div class="rpi-attribute-value">English</div></div>
+      <div id="rpi-attribute-book_details-customer_recommended_age"><div class="rpi-attribute-value">15 years and up</div></div>
+      <div id="rpi-attribute-book_details-isbn13"><div class="rpi-attribute-value">978-0759531048</div></div>
+      <ul class="zg_hrsr"><li><a href="#">Historical Fantasy (Books)</a></li></ul>
+    </body></html>
+    """
+
+    de_series_html = """
+    <html><head><title>Makeine: Too Many Loosing Heroines! (Serie mit 1 Büchern) Kindle-Ausgabe</title></head><body>
+      <div id="series-childAsin-item_1"><a id="itemBookTitle_1" href="/gp/product/3987452773">Makeine: Too Many Loosing Heroines! (Light Novel), Doppelband 01</a></div>
+    </body></html>
+    """
+
+    de_search_html = """
+    <html><body>
+      <div data-component-type="s-search-result" data-asin="3987452773">
+        <h2><a href="/dp/3987452773"><span>Makeine: Too Many Loosing Heroines! (Light Novel), Doppelband 01</span></a></h2>
+      </div>
+    </body></html>
+    """
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/dp/3987452773":
+            return httpx.Response(200, text=de_print_html)
+        if request.url.path == "/dp/B0HX8VYW19":
+            return httpx.Response(200, text=de_kindle_html)
+        if request.url.path == "/dp/0759531048":
+            return httpx.Response(200, text=us_print_html)
+        if request.url.path == "/dp/B0FYHHB6KT":
+            return httpx.Response(200, text=de_series_html)
+        if request.url.path == "/dp/0000000404":
+            return httpx.Response(404, text="Not found")
+        if request.url.path == "/dp/0000000503":
+            return httpx.Response(503, text="<html>Robot Check validateCaptcha</html>")
+        if request.url.path == "/s":
+            return httpx.Response(200, text=de_search_html)
+        return httpx.Response(404, text="Missing")
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    monkeypatch.setattr(settings, "amazon_domain", "amazon.de")
+    prov = AmazonProvider(http_client=mock_client, min_request_interval=0.0)
+
+    # DE Print
+    c_de = await prov.fetch_by_url("https://www.amazon.de/dp/3987452773")
+    assert c_de is not None
+    assert c_de.external_id == "amazon.de:3987452773"
+    assert c_de.authors == ["Takibi Amamori", "IMIGIMURU"]
+    assert c_de.publisher == "Dokico"
+    assert c_de.language == "de"
+    assert c_de.published_date == "2026-12-15"
+    assert c_de.isbn == "9783987452772"
+    assert c_de.genres == ["Light Novels"]
+    assert c_de.series_name == "Makeine: Too Many Loosing Heroines!"
+    assert "Anna Yanami" in c_de.description
+    assert c_de.extra["pages"] == 452
+
+    # DE Kindle (detailBullets fallback)
+    c_kd = await prov.fetch_by_url("https://www.amazon.de/dp/B0HX8VYW19")
+    assert c_kd is not None
+    assert c_kd.publisher == "Dokico"
+    assert c_kd.language == "de"
+    assert c_kd.published_date == "2026-12-22"
+    assert c_kd.isbn == "9783987452802"
+    assert c_kd.age_rating == 14
+    assert c_kd.extra["pages"] == 314
+
+    # US Print
+    c_us = await prov.fetch_by_url("https://www.amazon.com/dp/0759531048")
+    assert c_us is not None
+    assert c_us.authors == ["Isuna Hasekura", "Ju Ayakura"]
+    assert c_us.publisher == "Yen Press"
+    assert c_us.language == "en"
+    assert c_us.published_date == "2009-12-15"
+    assert c_us.age_rating == 15
+    assert c_us.genres == ["Historical Fantasy"]
+
+    # DE Series page
+    c_ser = await prov.fetch_by_url("https://www.amazon.de/dp/B0FYHHB6KT")
+    assert c_ser is not None
+    assert c_ser.match_type == "series"
+    assert c_ser.title == "Makeine: Too Many Loosing Heroines!"
+    assert c_ser.extra["is_series_page"] is True
+    assert c_ser.extra["child_count"] == 1
+
+    # Search
+    res = await prov.search("Makeine Too Many Loosing Heroines")
+    assert len(res) == 1
+    assert res[0].external_id == "amazon.de:3987452773"
+
+    # 404 -> None, CAPTCHA -> RuntimeError
+    assert await prov.fetch_by_url("amazon.de:0000000404") is None
+    with pytest.raises(RuntimeError, match="anti-bot/CAPTCHA"):
+        await prov.fetch_by_url("amazon.de:0000000503")
+
+    await mock_client.aclose()

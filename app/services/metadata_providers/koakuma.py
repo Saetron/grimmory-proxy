@@ -90,6 +90,11 @@ class KoakumaProvider(BaseMetadataProvider):
     default_enabled = False
     manual_search_order = 80
     supports_series_volume_mapping = False
+    supports_weblink_autolink = True
+    weblink_host_patterns = ("koakuma",)
+    weblink_default_enabled = True
+    weblink_label_hint = "(requires API key)"
+    weblink_legacy_setting = "mapping_auto_link_koakuma_weblink"
 
     def __init__(
         self,
@@ -189,6 +194,24 @@ class KoakumaProvider(BaseMetadataProvider):
 
     def supports_url(self, url: str) -> bool:
         return self.extract_gallery_id_from_url(url) is not None
+
+    def get_weblink_host_patterns(self) -> List[str]:
+        patterns = ["koakuma"]
+        base_host = (urlparse(self._resolve_base_url()).hostname or "").strip().lower()
+        if base_host and "koakuma" not in base_host:
+            patterns.append(base_host)
+        return patterns
+
+    def check_weblink_ready(self) -> tuple[bool, str, str]:
+        if not self._resolve_api_key():
+            return (False, "no_api_key", "KOAKUMA_API_KEY is not configured in Settings.")
+        return (True, "", "")
+
+    def normalize_weblink_url(self, url: str) -> Optional[str]:
+        return self.normalize_gallery_url(url)
+
+    def extract_weblink_external_id(self, url: str) -> Optional[str]:
+        return self.extract_gallery_id_from_url(url)
 
     @staticmethod
     def _sanitize_search_query(query: str) -> str:
@@ -534,32 +557,4 @@ def extract_koakuma_url_from_book_raw(raw: Any, provider: KoakumaProvider) -> Op
     Extracts and normalizes a Koakuma gallery URL from a Grimmory book's ComicInfo.xml
     Web Link (`metadata.comicMetadata.webLink`) or related web/external URL fields.
     """
-    if not isinstance(raw, dict):
-        return None
-    meta = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else raw
-    if not isinstance(meta, dict):
-        return None
-    comic_meta = meta.get("comicMetadata") if isinstance(meta.get("comicMetadata"), dict) else {}
-    comic_info = meta.get("comicInfo") if isinstance(meta.get("comicInfo"), dict) else {}
-
-    candidates = [
-        comic_meta.get("webLink"),
-        comic_info.get("web"),
-        meta.get("webLink"),
-        meta.get("web"),
-        meta.get("externalUrl"),
-    ]
-    for raw_val in candidates:
-        if not raw_val:
-            continue
-        text = str(raw_val).strip()
-        if not text:
-            continue
-        for tok in re.split(r"[\s,;]+", text):
-            cleaned = tok.strip("<>[]()'\"")
-            if not cleaned:
-                continue
-            norm = provider.normalize_gallery_url(cleaned)
-            if norm:
-                return norm
-    return None
+    return provider.extract_weblink_url_from_book_raw(raw)

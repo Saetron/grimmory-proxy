@@ -426,9 +426,9 @@ def get_admin_router(
         try:
             stats = await asyncio.wait_for(db.get_detailed_stats(), timeout=8.0)
             try:
-                stats["mapping_providers"] = await asyncio.wait_for(db.get_mapping_provider_stats(), timeout=5.0)
+                stats["mapping_providers"] = await asyncio.wait_for(db.get_mapping_provider_stats(), timeout=10.0)
             except Exception as map_exc:
-                logger.warning(f"Error fetching mapping provider stats: {map_exc}")
+                logger.warning(f"Error fetching mapping provider stats: {map_exc!r}")
                 stats["mapping_providers"] = {"providers": [], "total_series": 0, "total_books": 0}
         except Exception as e:
             logger.warning(f"Error fetching detailed stats for stats page: {e}")
@@ -524,8 +524,9 @@ def get_admin_router(
         await require_admin_session(request)
         detailed_stats = await asyncio.wait_for(db.get_detailed_stats(), timeout=8.0)
         try:
-            detailed_stats["mapping_providers"] = await asyncio.wait_for(db.get_mapping_provider_stats(), timeout=5.0)
-        except Exception:
+            detailed_stats["mapping_providers"] = await asyncio.wait_for(db.get_mapping_provider_stats(), timeout=10.0)
+        except Exception as map_exc:
+            logger.warning(f"Error fetching mapping provider stats for stats API: {map_exc!r}")
             detailed_stats["mapping_providers"] = {"providers": [], "total_series": 0, "total_books": 0}
         try:
             thumb_count, thumb_bytes = await asyncio.wait_for(

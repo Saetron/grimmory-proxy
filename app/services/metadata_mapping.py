@@ -36,6 +36,7 @@ from app.services.mapper import (
     pick_higher_content_rating,
 )
 from app.services.metadata_providers import (
+    AmazonProvider,
     BaseMetadataProvider,
     BookWalkerDumpManager,
     BookWalkerProvider,
@@ -57,9 +58,8 @@ from app.services.metadata_providers import (
     get_provider_labels,
     get_provider_names,
     get_provider_url_prefixes,
+    get_weblink_autolink_provider_names,
 )
-from app.services.metadata_providers.koakuma import extract_koakuma_url_from_book_raw
-from app.services.metadata_providers.nhentai import extract_nhentai_url_from_book_raw
 from app.services.metadata_rules import (
     MetadataRuleService,
     VALID_TAXONOMY_FIELDS,
@@ -1028,6 +1028,7 @@ class MetadataMappingService:
         self.mangapassion_provider: MangaPassionProvider = self.providers["mangapassion"]  # type: ignore[assignment]
         self.openlibrary_provider: OpenLibraryProvider = self.providers["openlibrary"]  # type: ignore[assignment]
         self.googlebooks_provider: GoogleBooksProvider = self.providers["googlebooks"]  # type: ignore[assignment]
+        self.amazon_provider: AmazonProvider = self.providers["amazon"]  # type: ignore[assignment]
         self._worker_task: Optional[asyncio.Task] = None
         self._stop_requested = False
         self._apply_queue: List[Dict[str, Any]] = []
@@ -1479,6 +1480,7 @@ class MetadataMappingService:
     def get_mapping_preferences() -> Dict[str, Any]:
         return {
             "mapping_auto_apply_manual_url": bool(settings.mapping_auto_apply_manual_url),
+            "mapping_auto_link_weblinks": settings.get_weblink_autolink_map(),
             "mapping_auto_link_koakuma_weblink": bool(settings.mapping_auto_link_koakuma_weblink),
             "mapping_auto_link_nhentai_weblink": bool(settings.mapping_auto_link_nhentai_weblink),
             "mapping_auto_crossmatch_bookwalker_mangabaka": bool(settings.mapping_auto_crossmatch_bookwalker_mangabaka),
@@ -3899,28 +3901,38 @@ class MetadataMappingService:
             "no_match": no_match,
         }
 
-    async def queue_koakuma_weblink_books(
+    async def queue_provider_weblink_books(
         self,
+        provider: str,
         book_ids: Optional[List[int]] = None,
         auto_start_worker: bool = True,
         force: bool = False,
     ) -> Dict[str, Any]:
         """
-        Scans Grimmory books for Koakuma gallery URLs stored in ComicInfo Web Link
-        (`metadata.comicMetadata.webLink`) and queues unlinked books for Koakuma fetch.
-        Strictly requires `KOAKUMA_API_KEY` to be configured.
+        Scans Grimmory books for provider URLs stored in ComicInfo Web Link
+        (`metadata.comicMetadata.webLink`) and queues unlinked books for fetch.
+        Delegates host discovery, readiness checks, URL normalization, and ID
+        extraction to the provider's `BaseMetadataProvider` Web Link hooks.
         """
-        if not str(settings.koakuma_api_key or "").strip():
+        prov_key = str(provider or "").strip().lower()
+        prov_inst = self.providers.get(prov_key)
+        if prov_inst is None or not bool(getattr(prov_inst, "supports_weblink_autolink", False)):
+            raise ValueError(f"Provider '{provider}' does not support ComicInfo Web Link auto-linking.")
+
+        is_ready, reason_code, _msg = prov_inst.check_weblink_ready()
+        if not is_ready:
             return {
+                "provider": prov_key,
                 "scanned": 0,
                 "matched": 0,
                 "queued": 0,
                 "skipped_existing": 0,
                 "worker_started": False,
-                "skipped_reason": "no_api_key",
+                "skipped_reason": reason_code or "not_ready",
             }
-        if not force and not bool(settings.mapping_auto_link_koakuma_weblink):
+        if not force and not settings.is_weblink_autolink_enabled(prov_key):
             return {
+                "provider": prov_key,
                 "scanned": 0,
                 "matched": 0,
                 "queued": 0,
@@ -3929,15 +3941,9 @@ class MetadataMappingService:
                 "skipped_reason": "disabled",
             }
 
-        from urllib.parse import urlparse
-
-        host_patterns = ["koakuma"]
-        base_host = (urlparse(self.koakuma_provider._resolve_base_url()).hostname or "").strip().lower()
-        if base_host and "koakuma" not in base_host:
-            host_patterns.append(base_host)
-
-        rows = await self.db.get_books_with_koakuma_weblink_candidates(
-            host_patterns, book_ids=book_ids
+        host_patterns = prov_inst.get_weblink_host_patterns()
+        rows = await self.db.get_books_with_provider_weblink_candidates(
+            prov_key, host_patterns, book_ids=book_ids
         )
         matched = 0
         queued = 0
@@ -3945,12 +3951,10 @@ class MetadataMappingService:
 
         for row in rows:
             raw = parse_raw_json(row.get("raw_json"))
-            koakuma_url = extract_koakuma_url_from_book_raw(raw, self.koakuma_provider)
-            if not koakuma_url:
+            weblink_url = prov_inst.extract_weblink_url_from_book_raw(raw)
+            if not weblink_url:
                 continue
-            gid = self.koakuma_provider.extract_gallery_id_from_url(koakuma_url)
-            if not gid:
-                continue
+            ext_id = prov_inst.extract_weblink_external_id(weblink_url) or weblink_url
             matched += 1
 
             bid_str = str(row["id"])
@@ -3960,7 +3964,7 @@ class MetadataMappingService:
                 ex_prov = str(existing_q.get("selected_provider") or "").lower()
                 ex_ext = str(existing_q.get("selected_external_id") or "")
                 if ex_status in ("pending_fetch", "fetching", "pending_review") or (
-                    ex_status == "rejected" and ex_prov == "koakuma" and ex_ext == str(gid)
+                    ex_status == "rejected" and ex_prov == prov_key and ex_ext == str(ext_id)
                 ):
                     skipped_existing += 1
                     continue
@@ -3973,21 +3977,21 @@ class MetadataMappingService:
                     "target_name": str(row.get("name") or f"Book {bid_str}"),
                     "series_name": row.get("series_name"),
                     "volume_number": row.get("number"),
-                    "providers": ["koakuma"],
+                    "providers": [prov_key],
                 }
             )
             await self.db.update_mapping_queue_item(
                 int(q_item["id"]),
                 {
                     "status": "pending_fetch",
-                    "selected_provider": "koakuma",
-                    "selected_external_id": str(gid),
-                    "selected_url": koakuma_url,
+                    "selected_provider": prov_key,
+                    "selected_external_id": str(ext_id),
+                    "selected_url": weblink_url,
                     "confidence": 1.0,
                     "proposed_metadata": {
                         "auto_weblink": True,
-                        "provider": "koakuma",
-                        "url": koakuma_url,
+                        "provider": prov_key,
+                        "url": weblink_url,
                     },
                     "error_message": None,
                 },
@@ -4000,12 +4004,69 @@ class MetadataMappingService:
             worker_started = True
 
         return {
+            "provider": prov_key,
             "scanned": len(rows),
             "matched": matched,
             "queued": queued,
             "skipped_existing": skipped_existing,
             "worker_started": worker_started,
         }
+
+    async def queue_all_weblink_books(
+        self,
+        providers: Optional[List[str]] = None,
+        book_ids: Optional[List[int]] = None,
+        auto_start_worker: bool = True,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Scans books across all registered (or specified) Web Link-capable providers
+        and starts the background mapping worker once if any books were queued.
+        """
+        target_providers = (
+            [str(p or "").strip().lower() for p in providers if str(p or "").strip()]
+            if providers is not None
+            else list(get_weblink_autolink_provider_names())
+        )
+        by_provider: Dict[str, Dict[str, Any]] = {}
+        totals = {
+            "scanned": 0,
+            "matched": 0,
+            "queued": 0,
+            "skipped_existing": 0,
+        }
+        for pname in target_providers:
+            res = await self.queue_provider_weblink_books(
+                pname,
+                book_ids=book_ids,
+                auto_start_worker=False,
+                force=force,
+            )
+            by_provider[pname] = res
+            for k in totals:
+                totals[k] += int(res.get(k) or 0)
+
+        worker_started = False
+        if totals["queued"] > 0 and auto_start_worker:
+            self.start_worker()
+            worker_started = True
+
+        return {
+            **totals,
+            "worker_started": worker_started,
+            "by_provider": by_provider,
+        }
+
+    async def queue_koakuma_weblink_books(
+        self,
+        book_ids: Optional[List[int]] = None,
+        auto_start_worker: bool = True,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """Backwards-compatible wrapper around `queue_provider_weblink_books('koakuma', ...)`."""
+        return await self.queue_provider_weblink_books(
+            "koakuma", book_ids=book_ids, auto_start_worker=auto_start_worker, force=force
+        )
 
     async def queue_nhentai_weblink_books(
         self,
@@ -4013,91 +4074,10 @@ class MetadataMappingService:
         auto_start_worker: bool = True,
         force: bool = False,
     ) -> Dict[str, Any]:
-        """
-        Scans Grimmory books for nhentai gallery URLs stored in ComicInfo Web Link
-        (`metadata.comicMetadata.webLink`) and queues unlinked books for nhentai fetch.
-        Works without an API key (uses nhentai REST API v2).
-        """
-        if not force and not bool(settings.mapping_auto_link_nhentai_weblink):
-            return {
-                "scanned": 0,
-                "matched": 0,
-                "queued": 0,
-                "skipped_existing": 0,
-                "worker_started": False,
-                "skipped_reason": "disabled",
-            }
-
-        rows = await self.db.get_books_with_provider_weblink_candidates(
-            "nhentai", ["nhentai.net"], book_ids=book_ids
+        """Backwards-compatible wrapper around `queue_provider_weblink_books('nhentai', ...)`."""
+        return await self.queue_provider_weblink_books(
+            "nhentai", book_ids=book_ids, auto_start_worker=auto_start_worker, force=force
         )
-        matched = 0
-        queued = 0
-        skipped_existing = 0
-
-        for row in rows:
-            raw = parse_raw_json(row.get("raw_json"))
-            nhentai_url = extract_nhentai_url_from_book_raw(raw, self.nhentai_provider)
-            if not nhentai_url:
-                continue
-            gid = self.nhentai_provider.extract_gallery_id_from_url(nhentai_url)
-            if not gid:
-                continue
-            matched += 1
-
-            bid_str = str(row["id"])
-            existing_q = await self.db.get_mapping_queue_item_by_target("book", bid_str)
-            if existing_q:
-                ex_status = str(existing_q.get("status") or "")
-                ex_prov = str(existing_q.get("selected_provider") or "").lower()
-                ex_ext = str(existing_q.get("selected_external_id") or "")
-                if ex_status in ("pending_fetch", "fetching", "pending_review") or (
-                    ex_status == "rejected" and ex_prov == "nhentai" and ex_ext == str(gid)
-                ):
-                    skipped_existing += 1
-                    continue
-
-            q_item = await self.db.upsert_manual_mapping_item(
-                {
-                    "target_type": "book",
-                    "target_id": bid_str,
-                    "library_id": int(row.get("library_id") or 1),
-                    "target_name": str(row.get("name") or f"Book {bid_str}"),
-                    "series_name": row.get("series_name"),
-                    "volume_number": row.get("number"),
-                    "providers": ["nhentai"],
-                }
-            )
-            await self.db.update_mapping_queue_item(
-                int(q_item["id"]),
-                {
-                    "status": "pending_fetch",
-                    "selected_provider": "nhentai",
-                    "selected_external_id": str(gid),
-                    "selected_url": nhentai_url,
-                    "confidence": 1.0,
-                    "proposed_metadata": {
-                        "auto_weblink": True,
-                        "provider": "nhentai",
-                        "url": nhentai_url,
-                    },
-                    "error_message": None,
-                },
-            )
-            queued += 1
-
-        worker_started = False
-        if queued > 0 and auto_start_worker:
-            self.start_worker()
-            worker_started = True
-
-        return {
-            "scanned": len(rows),
-            "matched": matched,
-            "queued": queued,
-            "skipped_existing": skipped_existing,
-            "worker_started": worker_started,
-        }
 
     async def reapply_queue(
         self,

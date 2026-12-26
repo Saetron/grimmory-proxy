@@ -1571,13 +1571,16 @@
       Object.entries(state.fieldProviderPriority || {}).forEach(([field, list]) => {
         if (Array.isArray(list) && list.length) fieldProviderPriority[field] = list.slice();
       });
+      const weblinkPrefs = {};
+      document.querySelectorAll(".pref-auto-link-weblink-cb").forEach((cb) => {
+        if (cb.dataset.provider) weblinkPrefs[cb.dataset.provider] = Boolean(cb.checked);
+      });
       try {
         const res = await apiJson("/admin/api/mapping/preferences", {
           method: "POST",
           body: {
             mapping_auto_apply_manual_url: Boolean(document.getElementById("pref-auto-apply")?.checked),
-            mapping_auto_link_koakuma_weblink: Boolean(document.getElementById("pref-auto-link-koakuma-weblink")?.checked),
-            mapping_auto_link_nhentai_weblink: Boolean(document.getElementById("pref-auto-link-nhentai-weblink")?.checked),
+            mapping_auto_link_weblinks: weblinkPrefs,
             mapping_auto_crossmatch_bookwalker_mangabaka: Boolean(document.getElementById("pref-auto-crossmatch-bw-mb")?.checked),
             mapping_auto_apply_bookwalker_mangabaka_url: Boolean(document.getElementById("pref-auto-apply-bw-mb")?.checked),
             mapping_writeback_enabled: Boolean(document.getElementById("pref-writeback")?.checked),
@@ -1596,10 +1599,13 @@
         });
         const manualAuto = document.getElementById("manual-auto-apply");
         if (manualAuto) manualAuto.checked = Boolean(state.preferences.mapping_auto_apply_manual_url);
-        const koaWeblink = document.getElementById("pref-auto-link-koakuma-weblink");
-        if (koaWeblink) koaWeblink.checked = Boolean(state.preferences.mapping_auto_link_koakuma_weblink);
-        const nhWeblink = document.getElementById("pref-auto-link-nhentai-weblink");
-        if (nhWeblink) nhWeblink.checked = Boolean(state.preferences.mapping_auto_link_nhentai_weblink);
+        const savedWeblinks = state.preferences.mapping_auto_link_weblinks || {};
+        document.querySelectorAll(".pref-auto-link-weblink-cb").forEach((cb) => {
+          const prov = cb.dataset.provider;
+          if (prov && Object.prototype.hasOwnProperty.call(savedWeblinks, prov)) {
+            cb.checked = Boolean(savedWeblinks[prov]);
+          }
+        });
         const bwMbCross = document.getElementById("pref-auto-crossmatch-bw-mb");
         if (bwMbCross) bwMbCross.checked = Boolean(state.preferences.mapping_auto_crossmatch_bookwalker_mangabaka);
         const bwMbAuto = document.getElementById("pref-auto-apply-bw-mb");
@@ -1642,56 +1648,39 @@
       }
     });
 
-    document.getElementById("btn-scan-koakuma-weblinks")?.addEventListener("click", async () => {
-      const btn = document.getElementById("btn-scan-koakuma-weblinks");
+    document.getElementById("btn-scan-weblinks")?.addEventListener("click", async () => {
+      const btn = document.getElementById("btn-scan-weblinks");
       const orig = btn ? btn.textContent : "";
       if (btn) {
         btn.disabled = true;
         btn.textContent = "Scanning...";
       }
       try {
-        const res = await apiJson("/admin/api/mapping/scan-koakuma-weblinks", { method: "POST" });
+        const res = await apiJson("/admin/api/mapping/scan-weblinks", { method: "POST" });
         if (res.counts) updateCounts(res.counts);
+        const byProv = res.by_provider && typeof res.by_provider === "object" ? res.by_provider : {};
+        const skippedUnready = Object.entries(byProv)
+          .filter(([, info]) => info && info.skipped_reason && info.skipped_reason !== "disabled")
+          .map(([prov, info]) => `${PROVIDER_LABELS[prov] || prov} (${info.skipped_reason})`);
+        const breakdown = Object.entries(byProv)
+          .filter(([, info]) => info && !info.skipped_reason)
+          .map(([prov, info]) => `${PROVIDER_LABELS[prov] || prov}: ${info.queued || 0} queued`)
+          .join(", ");
+        const suffix = skippedUnready.length ? ` Skipped: ${skippedUnready.join(", ")}.` : "";
+        const detail = breakdown ? ` [${breakdown}]` : "";
         showBanner(
           `Scanned ${res.scanned || 0} candidate book(s): ` +
-          `${res.matched || 0} Koakuma Web Link(s) found — ` +
-          `${res.queued || 0} queued${res.worker_started ? " (worker started)" : ""}, ${res.skipped_existing || 0} skipped.`
+          `${res.matched || 0} Web Link(s) found — ` +
+          `${res.queued || 0} queued${res.worker_started ? " (worker started)" : ""}, ${res.skipped_existing || 0} skipped.${detail}${suffix}`
         );
         await loadQueue(false);
         if (state.manualLoaded) await loadManualCatalog(true);
       } catch (err) {
-        showBanner(`Koakuma Web Link scan failed: ${err.message}`, true);
+        showBanner(`Web Link scan failed: ${err.message}`, true);
       } finally {
         if (btn) {
           btn.disabled = false;
-          btn.textContent = orig || "Link Koakuma Web Links";
-        }
-      }
-    });
-
-    document.getElementById("btn-scan-nhentai-weblinks")?.addEventListener("click", async () => {
-      const btn = document.getElementById("btn-scan-nhentai-weblinks");
-      const orig = btn ? btn.textContent : "";
-      if (btn) {
-        btn.disabled = true;
-        btn.textContent = "Scanning...";
-      }
-      try {
-        const res = await apiJson("/admin/api/mapping/scan-nhentai-weblinks", { method: "POST" });
-        if (res.counts) updateCounts(res.counts);
-        showBanner(
-          `Scanned ${res.scanned || 0} candidate book(s): ` +
-          `${res.matched || 0} nhentai Web Link(s) found — ` +
-          `${res.queued || 0} queued${res.worker_started ? " (worker started)" : ""}, ${res.skipped_existing || 0} skipped.`
-        );
-        await loadQueue(false);
-        if (state.manualLoaded) await loadManualCatalog(true);
-      } catch (err) {
-        showBanner(`nhentai Web Link scan failed: ${err.message}`, true);
-      } finally {
-        if (btn) {
-          btn.disabled = false;
-          btn.textContent = orig || "Link nhentai Web Links";
+          btn.textContent = orig || "Link Web Links";
         }
       }
     });

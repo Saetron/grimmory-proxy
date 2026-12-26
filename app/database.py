@@ -5017,7 +5017,7 @@ class Database:
                     UNION ALL
                     SELECT LOWER(TRIM(tpl.provider)) AS provider, b.id AS book_id
                     FROM target_provider_links tpl
-                    JOIN books b ON CAST(b.id AS TEXT) = CAST(tpl.target_id AS TEXT) AND b.deleted = 0
+                    JOIN books b ON b.id = CAST(tpl.target_id AS INTEGER) AND CAST(b.id AS TEXT) = TRIM(tpl.target_id) AND b.deleted = 0
                     WHERE tpl.target_type = 'book' AND tpl.provider IS NOT NULL AND TRIM(tpl.provider) != ''
                     UNION ALL
                     SELECT LOWER(TRIM(q.selected_provider)) AS provider, b.id AS book_id
@@ -5028,7 +5028,7 @@ class Database:
                     UNION ALL
                     SELECT LOWER(TRIM(q.selected_provider)) AS provider, b.id AS book_id
                     FROM metadata_mapping_queue q
-                    JOIN books b ON CAST(b.id AS TEXT) = CAST(q.target_id AS TEXT) AND b.deleted = 0
+                    JOIN books b ON b.id = CAST(q.target_id AS INTEGER) AND CAST(b.id AS TEXT) = TRIM(q.target_id) AND b.deleted = 0
                     WHERE q.target_type = 'book' AND q.status = 'applied'
                       AND q.selected_provider IS NOT NULL AND TRIM(q.selected_provider) != ''
                     UNION ALL

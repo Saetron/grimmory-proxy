@@ -2,6 +2,7 @@
 
 from typing import Any, Dict, List, Optional, Tuple, Type
 
+from app.services.metadata_providers.amazon import AmazonProvider
 from app.services.metadata_providers.base import BaseMetadataProvider
 from app.services.metadata_providers.bookwalker import BookWalkerDumpManager, BookWalkerProvider
 from app.services.metadata_providers.googlebooks import GoogleBooksProvider
@@ -42,6 +43,7 @@ for _builtin_cls in (
     MangaPassionProvider,
     OpenLibraryProvider,
     GoogleBooksProvider,
+    AmazonProvider,
     KoakumaProvider,
     NhentaiProvider,
 ):
@@ -90,6 +92,12 @@ def get_provider_domain_hints() -> Tuple[str, ...]:
 def get_series_volume_mapping_provider_names() -> Tuple[str, ...]:
     return tuple(
         k for k, cls in _PROVIDER_REGISTRY.items() if bool(getattr(cls, "supports_series_volume_mapping", False))
+    )
+
+
+def get_weblink_autolink_provider_names() -> Tuple[str, ...]:
+    return tuple(
+        k for k, cls in _PROVIDER_REGISTRY.items() if bool(getattr(cls, "supports_weblink_autolink", False))
     )
 
 

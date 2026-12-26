@@ -214,8 +214,8 @@
         <button type="button" id="btn-worker-stop" class="btn btn-secondary btn-sm">Stop Worker</button>
         <button type="button" id="btn-clear-finished" class="btn btn-ghost btn-sm" title="Clear applied and rejected queue items">Clear Finished</button>
         <button type="button" id="btn-crossmatch-bw-mb" class="btn btn-secondary btn-sm" title="Cross-match all BOOK☆WALKER-linked series and books to MangaBaka offline">Cross-Match MangaBaka</button>
-        <button type="button" id="btn-scan-koakuma-weblinks" class="btn btn-secondary btn-sm" title="Scan books for Koakuma URLs in Grimmory ComicInfo Web Link (requires Koakuma API key)">Link Koakuma Web Links</button>
-        <button type="button" id="btn-scan-nhentai-weblinks" class="btn btn-secondary btn-sm" title="Scan books for nhentai URLs in Grimmory ComicInfo Web Link">Link nhentai Web Links</button>
+        {% set weblink_providers = (provider_descriptors or []) | selectattr('supports_weblink_autolink') | list %}
+        <button type="button" id="btn-scan-weblinks" class="btn btn-secondary btn-sm" title="Scan books for ComicInfo Web Link URLs ({{ weblink_providers | map(attribute='label') | join(', ') }})">Link Web Links</button>
       </div>
   </div>
 
@@ -234,14 +234,13 @@
           <input type="checkbox" id="pref-auto-apply" {% if prefs.get('mapping_auto_apply_manual_url', True) %}checked{% endif %}>
           <span>Auto-apply when pasting or dropping a link</span>
         </label>
-        <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
-          <input type="checkbox" id="pref-auto-link-koakuma-weblink" {% if prefs.get('mapping_auto_link_koakuma_weblink', True) %}checked{% endif %}>
-          <span>Auto-link books with Koakuma Web Link (requires API key)</span>
-        </label>
-        <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
-          <input type="checkbox" id="pref-auto-link-nhentai-weblink" {% if prefs.get('mapping_auto_link_nhentai_weblink', True) %}checked{% endif %}>
-          <span>Auto-link books with nhentai Web Link</span>
-        </label>
+        {% set weblink_prefs = prefs.get('mapping_auto_link_weblinks') or {} %}
+        {% for desc in (provider_descriptors or []) if desc.supports_weblink_autolink %}
+          <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
+            <input type="checkbox" class="pref-auto-link-weblink-cb" id="pref-auto-link-{{ desc.name }}-weblink" data-provider="{{ desc.name }}" {% if weblink_prefs.get(desc.name, desc.weblink_default_enabled) %}checked{% endif %}>
+            <span>Auto-link books with {{ desc.label }} Web Link{% if desc.weblink_label_hint %} {{ desc.weblink_label_hint }}{% endif %}</span>
+          </label>
+        {% endfor %}
         <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
           <input type="checkbox" id="pref-auto-crossmatch-bw-mb" {% if prefs.get('mapping_auto_crossmatch_bookwalker_mangabaka', True) %}checked{% endif %}>
           <span>Auto-backlink BOOK☆WALKER ↔ MangaBaka</span>

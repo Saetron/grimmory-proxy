@@ -345,6 +345,16 @@
         </div>
 
         <div class="form-group" style="margin-bottom: 0;">
+          <label for="amazon_domain">Amazon Search Storefront</label>
+          <select id="amazon_domain" name="amazon_domain" class="form-control">
+            {% for dom in ['amazon.com', 'amazon.de', 'amazon.co.uk', 'amazon.co.jp', 'amazon.fr', 'amazon.es', 'amazon.it', 'amazon.ca', 'amazon.com.au', 'amazon.nl'] %}
+              <option value="{{ dom }}" {% if (settings.amazon_domain or 'amazon.com') == dom %}selected{% endif %}>{{ dom }}</option>
+            {% endfor %}
+          </select>
+          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Default Amazon domain used for title/ISBN searches. Direct links work across all supported storefronts.</span>
+        </div>
+
+        <div class="form-group" style="margin-bottom: 0;">
           <label for="mangabaka_db_path">MangaBaka Database Path</label>
           <input type="text" id="mangabaka_db_path" name="mangabaka_db_path" class="form-control" value="{{ settings.mangabaka_db_path }}" placeholder="./data/mangabaka.sqlite">
           <span style="font-size: 0.75rem; color: var(--color-text-muted);">File path for the offline MangaBaka database.</span>
@@ -381,20 +391,17 @@
               <option value="false" {% if not settings.mapping_auto_apply_manual_url %}selected{% endif %}>Disabled</option>
             </select>
           </div>
+          {% set weblink_map = settings.mapping_auto_link_weblinks if settings.mapping_auto_link_weblinks is mapping else {} %}
+          {% for desc in (provider_descriptors or []) if desc.supports_weblink_autolink %}
+          {% set wl_enabled = weblink_map.get(desc.name, desc.weblink_default_enabled) %}
           <div class="form-group" style="margin-bottom: 0;">
-            <label for="mapping_auto_link_koakuma_weblink">Auto-Link Koakuma Web Links</label>
-            <select id="mapping_auto_link_koakuma_weblink" name="mapping_auto_link_koakuma_weblink" class="form-control">
-              <option value="true" {% if settings.mapping_auto_link_koakuma_weblink %}selected{% endif %}>Enabled</option>
-              <option value="false" {% if not settings.mapping_auto_link_koakuma_weblink %}selected{% endif %}>Disabled</option>
+            <label for="mapping_auto_link_{{ desc.name }}_weblink">Auto-Link {{ desc.label }} Web Links</label>
+            <select id="mapping_auto_link_{{ desc.name }}_weblink" class="form-control settings-weblink-autolink-select" data-provider="{{ desc.name }}">
+              <option value="true" {% if wl_enabled %}selected{% endif %}>Enabled</option>
+              <option value="false" {% if not wl_enabled %}selected{% endif %}>Disabled</option>
             </select>
           </div>
-          <div class="form-group" style="margin-bottom: 0;">
-            <label for="mapping_auto_link_nhentai_weblink">Auto-Link nhentai Web Links</label>
-            <select id="mapping_auto_link_nhentai_weblink" name="mapping_auto_link_nhentai_weblink" class="form-control">
-              <option value="true" {% if settings.mapping_auto_link_nhentai_weblink %}selected{% endif %}>Enabled</option>
-              <option value="false" {% if not settings.mapping_auto_link_nhentai_weblink %}selected{% endif %}>Disabled</option>
-            </select>
-          </div>
+          {% endfor %}
           <div class="form-group" style="margin-bottom: 0;">
             <label for="mapping_auto_crossmatch_bookwalker_mangabaka">Auto-Backlink BOOK☆WALKER ↔ MangaBaka</label>
             <select id="mapping_auto_crossmatch_bookwalker_mangabaka" name="mapping_auto_crossmatch_bookwalker_mangabaka" class="form-control">
@@ -921,6 +928,14 @@ async function saveSettings() {
       continue;
     }
     payload[key] = val;
+  }
+  const weblinkSelects = document.querySelectorAll(".settings-weblink-autolink-select");
+  if (weblinkSelects.length) {
+    const weblinkMap = {};
+    weblinkSelects.forEach((sel) => {
+      if (sel.dataset.provider) weblinkMap[sel.dataset.provider] = sel.value === "true";
+    });
+    payload.mapping_auto_link_weblinks = weblinkMap;
   }
   const libProvCbs = document.querySelectorAll(".settings-lib-provider-cb");
   if (libProvCbs.length) {

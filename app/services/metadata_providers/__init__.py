@@ -1,9 +1,11 @@
+from app.services.metadata_providers.amazon import AmazonProvider
 from app.services.metadata_providers.base import (
     BaseMetadataProvider,
     MetadataCandidate,
     clean_search_title,
     compute_title_similarity,
     extract_volume_number,
+    extract_weblink_tokens_from_book_raw,
     strip_html_text,
 )
 from app.services.metadata_providers.bookwalker import BookWalkerDumpManager, BookWalkerProvider
@@ -26,11 +28,13 @@ from app.services.metadata_providers.registry import (
     get_provider_url_prefixes,
     get_registered_provider_classes,
     get_series_volume_mapping_provider_names,
+    get_weblink_autolink_provider_names,
     register_provider,
     unregister_provider,
 )
 
 __all__ = [
+    "AmazonProvider",
     "BaseMetadataProvider",
     "BookWalkerDumpManager",
     "BookWalkerProvider",
@@ -49,6 +53,7 @@ __all__ = [
     "clean_search_title",
     "compute_title_similarity",
     "extract_volume_number",
+    "extract_weblink_tokens_from_book_raw",
     "get_default_provider_names",
     "get_provider_descriptors",
     "get_provider_domain_hints",
@@ -57,6 +62,7 @@ __all__ = [
     "get_provider_url_prefixes",
     "get_registered_provider_classes",
     "get_series_volume_mapping_provider_names",
+    "get_weblink_autolink_provider_names",
     "register_provider",
     "strip_html_text",
     "unregister_provider",
