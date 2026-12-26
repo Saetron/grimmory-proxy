@@ -32,6 +32,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **`/stats` Showing "No mapped items yet" on Large Libraries**: Fixed `Database.get_mapping_provider_stats()` book-level joins (`CAST(b.id AS TEXT) = CAST(... AS TEXT)`) which defeated SQLite's `books.id` `INTEGER PRIMARY KEY` index, causing full table scans per mapped book and hitting the 5-second timeout fallback. Changed joins to `b.id = CAST(... AS INTEGER) AND CAST(b.id AS TEXT) = TRIM(...)` (reducing query time from seconds to single-digit milliseconds while still rejecting non-numeric IDs), raised the `/admin/stats` and `/admin/api/stats` timeout to `10s`, and logged `{map_exc!r}` on error.
 
+### Dependencies
+- Updated `fastapi` requirement from `>=0.168.1` to `>=0.168.4` (#98).
+- Updated `python-multipart` requirement from `>=0.0.34` to `>=0.0.37` (#97).
+- Updated `pypdf` requirement from `>=7.4.0` to `>=7.4.2` (#94).
+- Updated `zstandard` requirement from `>=0.23.0` to `>=0.26.0` (#93).
+- Updated `zensical` requirement in `docs/requirements.txt` from `>=0.1.6` to `>=0.1.7` (#95, #96).
+
 ---
 
 ## [1.14.9] - 2026-12-24
