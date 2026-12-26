@@ -58,12 +58,14 @@ CONFIG_FIELDS: List[str] = [
     "metadata_rules_interval_minutes",
     "metadata_taxonomy_case_modes",
     "metadata_merge_case_duplicates",
+    "metadata_clear_isbn10",
     "mangabaka_db_path",
     "mangabaka_update_interval_hours",
     "bookwalker_db_path",
     "bookwalker_update_interval_hours",
     "koakuma_url",
     "koakuma_api_key",
+    "nhentai_api_key",
     "google_books_api_key",
     "mapping_library_providers",
     "mapping_provider_priority",
@@ -71,6 +73,7 @@ CONFIG_FIELDS: List[str] = [
     "mapping_provider_field_modes",
     "mapping_auto_apply_manual_url",
     "mapping_auto_link_koakuma_weblink",
+    "mapping_auto_link_nhentai_weblink",
     "mapping_auto_crossmatch_bookwalker_mangabaka",
     "mapping_auto_apply_bookwalker_mangabaka_url",
     "mapping_writeback_enabled",
@@ -80,7 +83,15 @@ CONFIG_FIELDS: List[str] = [
 ]
 
 VALID_FIELD_MODES = ("merge", "fill_missing", "overwrite", "ignore")
-VALID_MAPPING_PROVIDERS = ("mangabaka", "jnovel", "bookwalker", "hanashi", "openlibrary", "googlebooks", "mangapassion", "koakuma")
+
+
+def _get_valid_mapping_providers() -> tuple:
+    from app.services.metadata_providers.registry import get_provider_names
+
+    return get_provider_names()
+
+
+VALID_MAPPING_PROVIDERS = _get_valid_mapping_providers()
 
 DEFAULT_MAPPING_FIELD_MODES: Dict[str, str] = {
     "authors": "fill_missing",
@@ -177,6 +188,7 @@ def normalize_mapping_library_providers(raw: Any) -> Dict[str, List[str]]:
         except Exception:
             return result
     if isinstance(data, dict):
+        valid_provs = _get_valid_mapping_providers()
         for lib_key, provs in data.items():
             k = str(lib_key).strip()
             if not k or not isinstance(provs, (list, tuple, set)):
@@ -185,7 +197,7 @@ def normalize_mapping_library_providers(raw: Any) -> Dict[str, List[str]]:
             seen = set()
             for p in provs:
                 pv = str(p or "").strip().lower()
-                if pv in VALID_MAPPING_PROVIDERS and pv not in seen:
+                if pv in valid_provs and pv not in seen:
                     seen.add(pv)
                     cleaned.append(pv)
             if cleaned:
@@ -209,11 +221,12 @@ def normalize_mapping_provider_priority(raw: Any) -> List[str]:
             data = [part for part in stripped.split(",")]
     if not isinstance(data, (list, tuple, set)):
         return []
+    valid_provs = _get_valid_mapping_providers()
     cleaned: List[str] = []
     seen = set()
     for p in data:
         pv = str(p or "").strip().lower()
-        if pv in VALID_MAPPING_PROVIDERS and pv not in seen:
+        if pv in valid_provs and pv not in seen:
             seen.add(pv)
             cleaned.append(pv)
     return cleaned
@@ -436,6 +449,10 @@ class Settings(BaseSettings):
         default=False,
         description="Automatically merge taxonomy terms (tags, genres, moods, publishers, languages, authors) that differ only by capitalization",
     )
+    metadata_clear_isbn10: bool = Field(
+        default=False,
+        description="Clear ISBN-10 from books during metadata rule runs (removes isbn10 locally and clears it in Grimmory on writeback)",
+    )
     mangabaka_db_path: str = Field(
         default="./data/mangabaka.sqlite",
         description="Path to local MangaBaka v2 SQLite dump",
@@ -459,6 +476,10 @@ class Settings(BaseSettings):
     koakuma_api_key: str = Field(
         default="",
         description="Optional Koakuma personal API key (Bearer token with read scope; required by Koakuma to return gallery tags)",
+    )
+    nhentai_api_key: str = Field(
+        default="",
+        description="Optional nhentai API v2 key (sent as Authorization: Key ... for higher rate limits)",
     )
     google_books_api_key: str = Field(
         default="",
@@ -487,6 +508,10 @@ class Settings(BaseSettings):
     mapping_auto_link_koakuma_weblink: bool = Field(
         default=True,
         description="Automatically link books whose Grimmory ComicInfo Web Link points to Koakuma when KOAKUMA_API_KEY is configured",
+    )
+    mapping_auto_link_nhentai_weblink: bool = Field(
+        default=True,
+        description="Automatically link books whose Grimmory ComicInfo Web Link points to nhentai",
     )
     mapping_auto_crossmatch_bookwalker_mangabaka: bool = Field(
         default=True,
@@ -763,7 +788,7 @@ class Settings(BaseSettings):
         if updates:
             for k, v in updates.items():
                 if k in CONFIG_FIELDS:
-                    if k in ("sync_password", "koakuma_api_key", "google_books_api_key", "notification_pushover_token") and (v is None or v == ""):
+                    if k in ("sync_password", "koakuma_api_key", "nhentai_api_key", "google_books_api_key", "notification_pushover_token") and (v is None or v == ""):
                         continue  # Keep existing secret if blank
                     curr_val = getattr(self, k, None)
                     casted = _cast_setting_value(k, v, curr_val)

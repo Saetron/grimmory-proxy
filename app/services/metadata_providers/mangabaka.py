@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from app.config import settings
+from app import config as _app_config
 from app.services.metadata_providers.base import (
     BaseMetadataProvider,
     MetadataCandidate,
@@ -63,7 +63,7 @@ class MangaBakaDumpManager:
     """Manages downloading, SHA-256 verifying, extracting, and tracking the local MangaBaka v2 SQLite dump."""
 
     def __init__(self, db_path: Optional[str] = None):
-        self.db_path = db_path or settings.mangabaka_db_path
+        self.db_path = db_path or _app_config.settings.mangabaka_db_path
         self._task: Optional[asyncio.Task] = None
         self.status: Dict[str, Any] = {
             "is_downloading": False,
@@ -77,7 +77,7 @@ class MangaBakaDumpManager:
         }
 
     def resolve_db_path(self) -> Path:
-        return Path(self.db_path or settings.mangabaka_db_path)
+        return Path(self.db_path or _app_config.settings.mangabaka_db_path)
 
     def _sidecar_path(self) -> Path:
         p = self.resolve_db_path()
@@ -299,7 +299,13 @@ class MangaBakaProvider(BaseMetadataProvider):
     """Offline-capable MangaBaka v2 local SQLite provider."""
 
     name = "mangabaka"
-    label = "MangaBaka (Local DB)"
+    label = "MangaBaka"
+    url_prefixes = ("mangabaka:",)
+    domain_hint = "mangabaka.org"
+    supported_target_types = ("series",)
+    default_enabled = True
+    manual_search_order = 30
+    supports_series_volume_mapping = False
 
     def __init__(self, dump_manager: Optional[MangaBakaDumpManager] = None):
         self.dump_manager = dump_manager or MangaBakaDumpManager()

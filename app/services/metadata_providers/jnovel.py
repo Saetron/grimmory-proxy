@@ -34,6 +34,12 @@ class JNovelClubProvider(BaseMetadataProvider):
 
     name = "jnovel"
     label = "J-Novel Club"
+    url_prefixes = ()
+    domain_hint = "j-novel.club"
+    supported_target_types = ("series", "book")
+    default_enabled = True
+    manual_search_order = 50
+    supports_series_volume_mapping = False
 
     def __init__(
         self,

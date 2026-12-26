@@ -257,13 +257,23 @@
         <div style="font-size: 0.85rem; font-weight: 700; color: var(--color-text-strong); margin-bottom: 0.65rem;">
           Automatic Casing &amp; Case-Duplicate Merging
         </div>
-        <div class="form-group" style="margin-bottom: 0.85rem; max-width: 460px;">
-          <label for="metadata_merge_case_duplicates">Merge Case-Only Duplicates</label>
-          <select id="metadata_merge_case_duplicates" name="metadata_merge_case_duplicates" class="form-control">
-            <option value="false" {% if not settings.metadata_merge_case_duplicates %}selected{% endif %}>Disabled</option>
-            <option value="true" {% if settings.metadata_merge_case_duplicates %}selected{% endif %}>Enabled (merge identical terms differing only by capitalization)</option>
-          </select>
-          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Unifies tags, genres, moods, publishers, languages, and authors that match case-insensitively using the most common casing (or explicit casing rule below).</span>
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; margin-bottom: 0.85rem;">
+          <div class="form-group" style="margin-bottom: 0;">
+            <label for="metadata_merge_case_duplicates">Merge Case-Only Duplicates</label>
+            <select id="metadata_merge_case_duplicates" name="metadata_merge_case_duplicates" class="form-control">
+              <option value="false" {% if not settings.metadata_merge_case_duplicates %}selected{% endif %}>Disabled</option>
+              <option value="true" {% if settings.metadata_merge_case_duplicates %}selected{% endif %}>Enabled (merge identical terms differing only by capitalization)</option>
+            </select>
+            <span style="font-size: 0.75rem; color: var(--color-text-muted);">Unifies tags, genres, moods, publishers, languages, and authors that match case-insensitively using the most common casing (or explicit casing rule below).</span>
+          </div>
+          <div class="form-group" style="margin-bottom: 0;">
+            <label for="metadata_clear_isbn10">Clear ISBN-10 During Rule Runs</label>
+            <select id="metadata_clear_isbn10" name="metadata_clear_isbn10" class="form-control">
+              <option value="false" {% if not settings.metadata_clear_isbn10 %}selected{% endif %}>Disabled</option>
+              <option value="true" {% if settings.metadata_clear_isbn10 %}selected{% endif %}>Enabled (clear isbn10, keep ISBN-13)</option>
+            </select>
+            <span style="font-size: 0.75rem; color: var(--color-text-muted);">Removes <code>isbn10</code> locally and sends <code>clearFlags.isbn10</code> to Grimmory when writeback is enabled.</span>
+          </div>
         </div>
 
         {% set meta_case_modes = settings.metadata_taxonomy_case_modes or {} %}
@@ -323,6 +333,12 @@
         </div>
 
         <div class="form-group" style="margin-bottom: 0;">
+          <label for="nhentai_api_key">nhentai API Key</label>
+          <input type="password" id="nhentai_api_key" name="nhentai_api_key" class="form-control" value="" autocomplete="new-password" placeholder="{{ '•••••••• (leave blank to keep existing)' if settings.nhentai_api_key else 'Optional API v2 key from nhentai settings' }}">
+          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Optional key for higher nhentai REST API v2 rate limits (sent as <code>Authorization: Key</code>). Public lookups work without a key.</span>
+        </div>
+
+        <div class="form-group" style="margin-bottom: 0;">
           <label for="google_books_api_key">Google Books API Key</label>
           <input type="password" id="google_books_api_key" name="google_books_api_key" class="form-control" value="" autocomplete="new-password" placeholder="{{ '•••••••• (leave blank to keep existing)' if settings.google_books_api_key else 'Optional API key' }}">
           <span style="font-size: 0.75rem; color: var(--color-text-muted);">Optional key to avoid rate limits when searching Google Books.</span>
@@ -370,6 +386,13 @@
             <select id="mapping_auto_link_koakuma_weblink" name="mapping_auto_link_koakuma_weblink" class="form-control">
               <option value="true" {% if settings.mapping_auto_link_koakuma_weblink %}selected{% endif %}>Enabled</option>
               <option value="false" {% if not settings.mapping_auto_link_koakuma_weblink %}selected{% endif %}>Disabled</option>
+            </select>
+          </div>
+          <div class="form-group" style="margin-bottom: 0;">
+            <label for="mapping_auto_link_nhentai_weblink">Auto-Link nhentai Web Links</label>
+            <select id="mapping_auto_link_nhentai_weblink" name="mapping_auto_link_nhentai_weblink" class="form-control">
+              <option value="true" {% if settings.mapping_auto_link_nhentai_weblink %}selected{% endif %}>Enabled</option>
+              <option value="false" {% if not settings.mapping_auto_link_nhentai_weblink %}selected{% endif %}>Disabled</option>
             </select>
           </div>
           <div class="form-group" style="margin-bottom: 0;">
@@ -424,7 +447,7 @@
           {% endfor %}
         </div>
 
-        {% set prov_labels_pm = {'mangabaka': 'MangaBaka', 'jnovel': 'J-Novel Club', 'bookwalker': 'BOOK☆WALKER', 'hanashi': 'Hanashi Media', 'mangapassion': 'Manga Passion', 'openlibrary': 'Open Library', 'googlebooks': 'Google Books', 'koakuma': 'Koakuma'} %}
+        {% set prov_labels_pm = provider_labels or {} %}
         {% set prio_cfg = settings.mapping_provider_priority or [] %}
         {% set field_prio_cfg = settings.mapping_field_provider_priority or {} %}
         {% set eff_prio_ns = namespace(items=[]) %}
@@ -549,7 +572,7 @@
 
         {% if libraries %}
           {% set lib_provs_cfg = settings.mapping_library_providers or {} %}
-          {% set prov_labels = {'mangabaka': 'MangaBaka', 'jnovel': 'J-Novel Club', 'bookwalker': 'BOOK☆WALKER', 'hanashi': 'Hanashi Media', 'mangapassion': 'Manga Passion', 'openlibrary': 'Open Library', 'googlebooks': 'Google Books', 'koakuma': 'Koakuma'} %}
+          {% set prov_labels = provider_labels or {} %}
           <div style="margin-top: 1.15rem; padding-top: 1rem; border-top: 1px solid var(--color-border);">
             <div style="font-size: 0.85rem; font-weight: 700; color: var(--color-text-strong); margin-bottom: 0.3rem;">
               Per-Library Metadata Search Providers
@@ -894,7 +917,7 @@ async function saveSettings() {
   const payload = {};
 
   for (const [key, val] of formData.entries()) {
-    if ((key === "sync_password" || key === "koakuma_api_key" || key === "google_books_api_key" || key === "notification_pushover_token") && val.trim() === "") {
+    if ((key === "sync_password" || key === "koakuma_api_key" || key === "nhentai_api_key" || key === "google_books_api_key" || key === "notification_pushover_token") && val.trim() === "") {
       continue;
     }
     payload[key] = val;
@@ -1056,16 +1079,7 @@ async function testGrimmoryConnection() {
 
 document.addEventListener("DOMContentLoaded", () => {
   const settingsAllProviders = {{ all_providers | tojson }};
-  const settingsProvLabels = {
-    mangabaka: "MangaBaka",
-    jnovel: "J-Novel Club",
-    bookwalker: "BOOK☆WALKER",
-    hanashi: "Hanashi Media",
-    mangapassion: "Manga Passion",
-    openlibrary: "Open Library",
-    googlebooks: "Google Books",
-    koakuma: "Koakuma",
-  };
+  const settingsProvLabels = {{ (provider_labels or {}) | tojson }};
   const settingsFieldPrioState = Object.assign(
     {},
     {{ (settings.mapping_field_provider_priority or {}) | tojson }}

@@ -144,6 +144,12 @@ class HanashiMediaProvider(BaseMetadataProvider):
 
     name = "hanashi"
     label = "Hanashi Media"
+    url_prefixes = ("hanashi:",)
+    domain_hint = "hanashi.media"
+    supported_target_types = ("series", "book")
+    default_enabled = False
+    manual_search_order = 20
+    supports_series_volume_mapping = True
 
     def __init__(
         self,

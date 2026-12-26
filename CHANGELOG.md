@@ -11,6 +11,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.14.10] - 2026-12-26
+
+### Added
+- **nhentai Metadata Provider (`nhentai`) & ComicInfo Web Link Auto-Linking**: Added full support for `nhentai.net` galleries via nhentai's REST API v2 (`/api/v2/galleries/{id}`, `/api/v2/search`) supporting gallery URLs (e.g. `https://nhentai.net/g/708907/`), page URLs, schemeless links, and `nhentai:<id>` shorthands. Extracts titles, artists/groups (with bracket fallback), tags/parodies/characters, categories/genres, languages, upload dates, page counts, and ratings, with optional `NHENTAI_API_KEY` (`Authorization: Key ...`) support for higher rate limits. Mirrors Koakuma's ComicInfo Web Link auto-linking workflow (`MAPPING_AUTO_LINK_NHENTAI_WEBLINK`, default `true`, works without an API key) with automatic post-sync queueing, **Link nhentai Web Links** button (`POST /admin/api/mapping/scan-nhentai-weblinks`), and policy controls on `/mapping` and `/settings`.
+- **JNC Nina Metadata Provider (`jncnina`)**: Added full support for `jnc-nina.eu` (German & French) series pages (`/de/series/<slug>`, `/fr/series/<slug>`) and volume reader pages (`/de/read/<slug>`, `/fr/read/<slug>`), plus `jncnina:` / `jnc-nina:` shorthands via `api.jnc-nina.eu/app/v2`. Supports interactive series-to-volume mapping (`Band` / `Bd.` / `Tome` recognition), creators, publisher/imprint (e.g. `Dokico`), inferred language (`de`/`fr`), descriptions, tags, genres, age ratings, release dates, and ISBNs, registered directly through the central provider registry.
+- **Clear ISBN-10 Option & Bulk Action (`/metadata` & `/settings`)**: Added `METADATA_CLEAR_ISBN10` (default `false`) to automatically clear `isbn10` during metadata rule runs (while keeping `isbn13`), plus an **ISBN-10 Cleanup** section in `/metadata` with live book count, library filter, **Clear ISBN-10 (Proxy Only)**, and **Clear ISBN-10 in Grimmory** (`POST /admin/api/metadata/clear-isbn10`) sending `clearFlags: {"isbn10": true}` to Grimmory.
+
+### Changed
+- **Centralized Metadata Provider Registry (`app/services/metadata_providers/registry.py`)**: Consolidated all provider registration, display labels, shorthand URL prefixes, supported target types, default-enabled flags, manual-search ordering, and series-to-volume mapping capabilities onto `BaseMetadataProvider` and a single central registry (`register_provider`, `get_provider_names`, `get_default_provider_names`, `get_provider_labels`, `get_provider_descriptors`, `build_providers`).
+  - Removed hardcoded provider lists and label dictionaries from `app/config.py`, `app/services/metadata_mapping.py`, `app/routers/admin_mapping.py`, `app/routers/admin_webui.py`, `app/static/mapping.js`, and all 4 admin templates (`mapping.html`, `settings.html`, `dashboard.html`, `stats.html`).
+  - Replaced hardcoded `("bookwalker", "hanashi")` series-volume-mapping checks with `supports_series_volume_mapping` / `is_series_volume_mapping_url()` capability hooks and updated `MetadataMappingService.close()` to iterate registered provider instances.
+  - Switched the 4 providers that referenced `app.config.settings` (`bookwalker`, `googlebooks`, `koakuma`, `mangabaka`) to module-level config lookups to prevent circular imports when config normalizers query the registry.
+
+---
+
 ## [1.14.9] - 2026-12-24
 
 ### Added
@@ -774,7 +789,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-[Unreleased]: https://github.com/Saetron/grimmory-proxy/compare/v1.14.9...HEAD
+[Unreleased]: https://github.com/Saetron/grimmory-proxy/compare/v1.14.10...HEAD
+[1.14.10]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.10
 [1.14.9]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.9
 [1.14.8]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.8
 [1.14.7]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.7

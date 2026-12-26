@@ -610,6 +610,22 @@ class SyncService:
                 except Exception as exc:
                     logger.warning(f"Koakuma Web Link auto-linking scan failed: {exc}")
 
+            # Queue unlinked books whose Grimmory ComicInfo Web Link points to nhentai (API v2 works without API key)
+            if (
+                self.metadata_mapping_service is not None
+                and settings.mapping_auto_link_nhentai_weblink
+            ):
+                try:
+                    nhentai_q = await self.metadata_mapping_service.queue_nhentai_weblink_books(
+                        auto_start_worker=True
+                    )
+                    if nhentai_q.get("queued", 0) > 0:
+                        msg = f"Queued {nhentai_q['queued']} book(s) with nhentai Web Links for auto-linking"
+                        self._log(msg)
+                        logger.info(msg)
+                except Exception as exc:
+                    logger.warning(f"nhentai Web Link auto-linking scan failed: {exc}")
+
             # Optional Grimmory metadata writeback when enabled
             if settings.metadata_rules_writeback_enabled and (
                 writeback_queue

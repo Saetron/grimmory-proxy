@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from app.config import settings
+from app import config as _app_config
 from app.services.metadata_providers.base import (
     BaseMetadataProvider,
     MetadataCandidate,
@@ -226,7 +226,7 @@ class BookWalkerDumpManager:
         db_path: Optional[str] = None,
         dump_url: str = BOOKWALKER_DB_DUMP_URL,
     ):
-        self.db_path = db_path or settings.bookwalker_db_path
+        self.db_path = db_path or _app_config.settings.bookwalker_db_path
         self.dump_url = dump_url
         self._task: Optional[asyncio.Task] = None
         self.status: Dict[str, Any] = {
@@ -242,7 +242,7 @@ class BookWalkerDumpManager:
         }
 
     def resolve_db_path(self) -> Path:
-        return Path(self.db_path or settings.bookwalker_db_path)
+        return Path(self.db_path or _app_config.settings.bookwalker_db_path)
 
     def is_available(self) -> bool:
         p = self.resolve_db_path()
@@ -475,7 +475,13 @@ class BookWalkerProvider(BaseMetadataProvider):
     """Metadata provider for BookWalker Global (`bookwalker.com`) backed by the local SQLite dump with HTTP fallback."""
 
     name = "bookwalker"
-    label = "BookWalker"
+    label = "BOOK☆WALKER"
+    url_prefixes = ()
+    domain_hint = "bookwalker.com"
+    supported_target_types = ("series", "book")
+    default_enabled = True
+    manual_search_order = 10
+    supports_series_volume_mapping = True
 
     def __init__(
         self,

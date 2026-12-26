@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from app.config import settings
+from app import config as _app_config
 from app.services.metadata_providers.base import (
     BaseMetadataProvider,
     MetadataCandidate,
@@ -84,6 +84,12 @@ class KoakumaProvider(BaseMetadataProvider):
 
     name = "koakuma"
     label = "Koakuma"
+    url_prefixes = ("koakuma:",)
+    domain_hint = "koakuma"
+    supported_target_types = ("series", "book")
+    default_enabled = False
+    manual_search_order = 80
+    supports_series_volume_mapping = False
 
     def __init__(
         self,
@@ -105,11 +111,11 @@ class KoakumaProvider(BaseMetadataProvider):
         self._search_lock: Optional[asyncio.Lock] = None
 
     def _resolve_base_url(self) -> str:
-        raw = self._base_url if self._base_url is not None else settings.koakuma_url
+        raw = self._base_url if self._base_url is not None else _app_config.settings.koakuma_url
         return (raw or "https://koakuma.moe").strip().rstrip("/")
 
     def _resolve_api_key(self) -> str:
-        raw = self._api_key if self._api_key is not None else settings.koakuma_api_key
+        raw = self._api_key if self._api_key is not None else _app_config.settings.koakuma_api_key
         return str(raw or "").strip()
 
     def _get_search_lock(self) -> asyncio.Lock:

@@ -35,6 +35,7 @@
 | `METADATA_RULES_INTERVAL_MINUTES` | `0` | Interval in minutes for automatic periodic execution of enabled metadata rules (`0` to disable). |
 | `METADATA_TAXONOMY_CASE_MODES` | *(JSON object)* | Per-field automatic casing normalization (`none`, `lowercase`, `capitalize`, `title`, or `uppercase`) for `tag`, `genre`, `mood`, `publisher`, `language`, and `author`. |
 | `METADATA_MERGE_CASE_DUPLICATES` | `false` | Automatically merge identical taxonomy terms (tags, genres, moods, publishers, languages, and authors) differing only by capitalization using the dominant casing (or explicit casing mode above). |
+| `METADATA_CLEAR_ISBN10` | `false` | Clear `isbn10` from books during metadata rule runs (removes `isbn10` locally and sends `clearFlags.isbn10 = true` to Grimmory on writeback while keeping `isbn13`). |
 | `NOVEL_CHARS_PER_PAGE` | `1024` | Number of uncompressed characters per page for novels (Calibre ADE standard: `1024`). |
 | `IMAGE_COMPRESSION_ENABLED` | `false` | Whether to transcode and compress reader page images on the fly. |
 | `IMAGE_COMPRESSION_FORMAT` | `webp` | Target format for compressed reader pages (`webp`, `jpeg`, or `original`). |
@@ -64,12 +65,15 @@
 | `BOOKWALKER_UPDATE_INTERVAL_HOURS` | `24` | Interval in hours to check for BOOK☆WALKER local DB updates (`0` to disable). |
 | `KOAKUMA_URL` | `https://koakuma.si` | Base URL of the Koakuma instance (without trailing slash) used by the Koakuma metadata provider. |
 | `KOAKUMA_API_KEY` | *(empty)* | Optional Koakuma personal API key (`read` scope) sent as `Authorization: Bearer ...`; on Koakuma, also set **Settings &rsaquo; Display &rsaquo; Tags per gallery** away from **Followed only** / **None** so API responses include gallery tags. |
+| `NHENTAI_API_KEY` | *(empty)* | Optional nhentai API v2 key sent as `Authorization: Key ...` for higher rate limits. Public gallery lookups and searches work without a key. |
 | `GOOGLE_BOOKS_API_KEY` | *(empty)* | Optional Google Books API key for higher search quotas on the Google Books provider. |
 | `MAPPING_LIBRARY_PROVIDERS` | `{}` | JSON map of `{library_id: [providers...]}` defining default metadata search providers per library. |
 | `MAPPING_PROVIDER_PRIORITY` | `[]` | JSON array (or comma-separated list) of metadata providers in global precedence order (highest first) when multiple providers are mapped to the same series or book. When empty, falls back to `MAPPING_LIBRARY_PROVIDERS`, then default provider order. |
 | `MAPPING_FIELD_PROVIDER_PRIORITY` | `{}` | JSON map of `{field: [provider1, provider2, ...]}` overriding `MAPPING_PROVIDER_PRIORITY` per field when multiple providers are mapped. |
 | `MAPPING_PROVIDER_FIELD_MODES` | `{}` | JSON map of `{provider: {field: mode}}` overriding global `MAPPING_FIELD_MODES` per provider. |
 | `MAPPING_AUTO_APPLY_MANUAL_URL` | `true` | Automatically apply pulled metadata (using field policies) when manually dropping or pasting a non-series provider URL. |
+| `MAPPING_AUTO_LINK_KOAKUMA_WEBLINK` | `true` | Automatically link books whose Grimmory ComicInfo Web Link points to Koakuma after catalog syncs when `KOAKUMA_API_KEY` is configured. |
+| `MAPPING_AUTO_LINK_NHENTAI_WEBLINK` | `true` | Automatically link books whose Grimmory ComicInfo Web Link points to nhentai after catalog syncs (uses nhentai API v2; no API key required). |
 | `MAPPING_WRITEBACK_ENABLED` | `true` | Write approved/auto-applied mapping updates back to Grimmory (`false` keeps changes proxy-side only). |
 | `MAPPING_APPLY_RULES` | `true` | Evaluate active Metadata Rules when applying external mapping matches. |
 | `MAPPING_FIELD_MODES` | *(JSON object)* | Per-field merge/overwrite policy map (`merge`, `fill_missing`, `overwrite`, or `ignore`) for `authors`, `tags`, `genres`, `moods`, `publisher`, `language`, `description`, `age_rating`, `content_rating`, `published_date`, and `isbn`. |

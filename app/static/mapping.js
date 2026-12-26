@@ -2,16 +2,56 @@
 
 (() => {
   const initialState = window.INITIAL_MAPPING_STATE || {};
-  const PROVIDER_LABELS = {
-    mangabaka: "MangaBaka",
-    jnovel: "J-Novel Club",
-    bookwalker: "BOOK☆WALKER",
-    hanashi: "Hanashi Media",
-    mangapassion: "Manga Passion",
-    openlibrary: "Open Library",
-    googlebooks: "Google Books",
-    koakuma: "Koakuma",
-  };
+  const PROVIDER_DESCRIPTORS = Array.isArray(initialState.provider_descriptors)
+    ? initialState.provider_descriptors
+    : [];
+  const PROVIDER_LABELS = (() => {
+    const labels = {};
+    PROVIDER_DESCRIPTORS.forEach((d) => {
+      if (d && d.name) labels[String(d.name).toLowerCase()] = String(d.label || d.name);
+    });
+    if (initialState.provider_labels && typeof initialState.provider_labels === "object") {
+      Object.entries(initialState.provider_labels).forEach(([k, v]) => {
+        labels[String(k).toLowerCase()] = String(v || k);
+      });
+    }
+    return labels;
+  })();
+  const SERIES_VOLUME_MAPPING_PROVIDERS = new Set(
+    PROVIDER_DESCRIPTORS
+      .filter((d) => d && d.name && d.supports_series_volume_mapping)
+      .map((d) => String(d.name).toLowerCase())
+  );
+  const DIRECT_LINK_PREFIXES = (() => {
+    const out = ["http://", "https://"];
+    const seen = new Set(out);
+    PROVIDER_DESCRIPTORS.forEach((d) => {
+      (Array.isArray(d?.url_prefixes) ? d.url_prefixes : []).forEach((raw) => {
+        const p = String(raw || "").trim().toLowerCase();
+        if (p && !seen.has(p)) {
+          seen.add(p);
+          out.push(p);
+        }
+      });
+    });
+    return out;
+  })();
+  function getAllowedSearchProviders(isSeries) {
+    const targetType = isSeries ? "series" : "book";
+    if (PROVIDER_DESCRIPTORS.length) {
+      return PROVIDER_DESCRIPTORS
+        .filter((d) => {
+          if (!d || !d.name) return false;
+          const types = Array.isArray(d.supported_target_types) ? d.supported_target_types : ["series", "book"];
+          return types.includes(targetType);
+        })
+        .sort((a, b) => Number(a.manual_search_order ?? 100) - Number(b.manual_search_order ?? 100))
+        .map((d) => String(d.name).toLowerCase());
+    }
+    return Array.isArray(initialState.all_providers)
+      ? initialState.all_providers.map((p) => String(p).toLowerCase())
+      : [];
+  }
   const STATUS_LABELS = {
     pending_fetch: "Queued",
     fetching: "Fetching",
@@ -409,7 +449,7 @@
     return Boolean(
       item &&
       item.target_type === "series" &&
-      (item.selected_provider === "bookwalker" || item.selected_provider === "hanashi") &&
+      SERIES_VOLUME_MAPPING_PROVIDERS.has(String(item.selected_provider || "").toLowerCase()) &&
       typeof item.selected_url === "string" &&
       item.selected_url.toLowerCase().includes("/series/")
     );
@@ -1537,6 +1577,7 @@
           body: {
             mapping_auto_apply_manual_url: Boolean(document.getElementById("pref-auto-apply")?.checked),
             mapping_auto_link_koakuma_weblink: Boolean(document.getElementById("pref-auto-link-koakuma-weblink")?.checked),
+            mapping_auto_link_nhentai_weblink: Boolean(document.getElementById("pref-auto-link-nhentai-weblink")?.checked),
             mapping_auto_crossmatch_bookwalker_mangabaka: Boolean(document.getElementById("pref-auto-crossmatch-bw-mb")?.checked),
             mapping_auto_apply_bookwalker_mangabaka_url: Boolean(document.getElementById("pref-auto-apply-bw-mb")?.checked),
             mapping_writeback_enabled: Boolean(document.getElementById("pref-writeback")?.checked),
@@ -1557,6 +1598,8 @@
         if (manualAuto) manualAuto.checked = Boolean(state.preferences.mapping_auto_apply_manual_url);
         const koaWeblink = document.getElementById("pref-auto-link-koakuma-weblink");
         if (koaWeblink) koaWeblink.checked = Boolean(state.preferences.mapping_auto_link_koakuma_weblink);
+        const nhWeblink = document.getElementById("pref-auto-link-nhentai-weblink");
+        if (nhWeblink) nhWeblink.checked = Boolean(state.preferences.mapping_auto_link_nhentai_weblink);
         const bwMbCross = document.getElementById("pref-auto-crossmatch-bw-mb");
         if (bwMbCross) bwMbCross.checked = Boolean(state.preferences.mapping_auto_crossmatch_bookwalker_mangabaka);
         const bwMbAuto = document.getElementById("pref-auto-apply-bw-mb");
@@ -1622,6 +1665,33 @@
         if (btn) {
           btn.disabled = false;
           btn.textContent = orig || "Link Koakuma Web Links";
+        }
+      }
+    });
+
+    document.getElementById("btn-scan-nhentai-weblinks")?.addEventListener("click", async () => {
+      const btn = document.getElementById("btn-scan-nhentai-weblinks");
+      const orig = btn ? btn.textContent : "";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Scanning...";
+      }
+      try {
+        const res = await apiJson("/admin/api/mapping/scan-nhentai-weblinks", { method: "POST" });
+        if (res.counts) updateCounts(res.counts);
+        showBanner(
+          `Scanned ${res.scanned || 0} candidate book(s): ` +
+          `${res.matched || 0} nhentai Web Link(s) found — ` +
+          `${res.queued || 0} queued${res.worker_started ? " (worker started)" : ""}, ${res.skipped_existing || 0} skipped.`
+        );
+        await loadQueue(false);
+        if (state.manualLoaded) await loadManualCatalog(true);
+      } catch (err) {
+        showBanner(`nhentai Web Link scan failed: ${err.message}`, true);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = orig || "Link nhentai Web Links";
         }
       }
     });
@@ -2168,7 +2238,8 @@
   }
 
   function looksLikeDirectLink(text) {
-    return /^(https?:\/\/|mangabaka:|mangapassion:|hanashi:|koakuma:|openlibrary:|googlebooks:)/i.test(String(text || "").trim());
+    const low = String(text || "").trim().toLowerCase();
+    return DIRECT_LINK_PREFIXES.some((prefix) => low.startsWith(prefix));
   }
 
   async function openItemInReviewQueue(item) {
@@ -2310,9 +2381,7 @@
     queryInput.value = row.title || row.series_name || "";
     clearNode(provWrap);
     provWrap.appendChild(el("span", null, "Sources:"));
-    const allowedProviders = isSeries
-      ? ["bookwalker", "hanashi", "mangabaka", "mangapassion", "jnovel", "openlibrary", "googlebooks", "koakuma"]
-      : ["bookwalker", "hanashi", "mangapassion", "openlibrary", "googlebooks", "jnovel", "koakuma"];
+    const allowedProviders = getAllowedSearchProviders(isSeries);
     if (libConfigured) {
       libConfigured.forEach((pKey) => {
         if (!allowedProviders.includes(pKey)) allowedProviders.push(pKey);

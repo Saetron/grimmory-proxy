@@ -27,6 +27,13 @@ class MetadataConfigRequest(BaseModel):
     metadata_rules_interval_minutes: Optional[int] = None
     metadata_taxonomy_case_modes: Optional[Dict[str, str]] = None
     metadata_merge_case_duplicates: Optional[bool] = None
+    metadata_clear_isbn10: Optional[bool] = None
+
+
+class ClearIsbn10Request(BaseModel):
+    writeback: bool = True
+    library_id: Optional[int] = None
+    dry_run: bool = False
 
 
 class MetadataRuleReorderRequest(BaseModel):
@@ -109,6 +116,7 @@ def get_admin_metadata_router(
                     "metadata_rules_interval_minutes": settings.metadata_rules_interval_minutes,
                     "metadata_taxonomy_case_modes": settings.metadata_taxonomy_case_modes,
                     "metadata_merge_case_duplicates": settings.metadata_merge_case_duplicates,
+                    "metadata_clear_isbn10": settings.metadata_clear_isbn10,
                 },
                 "app_version": settings.app_version,
                 "grimmory_url": settings.grimmory_url,
@@ -128,6 +136,7 @@ def get_admin_metadata_router(
                 "metadata_rules_interval_minutes": settings.metadata_rules_interval_minutes,
                 "metadata_taxonomy_case_modes": settings.metadata_taxonomy_case_modes,
                 "metadata_merge_case_duplicates": settings.metadata_merge_case_duplicates,
+                "metadata_clear_isbn10": settings.metadata_clear_isbn10,
             },
             "job_status": metadata_rule_service.get_status(),
         }
@@ -154,6 +163,8 @@ def get_admin_metadata_router(
             updates["metadata_taxonomy_case_modes"] = payload.metadata_taxonomy_case_modes
         if payload.metadata_merge_case_duplicates is not None:
             updates["metadata_merge_case_duplicates"] = bool(payload.metadata_merge_case_duplicates)
+        if payload.metadata_clear_isbn10 is not None:
+            updates["metadata_clear_isbn10"] = bool(payload.metadata_clear_isbn10)
         if updates:
             settings.save_config_file(updates)
             if "metadata_rules_interval_minutes" in updates:
@@ -167,9 +178,35 @@ def get_admin_metadata_router(
                 "metadata_rules_interval_minutes": settings.metadata_rules_interval_minutes,
                 "metadata_taxonomy_case_modes": settings.metadata_taxonomy_case_modes,
                 "metadata_merge_case_duplicates": settings.metadata_merge_case_duplicates,
+                "metadata_clear_isbn10": settings.metadata_clear_isbn10,
             },
             "job_status": metadata_rule_service.get_status(),
         }
+
+    @router.post("/admin/api/metadata/clear-isbn10")
+    async def clear_isbn10_endpoint(
+        request: Request,
+        payload: Optional[ClearIsbn10Request] = None,
+    ) -> Dict[str, Any]:
+        user = await require_admin_session(request)
+        req = payload or ClearIsbn10Request()
+        token = None
+        if req.writeback and not req.dry_run:
+            token = user.token
+            if not token or (settings.sync_username and user.username == settings.sync_username):
+                token = None
+        res = await metadata_rule_service.clear_isbn10_books(
+            writeback=bool(req.writeback),
+            library_id=req.library_id,
+            dry_run=bool(req.dry_run),
+            token=token,
+        )
+        if not req.dry_run:
+            logger.info(
+                f"Admin '{user.username}' cleared ISBN-10 on {res['cleared_books']} book(s) "
+                f"(writeback={req.writeback}, written={res['written_back_books']}, errors={res['error_count']})"
+            )
+        return res
 
     @router.get("/admin/api/metadata/taxonomy")
     async def get_taxonomy_items(

@@ -735,15 +735,21 @@ function updateConfigBadges(cfg) {
       .filter(([, v]) => v && v !== "none")
       .map(([k, v]) => `${k}=${v}`);
     const mergeDups = Boolean(cfg.metadata_merge_case_duplicates);
+    const clearIsbn10 = Boolean(cfg.metadata_clear_isbn10);
     const parts = [];
     if (activeModes.length) parts.push(...activeModes);
     if (mergeDups) parts.push("Merge Case Dups");
+    if (clearIsbn10) parts.push("Clear ISBN-10");
     normBadge.textContent = parts.length ? `Normalization: ${parts.join(", ")}` : "Normalization: Off";
     normBadge.className = parts.length ? "chip-pill chip-pill-success" : "chip-pill";
   }
   const mergeCb = document.getElementById("meta-merge-case-dups");
   if (mergeCb && cfg.metadata_merge_case_duplicates !== undefined) {
     mergeCb.checked = Boolean(cfg.metadata_merge_case_duplicates);
+  }
+  const clearIsbn10Cb = document.getElementById("meta-clear-isbn10");
+  if (clearIsbn10Cb && cfg.metadata_clear_isbn10 !== undefined) {
+    clearIsbn10Cb.checked = Boolean(cfg.metadata_clear_isbn10);
   }
   if (cfg.metadata_taxonomy_case_modes) {
     document.querySelectorAll(".meta-case-mode-select").forEach((sel) => {
@@ -758,6 +764,7 @@ function updateConfigBadges(cfg) {
 async function saveNormalizationSettings() {
   const btn = document.getElementById("btn-save-normalization");
   const mergeCb = document.getElementById("meta-merge-case-dups");
+  const clearIsbn10Cb = document.getElementById("meta-clear-isbn10");
   const caseModes = {};
   document.querySelectorAll(".meta-case-mode-select").forEach((sel) => {
     if (sel.dataset.field) caseModes[sel.dataset.field] = sel.value;
@@ -769,6 +776,7 @@ async function saveNormalizationSettings() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         metadata_merge_case_duplicates: mergeCb ? Boolean(mergeCb.checked) : false,
+        metadata_clear_isbn10: clearIsbn10Cb ? Boolean(clearIsbn10Cb.checked) : false,
         metadata_taxonomy_case_modes: caseModes,
       }),
     });
@@ -856,6 +864,7 @@ async function runPreview() {
         ["Language", diff.before.language ? [diff.before.language] : [], diff.after.language ? [diff.after.language] : []],
         ["Age Rating", diff.before.age_rating !== null && diff.before.age_rating !== undefined ? [String(diff.before.age_rating)] : [], diff.after.age_rating !== null && diff.after.age_rating !== undefined ? [String(diff.after.age_rating)] : []],
         ["Content Rating", diff.before.content_rating ? [diff.before.content_rating] : [], diff.after.content_rating ? [diff.after.content_rating] : []],
+        ["ISBN-10", diff.before.isbn10 ? [diff.before.isbn10] : [], diff.after.isbn10 ? [diff.after.isbn10] : []],
       ];
 
       fields.forEach(([label, bArr, aArr]) => {
@@ -987,6 +996,43 @@ function startJobPolling() {
   jobPollTimer = setInterval(pollOnce, 1200);
 }
 
+async function clearIsbn10(writeback) {
+  const libSel = document.getElementById("meta-clear-isbn10-lib");
+  const libVal = libSel && libSel.value ? Number(libSel.value) : null;
+  const libLabel = libVal && libSel ? libSel.options[libSel.selectedIndex].text : "all libraries";
+  if (writeback) {
+    const ok = confirm(
+      `Clear ISBN-10 from books in ${libLabel} locally AND on your upstream Grimmory server (ISBN-13 is kept)?`
+    );
+    if (!ok) return;
+  }
+
+  const localBtn = document.getElementById("btn-clear-isbn10-local");
+  const grimmoryBtn = document.getElementById("btn-clear-isbn10-grimmory");
+  if (localBtn) localBtn.disabled = true;
+  if (grimmoryBtn) grimmoryBtn.disabled = true;
+  try {
+    const res = await fetch("/admin/api/metadata/clear-isbn10", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ writeback: Boolean(writeback), library_id: libVal, dry_run: false }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Failed to clear ISBN-10");
+    const errTxt = data.error_count ? `, ${data.error_count} error(s)` : "";
+    const msg = writeback
+      ? `Cleared ISBN-10 on ${data.cleared_books || 0} book(s) (${data.written_back_books || 0} written back to Grimmory${errTxt}).`
+      : `Cleared ISBN-10 locally on ${data.cleared_books || 0} book(s) (proxy-side only).`;
+    showMetaBanner(msg, data.error_count ? "danger" : "success");
+    await refreshSummary();
+  } catch (err) {
+    showMetaBanner("Failed to clear ISBN-10: " + err.message, "danger");
+  } finally {
+    if (localBtn) localBtn.disabled = false;
+    if (grimmoryBtn) grimmoryBtn.disabled = false;
+  }
+}
+
 async function refreshSummary() {
   try {
     const res = await fetch("/admin/api/metadata/summary");
@@ -1003,6 +1049,8 @@ async function refreshSummary() {
     if (kpiLang) kpiLang.textContent = (s.languages_count || 0).toLocaleString();
     document.getElementById("kpi-rules").textContent = `${s.rules_enabled || 0} / ${s.rules_total || 0}`;
     document.getElementById("kpi-rated").textContent = (s.rated_series_count || 0).toLocaleString();
+    const isbn10El = document.getElementById("meta-isbn10-count");
+    if (isbn10El) isbn10El.textContent = `${(s.isbn10_books_count || 0).toLocaleString()} books with ISBN-10`;
     if (data.config) {
       window.INITIAL_META_CONFIG = data.config;
       updateConfigBadges(data.config);
@@ -1371,6 +1419,10 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btn-apply-writeback").addEventListener("click", () => applyRules(true));
   const saveNormBtn = document.getElementById("btn-save-normalization");
   if (saveNormBtn) saveNormBtn.addEventListener("click", saveNormalizationSettings);
+  const clearIsbn10LocalBtn = document.getElementById("btn-clear-isbn10-local");
+  if (clearIsbn10LocalBtn) clearIsbn10LocalBtn.addEventListener("click", () => clearIsbn10(false));
+  const clearIsbn10GrimmoryBtn = document.getElementById("btn-clear-isbn10-grimmory");
+  if (clearIsbn10GrimmoryBtn) clearIsbn10GrimmoryBtn.addEventListener("click", () => clearIsbn10(true));
   document.getElementById("btn-autosort-rules").addEventListener("click", autoSortRules);
   document.getElementById("btn-export-rules").addEventListener("click", exportRulesJson);
   const importBtn = document.getElementById("btn-import-rules");

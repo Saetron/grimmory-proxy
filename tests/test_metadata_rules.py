@@ -2831,6 +2831,162 @@ async def test_apply_all_rules_reconciles_live_grimmory_facets_even_with_stale_l
     assert ("tags", ["Action"], ["action__gpcase"]) not in consolidate_calls
 
 
+@pytest.mark.asyncio
+async def test_clear_isbn10_rule_engine_service_and_api(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from unittest.mock import AsyncMock, patch
+
+    from app.routers.admin_metadata import get_admin_metadata_router
+    from app.services.metadata_rules import evaluate_book_rules, merge_writeback_into_upstream
+
+    monkeypatch.setattr(settings, "metadata_clear_isbn10", False)
+
+    # 1. Pure rule evaluation with clear_isbn10=True keeps isbn13 and emits clearFlags.isbn10
+    raw = {
+        "id": 101,
+        "metadata": {
+            "title": "Sample Book",
+            "isbn10": "123456789X",
+            "isbn13": "9781234567897",
+            "publisher": "Test Press",
+        },
+    }
+    res_keep = evaluate_book_rules(raw, 1, [], clear_isbn10=False)
+    assert res_keep["changed"] is False
+    assert res_keep["before"]["isbn10"] == "123456789X"
+    assert res_keep["after"]["isbn10"] == "123456789X"
+    assert "isbn10" not in res_keep["writeback_clear_flags"]
+
+    res_clear = evaluate_book_rules(raw, 1, [], clear_isbn10=True)
+    assert res_clear["changed"] is True
+    assert res_clear["after"]["isbn10"] == ""
+    assert "isbn10" not in res_clear["transformed_raw"]["metadata"]
+    assert res_clear["transformed_raw"]["metadata"]["isbn13"] == "9781234567897"
+    assert res_clear["writeback_metadata"] == {"isbn10": ""}
+    assert res_clear["writeback_clear_flags"] == {"isbn10": True}
+
+    updated_up = merge_writeback_into_upstream(
+        raw, res_clear["writeback_metadata"], res_clear["writeback_clear_flags"]
+    )
+    assert "isbn10" not in updated_up["metadata"]
+    assert updated_up["metadata"]["isbn13"] == "9781234567897"
+
+    # 2. End-to-end DB + service + HTTP API tests
+    db = Database(str(tmp_path / "isbn10.db"))
+    await db.connect()
+    await db.upsert_libraries([
+        {"id": 1, "name": "Lib One", "paths": []},
+        {"id": 2, "name": "Lib Two", "paths": []},
+    ])
+    await db.upsert_series_batch([
+        {"id": "1-s1", "library_id": 1, "name": "S1", "slug": "s1", "books_count": 1},
+        {"id": "2-s2", "library_id": 2, "name": "S2", "slug": "s2", "books_count": 1},
+    ])
+    await db.upsert_books_batch([
+        {
+            "id": 11,
+            "series_id": "1-s1",
+            "library_id": 1,
+            "name": "Book 11",
+            "raw_json": json.dumps({"id": 11, "metadata": {"isbn10": "1111111111", "isbn13": "9781111111111"}}),
+            "upstream_raw_json": json.dumps({"id": 11, "metadata": {"isbn10": "1111111111", "isbn13": "9781111111111"}}),
+        },
+        {
+            "id": 22,
+            "series_id": "2-s2",
+            "library_id": 2,
+            "name": "Book 22",
+            "raw_json": json.dumps({"id": 22, "metadata": {"isbn10": "2222222222", "isbn13": "9782222222222"}}),
+            "upstream_raw_json": json.dumps({"id": 22, "metadata": {"isbn10": "2222222222", "isbn13": "9782222222222"}}),
+        },
+    ])
+
+    summary = await db.get_taxonomy_summary()
+    assert summary["isbn10_books_count"] == 2
+
+    svc = MetadataRuleService(db)
+    dry = await svc.clear_isbn10_books(writeback=True, library_id=1, dry_run=True)
+    assert dry["dry_run"] is True
+    assert dry["matched_books"] == 1
+    assert dry["cleared_books"] == 0
+
+    wb_calls = []
+
+    async def _fake_update(book_id, metadata, token=None, clear_flags=None):
+        wb_calls.append((book_id, metadata, clear_flags))
+        return {"id": book_id, "metadata": {"isbn10": None}}
+
+    monkeypatch.setattr(grimmory_client, "update_book_metadata", _fake_update)
+
+    from datetime import datetime, timedelta, timezone
+    from app.models.internal import UserSession
+
+    app = FastAPI()
+    app.include_router(get_admin_metadata_router(db, svc))
+    admin = UserSession(
+        user_id=1,
+        username="admin",
+        token="tok-admin",
+        is_admin=True,
+        assigned_library_ids=[],
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+
+    with (
+        patch("app.routers.admin_metadata.require_admin_session", new=AsyncMock(return_value=admin)),
+        patch("app.routers.admin_metadata.AuthService.get_current_user_optional", new=AsyncMock(return_value=admin)),
+    ):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # Verify /metadata renders the ISBN-10 cleanup controls
+            html = await client.get("/metadata")
+            assert html.status_code == 200
+            assert "meta-clear-isbn10" in html.text
+            assert "btn-clear-isbn10-grimmory" in html.text
+
+            # Proxy-only clear on library 1 leaves library 2 untouched and skips upstream writeback
+            r_local = await client.post(
+                "/admin/api/metadata/clear-isbn10",
+                json={"writeback": False, "library_id": 1},
+            )
+            assert r_local.status_code == 200
+            assert r_local.json()["cleared_books"] == 1
+            assert wb_calls == []
+            b11 = await db.get_book_by_id(11)
+            b11_meta = json.loads(b11["raw_json"])["metadata"]
+            assert "isbn10" not in b11_meta
+            assert b11_meta["isbn13"] == "9781111111111"
+
+            # Grimmory writeback clear on library 2 calls clearFlags={"isbn10": True}
+            r_wb = await client.post(
+                "/admin/api/metadata/clear-isbn10",
+                json={"writeback": True, "library_id": 2},
+            )
+            assert r_wb.status_code == 200
+            assert r_wb.json()["cleared_books"] == 1
+            assert r_wb.json()["written_back_books"] == 1
+            assert wb_calls == [(22, {"isbn10": ""}, {"isbn10": True})]
+            b22 = await db.get_book_by_id(22)
+            assert "isbn10" not in json.loads(b22["raw_json"])["metadata"]
+            assert "isbn10" not in json.loads(b22["upstream_raw_json"])["metadata"]
+
+            summary_after = await db.get_taxonomy_summary()
+            assert summary_after["isbn10_books_count"] == 0
+
+            # Toggle persistent config flag
+            orig_cfg = settings.config_path
+            monkeypatch.setattr(settings, "config_path", str(tmp_path / "cfg_isbn10.json"))
+            cfg_res = await client.post(
+                "/admin/api/metadata/config",
+                json={"metadata_clear_isbn10": True},
+            )
+            assert cfg_res.status_code == 200
+            assert cfg_res.json()["config"]["metadata_clear_isbn10"] is True
+            monkeypatch.setattr(settings, "config_path", orig_cfg)
+
+    await db.close()
+
+
 
 
 

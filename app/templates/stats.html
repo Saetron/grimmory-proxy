@@ -547,7 +547,7 @@
   <!-- Metadata Mapping by Provider -->
   {% set mp = stats.mapping_providers or {} %}
   {% set mp_rows = mp.get('providers') or [] %}
-  {% set mp_labels = {'mangabaka': 'MangaBaka', 'jnovel': 'J-Novel Club', 'bookwalker': 'BOOK☆WALKER', 'hanashi': 'Hanashi Media', 'mangapassion': 'Manga Passion', 'openlibrary': 'Open Library', 'googlebooks': 'Google Books', 'koakuma': 'Koakuma'} %}
+  {% set mp_labels = provider_labels or {} %}
   <div class="panel-card" style="margin-bottom: 2rem;">
     <div class="panel-header">
       <div>

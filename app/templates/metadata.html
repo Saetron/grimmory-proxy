@@ -116,18 +116,24 @@
     </div>
   </div>
 
-  <!-- Taxonomy Casing & Case-Duplicate Normalization -->
+  <!-- Taxonomy Casing, Case-Duplicate Normalization & ISBN-10 Cleanup -->
   {% set case_modes = meta_config.metadata_taxonomy_case_modes or {} %}
   <details class="panel-card" style="margin-bottom: 1.5rem;">
     <summary style="cursor: pointer; font-weight: 700; font-size: 0.92rem; color: var(--color-text-strong); list-style: none; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;">
-      <span>Automatic Capitalization &amp; Duplicate Merging</span>
-      <span class="chip-pill">Casing &amp; Case Duplicates</span>
+      <span>Automatic Capitalization, Duplicate Merging &amp; ISBN-10 Cleanup</span>
+      <span class="chip-pill">Casing, Duplicates &amp; ISBN-10</span>
     </summary>
     <div style="margin-top: 0.9rem; padding-top: 0.9rem; border-top: 1px solid var(--color-border);">
-      <label style="display: inline-flex; align-items: center; gap: 0.45rem; cursor: pointer; font-size: 0.85rem; margin-bottom: 0.9rem;">
-        <input type="checkbox" id="meta-merge-case-dups" {% if meta_config.metadata_merge_case_duplicates %}checked{% endif %}>
-        <span>Automatically merge identical tags, genres, moods, publishers, languages &amp; authors differing only by capitalization</span>
-      </label>
+      <div style="display: flex; flex-direction: column; gap: 0.45rem; margin-bottom: 0.9rem;">
+        <label style="display: inline-flex; align-items: center; gap: 0.45rem; cursor: pointer; font-size: 0.85rem;">
+          <input type="checkbox" id="meta-merge-case-dups" {% if meta_config.metadata_merge_case_duplicates %}checked{% endif %}>
+          <span>Automatically merge identical tags, genres, moods, publishers, languages &amp; authors differing only by capitalization</span>
+        </label>
+        <label style="display: inline-flex; align-items: center; gap: 0.45rem; cursor: pointer; font-size: 0.85rem;">
+          <input type="checkbox" id="meta-clear-isbn10" {% if meta_config.metadata_clear_isbn10 %}checked{% endif %}>
+          <span>Clear ISBN-10 from books during rule runs (removes <code>isbn10</code> locally and clears it in Grimmory on writeback; keeps ISBN-13)</span>
+        </label>
+      </div>
 
       <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 0.7rem; margin-bottom: 0.9rem;">
         {% for fkey, flabel in [('tag', 'Tags'), ('genre', 'Genres'), ('mood', 'Moods'), ('publisher', 'Publishers'), ('language', 'Languages'), ('author', 'Authors')] %}
@@ -148,6 +154,26 @@
       <div style="display: flex; align-items: center; gap: 0.65rem; flex-wrap: wrap;">
         <button type="button" id="btn-save-normalization" class="btn btn-primary btn-sm">Save Normalization Settings</button>
         <span style="font-size: 0.78rem; color: var(--color-text-muted);">Applied automatically after your custom rules.</span>
+      </div>
+
+      <div style="margin-top: 1rem; padding-top: 0.9rem; border-top: 1px solid var(--color-border);">
+        <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem;">
+          <div style="font-size: 0.85rem; font-weight: 700; color: var(--color-text-strong);">ISBN-10 Cleanup</div>
+          <span id="meta-isbn10-count" class="chip-pill">{{ "{:,}".format(summary.isbn10_books_count | default(0)) }} books with ISBN-10</span>
+        </div>
+        <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+          <select id="meta-clear-isbn10-lib" class="form-control" style="width: auto; min-width: 170px; font-size: 0.8rem; padding: 0.35rem 0.5rem;" aria-label="Library scope for ISBN-10 cleanup">
+            <option value="">All Libraries</option>
+            {% for lib in libraries %}
+              <option value="{{ lib.id }}">{{ lib.name }}</option>
+            {% endfor %}
+          </select>
+          <button type="button" id="btn-clear-isbn10-local" class="btn btn-secondary btn-sm">Clear ISBN-10 (Proxy Only)</button>
+          <button type="button" id="btn-clear-isbn10-grimmory" class="btn btn-danger-ghost btn-sm">Clear ISBN-10 in Grimmory</button>
+        </div>
+        <p style="font-size: 0.76rem; color: var(--color-text-muted); margin-top: 0.4rem;">
+          Removes only <code>isbn10</code> (via Grimmory <code>clearFlags.isbn10</code>) while leaving ISBN-13 and all other metadata untouched.
+        </p>
       </div>
     </div>
   </details>

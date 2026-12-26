@@ -611,11 +611,20 @@ def transform_taxonomy_case(value: str, mode: str) -> str:
     return value
 
 
+def _extract_isbn10(raw_book: Dict[str, Any]) -> str:
+    if not isinstance(raw_book, dict):
+        return ""
+    meta = raw_book.get("metadata") if isinstance(raw_book.get("metadata"), dict) else {}
+    raw_val = meta.get("isbn10") or raw_book.get("isbn10") or ""
+    return str(raw_val).strip()
+
+
 def has_active_taxonomy_normalization(
     case_modes: Optional[Dict[str, str]] = None,
     merge_case_duplicates: Optional[bool] = None,
+    clear_isbn10: Optional[bool] = None,
 ) -> bool:
-    """Returns True if any automatic casing mode or case-duplicate merging is enabled."""
+    """Returns True if any automatic casing mode, case-duplicate merging, or ISBN-10 clearing is enabled."""
     eff_modes = normalize_taxonomy_case_modes(
         settings.metadata_taxonomy_case_modes if case_modes is None else case_modes
     )
@@ -624,7 +633,12 @@ def has_active_taxonomy_normalization(
         if merge_case_duplicates is None
         else bool(merge_case_duplicates)
     )
-    return eff_merge or any(v != "none" for v in eff_modes.values())
+    eff_clear_isbn10 = (
+        bool(settings.metadata_clear_isbn10)
+        if clear_isbn10 is None
+        else bool(clear_isbn10)
+    )
+    return eff_merge or eff_clear_isbn10 or any(v != "none" for v in eff_modes.values())
 
 
 def _raw_field_has_case_dups(raw_book: Dict[str, Any], field_names: Tuple[str, ...]) -> bool:
@@ -968,6 +982,10 @@ def build_grimmory_writeback_payload(
         else:
             clear_flags["contentRating"] = True
 
+    if before.get("isbn10", "") != after.get("isbn10", "") and not after.get("isbn10", ""):
+        payload_meta["isbn10"] = ""
+        clear_flags["isbn10"] = True
+
     return payload_meta, clear_flags
 
 
@@ -1027,6 +1045,9 @@ def merge_writeback_into_upstream(
     if writeback_clear_flags and writeback_clear_flags.get("language"):
         up_meta.pop("language", None)
         updated_up.pop("language", None)
+    if writeback_clear_flags and writeback_clear_flags.get("isbn10"):
+        up_meta.pop("isbn10", None)
+        updated_up.pop("isbn10", None)
     return updated_up
 
 
@@ -1424,6 +1445,10 @@ def _canonicalize_book_raw(
         meta.pop("contentRating", None)
         meta.pop("content_rating", None)
 
+    if before.get("isbn10", "") != after.get("isbn10", "") and not after.get("isbn10", ""):
+        meta.pop("isbn10", None)
+        transformed.pop("isbn10", None)
+
     for stale_meta_key in ("author", "tag", "keywords", "categories", "category", "genre", "mood"):
         meta.pop(stale_meta_key, None)
     for stale_top_key in (
@@ -1445,6 +1470,7 @@ def evaluate_book_rules(
     case_modes: Optional[Dict[str, str]] = None,
     case_canonical_map: Optional[Dict[str, Dict[str, str]]] = None,
     merge_case_duplicates: Optional[bool] = None,
+    clear_isbn10: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Evaluates ordered metadata rules against a single book's raw metadata dictionary.
@@ -1459,6 +1485,7 @@ def evaluate_book_rules(
     before_description = extract_summary(raw_book)
     before_age = extract_age_rating(raw_book)
     before_content = extract_content_rating(raw_book)
+    before_isbn10 = _extract_isbn10(raw_book)
 
     state: Dict[str, Any] = {
         "author": [dict(a) for a in before_authors],
@@ -1650,6 +1677,13 @@ def evaluate_book_rules(
     )
     _apply_normalization_to_state(state, eff_case_modes, case_canonical_map)
 
+    eff_clear_isbn10 = (
+        bool(settings.metadata_clear_isbn10)
+        if clear_isbn10 is None
+        else bool(clear_isbn10)
+    )
+    after_isbn10 = "" if eff_clear_isbn10 else before_isbn10
+
     before = {
         "authors": before_authors,
         "tags": before_tags,
@@ -1660,6 +1694,7 @@ def evaluate_book_rules(
         "description": before_description,
         "age_rating": before_age,
         "content_rating": before_content,
+        "isbn10": before_isbn10,
     }
     after = {
         "authors": state["author"],
@@ -1671,6 +1706,7 @@ def evaluate_book_rules(
         "description": state["description"],
         "age_rating": state["age_rating"],
         "content_rating": state["content_rating"],
+        "isbn10": after_isbn10,
     }
     raw_dup_fields = {
         f
@@ -2722,6 +2758,95 @@ class MetadataRuleService:
             "status": "started",
             "mode": "writeback" if writeback else "local",
             "message": "Metadata rule job started.",
+        }
+
+    async def clear_isbn10_books(
+        self,
+        writeback: bool = True,
+        library_id: Optional[int] = None,
+        dry_run: bool = False,
+        token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Clears `isbn10` from active books locally (preserving `isbn13` and all other fields)
+        and optionally sends `clearFlags: {"isbn10": true}` to upstream Grimmory.
+        """
+        matched_books = 0
+        sample_books: List[Dict[str, Any]] = []
+        book_updates: List[Tuple[str, str, Optional[int], int]] = []
+        writeback_queue: List[Tuple[int, Dict[str, Any], Dict[str, bool], Dict[str, Any]]] = []
+
+        async for row in self.db.iter_active_books_for_rules(batch_size=500):
+            row_lib_id = int(row.get("library_id") or 1)
+            if library_id is not None and row_lib_id != int(library_id):
+                continue
+            raw_dict = parse_raw_json(row.get("raw_json") or "{}")
+            up_str = row.get("upstream_raw_json") or row.get("raw_json") or "{}"
+            up_dict = parse_raw_json(up_str)
+            local_isbn10 = _extract_isbn10(raw_dict)
+            up_isbn10 = _extract_isbn10(up_dict)
+            if not local_isbn10 and not up_isbn10:
+                continue
+
+            bid = int(row["id"])
+            matched_books += 1
+            if len(sample_books) < 25:
+                sample_books.append({
+                    "book_id": bid,
+                    "book_name": row.get("name") or f"Book {bid}",
+                    "library_id": row_lib_id,
+                    "isbn10": local_isbn10 or up_isbn10,
+                })
+            if dry_run:
+                continue
+
+            cleaned_raw = dict(raw_dict)
+            orig_meta = cleaned_raw.get("metadata")
+            if isinstance(orig_meta, dict):
+                meta_copy = dict(orig_meta)
+                meta_copy.pop("isbn10", None)
+                cleaned_raw["metadata"] = meta_copy
+            cleaned_raw.pop("isbn10", None)
+
+            book_updates.append((json.dumps(cleaned_raw), up_str, extract_age_rating(cleaned_raw), bid))
+            if writeback:
+                updated_up = merge_writeback_into_upstream(
+                    up_dict,
+                    {"isbn10": ""},
+                    {"isbn10": True},
+                )
+                writeback_queue.append((bid, {"isbn10": ""}, {"isbn10": True}, updated_up))
+
+        if dry_run:
+            return {
+                "dry_run": True,
+                "library_id": library_id,
+                "matched_books": matched_books,
+                "cleared_books": 0,
+                "written_back_books": 0,
+                "error_count": 0,
+                "sample_books": sample_books,
+            }
+
+        if book_updates:
+            await self.db.apply_book_rule_updates(book_updates, [])
+
+        written = 0
+        errors = 0
+        if writeback and writeback_queue:
+            written, errors = await self.push_writebacks(writeback_queue, token=token)
+
+        from app.services.memory import release_memory
+
+        release_memory(clear_caches=False)
+        return {
+            "dry_run": False,
+            "library_id": library_id,
+            "matched_books": matched_books,
+            "cleared_books": len(book_updates),
+            "written_back_books": written,
+            "error_count": errors,
+            "sample_books": sample_books,
         }
 
 

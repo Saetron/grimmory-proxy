@@ -1602,3 +1602,688 @@ async def test_apply_bookwalker_series_mapping_respects_per_field_precedence(tmp
     assert bm["genres"] == ["MB Genre"]
 
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_provider_registry_single_registration_extensibility(tmp_path):
+    from app.config import (
+        normalize_mapping_field_provider_priority,
+        normalize_mapping_library_providers,
+        normalize_mapping_provider_priority,
+    )
+    from app.services.metadata_providers import (
+        BaseMetadataProvider,
+        MetadataCandidate,
+        get_default_provider_names,
+        get_provider_descriptors,
+        get_provider_labels,
+        get_provider_names,
+        get_series_volume_mapping_provider_names,
+        register_provider,
+        unregister_provider,
+    )
+
+    assert "hanashi" in get_provider_names()
+    assert set(get_default_provider_names()) == {"mangabaka", "jnovel", "bookwalker"}
+    assert get_provider_labels()["bookwalker"] == "BOOK☆WALKER"
+    assert set(get_series_volume_mapping_provider_names()) == {"bookwalker", "hanashi", "jncnina"}
+    assert any(d["name"] == "hanashi" and d["supports_series_volume_mapping"] for d in get_provider_descriptors())
+
+    closed_flag = {"closed": False}
+
+    class DemoPressProvider(BaseMetadataProvider):
+        name = "demopress"
+        label = "Demo Press"
+        url_prefixes = ("demopress:",)
+        domain_hint = "demopress.example"
+        supported_target_types = ("series", "book")
+        default_enabled = False
+        manual_search_order = 25
+        supports_series_volume_mapping = True
+
+        @staticmethod
+        def parse_url_info(url: str):
+            raw = str(url or "").strip().lower()
+            if raw.startswith("demopress:series:") or "/series/" in raw:
+                return ("series", raw.rsplit("/", 1)[-1].rsplit(":", 1)[-1])
+            if raw.startswith("demopress:volume:") or "/volume/" in raw:
+                return ("volume", raw.rsplit("/", 1)[-1].rsplit(":", 1)[-1])
+            return None
+
+        def supports_url(self, url: str) -> bool:
+            low = str(url or "").strip().lower()
+            return low.startswith("demopress:") or "demopress.example/" in low
+
+        async def search(self, query: str, target_type: str = "series", volume_number=None, limit: int = 5):
+            return [
+                MetadataCandidate(
+                    provider="demopress",
+                    external_id="demo-1",
+                    url="https://demopress.example/series/demo-1",
+                    title=query,
+                    series_name=query,
+                    publisher="Demo Press",
+                    confidence=0.95,
+                )
+            ]
+
+        async def fetch_by_url(self, url: str, target_type: str = "series", volume_number=None):
+            info = self.parse_url_info(url)
+            if not info:
+                return None
+            kind, eid = info
+            return MetadataCandidate(
+                provider="demopress",
+                external_id=eid,
+                url=f"https://demopress.example/{kind}/{eid}",
+                title="Demo Series" if kind == "series" else "Demo Vol. 1",
+                series_name="Demo Series",
+                publisher="Demo Press",
+                isbn="" if kind == "series" else "978-1-55555-555-0",
+                confidence=1.0,
+                match_type=kind,
+            )
+
+        async def fetch_series_entries(self, series_url: str):
+            return {
+                "series_candidate": await self.fetch_by_url(series_url, target_type="series"),
+                "entries": [
+                    {
+                        "kind": "volume",
+                        "external_id": "v1",
+                        "url": "https://demopress.example/volume/v1",
+                        "label": "Demo Vol. 1",
+                        "number": 1.0,
+                    }
+                ],
+            }
+
+        async def close(self) -> None:
+            closed_flag["closed"] = True
+
+    register_provider(DemoPressProvider)
+    db = Database(str(tmp_path / "demo_registry.db"))
+    try:
+        assert "demopress" in get_provider_names()
+        assert get_provider_labels()["demopress"] == "Demo Press"
+        assert "demopress" in get_series_volume_mapping_provider_names()
+        assert normalize_mapping_library_providers({"1": ["demopress", "bogus"]}) == {"1": ["demopress"]}
+        assert normalize_mapping_provider_priority(["demopress", "bookwalker"]) == ["demopress", "bookwalker"]
+        assert normalize_mapping_field_provider_priority({"isbn": ["demopress"]}) == {"isbn": ["demopress"]}
+
+        await db.connect()
+        await db.upsert_libraries([{"id": 1, "name": "Light Novels", "paths": []}])
+        await db.upsert_series_batch([
+            {"id": "1-demo", "library_id": 1, "name": "Demo Series", "slug": "demo", "books_count": 1},
+        ])
+        await db.upsert_books_batch([
+            {
+                "id": 9901,
+                "series_id": "1-demo",
+                "library_id": 1,
+                "name": "Demo Vol. 1",
+                "number": 1.0,
+                "book_type": "EPUB",
+                "raw_json": json.dumps({"id": 9901, "metadata": {"title": "Demo Vol. 1"}}),
+            }
+        ])
+
+        svc = MetadataMappingService(db, MetadataRuleService(db))
+        assert "demopress" in svc.providers
+
+        # Direct shorthand URL routes automatically through registry & triggers volume mapping
+        mm = await svc.manual_match_by_url("series", "1-demo", "demopress:series:demo-1")
+        assert mm["needs_bookwalker_series_mapping"] is True
+        qid = int(mm["item"]["id"])
+
+        plan = await svc.get_bookwalker_series_mapping_plan(qid)
+        assert plan["provider"] == "demopress"
+        assert plan["books"][0]["suggested_url"] == "https://demopress.example/volume/v1"
+
+        applied = await svc.apply_bookwalker_series_mapping(
+            queue_id=qid,
+            mappings=[{"book_id": 9901, "url": "https://demopress.example/volume/v1"}],
+            merge_mode="fill_missing",
+            apply_rules=False,
+            writeback=False,
+        )
+        assert applied["status"] == "applied"
+        saved_map = await db.get_book_provider_mappings_for_series("1-demo", "demopress")
+        assert saved_map[9901] == "https://demopress.example/volume/v1"
+
+        # Unlink cleans up both series link and per-volume mappings generically
+        unl = await svc.unlink_provider("series", "1-demo", "demopress")
+        assert unl["removed_link"] is True
+        assert unl["removed_volumes"] == 1
+
+        # UI pages and status API pick up the registered provider dynamically
+        app = FastAPI()
+        app.include_router(get_admin_router(db, None, None, None))
+        app.include_router(get_admin_mapping_router(db, svc))
+        with (
+            patch("app.routers.admin_mapping.require_admin_session", new=AsyncMock(return_value=_admin_user())),
+            patch("app.routers.admin_webui.require_admin_session", new=AsyncMock(return_value=_admin_user())),
+            patch("app.routers.admin_mapping.AuthService.get_current_user_optional", new=AsyncMock(return_value=_admin_user())),
+            patch("app.routers.admin_webui.AuthService.get_current_user_optional", new=AsyncMock(return_value=_admin_user())),
+        ):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                st = await client.get("/admin/api/mapping/status")
+                assert st.status_code == 200
+                st_data = st.json()
+                assert "demopress" in st_data["all_providers"]
+                assert st_data["provider_labels"]["demopress"] == "Demo Press"
+                assert any(d["name"] == "demopress" for d in st_data["provider_descriptors"])
+
+                for route in ("/mapping", "/admin/settings", "/stats"):
+                    r = await client.get(route)
+                    assert r.status_code == 200
+                    assert "Demo Press" in r.text or route == "/stats"
+
+        await svc.close()
+        assert closed_flag["closed"] is True
+    finally:
+        unregister_provider("demopress")
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_jncnina_provider_series_volume_mapping_and_locale(tmp_path):
+    import httpx
+    from app.services.metadata_providers.base import clean_search_title, extract_volume_number
+    from app.services.metadata_providers.jncnina import JncNinaProvider
+
+    # Verify DE/FR volume helpers
+    assert extract_volume_number("Makeine: Too Many Loosing Heroines!, Band 01") == 1.0
+    assert extract_volume_number("Mushoku Tensei, Tome 3") == 3.0
+    assert extract_volume_number("Serie Bd. 12") == 12.0
+    assert clean_search_title("Makeine: Too Many Loosing Heroines!, Band 01") == "Makeine: Too Many Loosing Heroines!"
+    assert clean_search_title("Mushoku Tensei Tome 3") == "Mushoku Tensei"
+
+    # URL parsing (series, read, shorthand, locale)
+    assert JncNinaProvider.parse_url_info(
+        "https://jnc-nina.eu/de/series/makeine-too-many-loosing-heroines-light-novel"
+    ) == ("series", "makeine-too-many-loosing-heroines-light-novel")
+    assert JncNinaProvider.parse_url_info(
+        "https://jnc-nina.eu/fr/series/mushoku-tensei-nouvelle-vie-nouvelle-chance"
+    ) == ("series", "mushoku-tensei-nouvelle-vie-nouvelle-chance")
+    assert JncNinaProvider.parse_url_info(
+        "https://jnc-nina.eu/de/read/makeine-too-many-loosing-heroines-band-01"
+    ) == ("volume", "makeine-too-many-loosing-heroines-band-01")
+    assert JncNinaProvider.parse_url_info("jncnina:series:makeine-too-many-loosing-heroines-light-novel") == (
+        "series",
+        "makeine-too-many-loosing-heroines-light-novel",
+    )
+    assert JncNinaProvider.parse_url_info("jnc-nina:volume:makeine-too-many-loosing-heroines-band-01") == (
+        "volume",
+        "makeine-too-many-loosing-heroines-band-01",
+    )
+
+    makeine_series = {
+        "id": "SER-JYR6KWA",
+        "type": "NOVEL",
+        "title": "Makeine: Too Many Loosing Heroines!",
+        "shortTitle": "Makeine: Too Many Loosing Heroines! (Light Novel)",
+        "originalTitle": "負けヒロインが多すぎる!",
+        "slug": "makeine-too-many-loosing-heroines-light-novel",
+        "description": "Ich, Kazuhiko Nukumizu, beobachtete die Verlierer-Heldinnen.",
+        "tags": ["Shonen", "Anime", "Romance", "Drama", "RomCom", "Liebe", "Schule"],
+        "ageRating": 12,
+    }
+    makeine_volumes = [
+        {
+            "id": "VOL-OUZVCJQ",
+            "title": "Makeine: Too Many Loosing Heroines!, Band 01",
+            "shortTitle": "Band 1",
+            "slug": "makeine-too-many-loosing-heroines-band-01",
+            "number": 1,
+            "originalPublisher": "Dokico",
+            "label": "Dokico",
+            "publishing": "2026-12-21T23:00:00Z",
+            "description": "Band 1 Beschreibung.",
+            "creators": [
+                {"name": "Andre Podzierski", "role": "TRANSLATOR"},
+                {"name": "Takibi Amamori", "role": "AUTHOR"},
+                {"name": "Imigimuru", "role": "ILLUSTRATOR"},
+            ],
+        },
+        {
+            "id": "VOL-BAND2",
+            "title": "Makeine: Too Many Loosing Heroines!, Band 02",
+            "shortTitle": "Band 2",
+            "slug": "makeine-too-many-loosing-heroines-band-02",
+            "number": 2,
+            "originalPublisher": "Dokico",
+            "label": "Dokico",
+            "publishing": "2027-02-15T23:00:00Z",
+            "description": "Band 2 Beschreibung.",
+            "creators": [{"name": "Takibi Amamori", "role": "AUTHOR"}],
+        },
+    ]
+    fr_series = {
+        "id": "SER-73YN4BQ",
+        "type": "NOVEL",
+        "title": "Mushoku Tensei : Nouvelle vie, nouvelle chance",
+        "shortTitle": "mushoku-tensei-fr",
+        "slug": "mushoku-tensei-nouvelle-vie-nouvelle-chance",
+        "description": "Un no-life de 34 ans...",
+        "tags": ["isekai", "aventure", "Réincarnation"],
+        "ageRating": 16,
+    }
+    fr_volumes = [
+        {
+            "id": "VOL-FR1",
+            "title": "Mushoku Tensei Tome 1",
+            "shortTitle": "Tome 1",
+            "slug": "mushoku-tensei-nouvelle-vie-nouvelle-chance-tome-1",
+            "number": 1,
+            "label": "JNC Nina",
+            "publishing": "2024-07-26T22:00:00Z",
+            "creators": [{"name": "Rifujin na Magonote", "role": "AUTHOR"}],
+        }
+    ]
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/app/v2/series":
+            q = (request.url.params.get("query") or "").lower()
+            items = [fr_series] if "mushoku" in q else [makeine_series]
+            return httpx.Response(200, json={"series": items})
+        if path == "/app/v2/series/makeine-too-many-loosing-heroines-light-novel":
+            return httpx.Response(200, json=makeine_series)
+        if path == "/app/v2/series/makeine-too-many-loosing-heroines-light-novel/volumes":
+            return httpx.Response(200, json={"volumes": makeine_volumes})
+        if path == "/app/v2/volumes/makeine-too-many-loosing-heroines-band-01":
+            return httpx.Response(200, json=makeine_volumes[0])
+        if path == "/app/v2/series/mushoku-tensei-nouvelle-vie-nouvelle-chance/volumes":
+            return httpx.Response(200, json={"volumes": fr_volumes})
+        return httpx.Response(404, json={"error": "not found"})
+
+    mock_client = httpx.AsyncClient(
+        base_url="https://api.jnc-nina.eu",
+        transport=httpx.MockTransport(_handler),
+    )
+    prov = JncNinaProvider(http_client=mock_client, min_request_interval=0.0)
+
+    # Search German + French
+    res_de = await prov.search("Makeine", target_type="series")
+    assert len(res_de) == 1
+    assert res_de[0].provider == "jncnina"
+    assert res_de[0].language == "de"
+    assert res_de[0].publisher == "Dokico"
+    assert res_de[0].age_rating == 12
+    assert res_de[0].genres == ["Light Novel"]
+    assert res_de[0].authors == ["Takibi Amamori"]
+    assert "RomCom" in res_de[0].tags
+
+    res_fr = await prov.search("Mushoku Tensei", target_type="series")
+    assert len(res_fr) == 1
+    assert res_fr[0].language == "fr"
+    assert res_fr[0].url == "https://jnc-nina.eu/fr/series/mushoku-tensei-nouvelle-vie-nouvelle-chance"
+
+    # End-to-end volume mapping via MetadataMappingService
+    db = Database(str(tmp_path / "jncnina.db"))
+    await db.connect()
+    await db.upsert_libraries([{"id": 1, "name": "Light Novels", "paths": []}])
+    await db.upsert_series_batch([
+        {"id": "1-mk", "library_id": 1, "name": "Makeine: Too Many Loosing Heroines!", "slug": "mk", "books_count": 1},
+    ])
+    await db.upsert_books_batch([
+        {
+            "id": 7701,
+            "series_id": "1-mk",
+            "library_id": 1,
+            "name": "Makeine: Too Many Loosing Heroines!, Band 01",
+            "number": 1.0,
+            "book_type": "EPUB",
+            "raw_json": json.dumps({"id": 7701, "metadata": {"title": "Makeine Band 01"}}),
+        }
+    ])
+
+    svc = MetadataMappingService(db, MetadataRuleService(db))
+    svc.providers["jncnina"] = prov
+
+    mm = await svc.manual_match_by_url(
+        "series",
+        "1-mk",
+        "https://jnc-nina.eu/de/series/makeine-too-many-loosing-heroines-light-novel",
+    )
+    assert mm["needs_bookwalker_series_mapping"] is True
+    qid = int(mm["item"]["id"])
+
+    plan = await svc.get_bookwalker_series_mapping_plan(qid)
+    assert plan["provider"] == "jncnina"
+    assert plan["books"][0]["suggested_url"] == "https://jnc-nina.eu/de/read/makeine-too-many-loosing-heroines-band-01"
+
+    applied = await svc.apply_bookwalker_series_mapping(
+        queue_id=qid,
+        mappings=[{"book_id": 7701, "url": "https://jnc-nina.eu/de/read/makeine-too-many-loosing-heroines-band-01"}],
+        merge_mode="fill_missing",
+        apply_rules=False,
+        writeback=False,
+    )
+    assert applied["status"] == "applied"
+    saved_map = await db.get_book_provider_mappings_for_series("1-mk", "jncnina")
+    assert saved_map[7701] == "https://jnc-nina.eu/de/read/makeine-too-many-loosing-heroines-band-01"
+    b7701 = await db.get_book_by_id(7701)
+    bm = json.loads(b7701["raw_json"])["metadata"]
+    assert bm["publisher"] == "Dokico"
+    assert bm["language"] == "de"
+    assert bm["ageRating"] == 12
+    assert bm["publishedDate"] == "2026-12-21"
+    assert bm["description"] == "Band 1 Beschreibung."
+
+    await mock_client.aclose()
+    await db.close()
+
+
+def test_nhentai_provider_registry_and_url_normalization():
+    from app.services.metadata_providers.nhentai import NhentaiProvider, extract_nhentai_url_from_book_raw
+    from app.services.metadata_providers.registry import get_default_provider_names, get_provider_names
+
+    assert "nhentai" in get_provider_names()
+    assert "nhentai" not in get_default_provider_names()
+
+    prov = NhentaiProvider()
+    assert prov.extract_gallery_id_from_url("https://nhentai.net/g/708907/") == "708907"
+    assert prov.extract_gallery_id_from_url("http://www.nhentai.net/g/708907") == "708907"
+    assert prov.extract_gallery_id_from_url("https://nhentai.net/g/708907/1/") == "708907"
+    assert prov.extract_gallery_id_from_url("nhentai.net/g/708907/") == "708907"
+    assert prov.extract_gallery_id_from_url("www.nhentai.net/g/708907") == "708907"
+    assert prov.extract_gallery_id_from_url("nhentai:708907") == "708907"
+    assert prov.extract_gallery_id_from_url("https://example.com/g/708907/") is None
+    assert prov.extract_gallery_id_from_url("https://nhentai.net/tag/artbook/") is None
+
+    assert prov.normalize_gallery_url("nhentai.net/g/708907") == "https://nhentai.net/g/708907/"
+    assert prov.normalize_gallery_url("nhentai:708907") == "https://nhentai.net/g/708907/"
+    assert prov.supports_url("https://nhentai.net/g/708907/") is True
+    assert prov.supports_url("https://koakuma.moe/g/708907") is False
+
+    # comicMetadata.webLink with multiple URLs
+    assert (
+        extract_nhentai_url_from_book_raw(
+            {"metadata": {"comicMetadata": {"webLink": "https://example.com/other, nhentai.net/g/708907/"}}},
+            prov,
+        )
+        == "https://nhentai.net/g/708907/"
+    )
+    # comicInfo.web fallback
+    assert (
+        extract_nhentai_url_from_book_raw(
+            {"metadata": {"comicInfo": {"web": "https://www.nhentai.net/g/708907/12/"}}},
+            prov,
+        )
+        == "https://nhentai.net/g/708907/"
+    )
+    # Non-matching URL
+    assert (
+        extract_nhentai_url_from_book_raw(
+            {"metadata": {"comicMetadata": {"webLink": "https://koakuma.moe/g/92511"}}},
+            prov,
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_nhentai_provider_v2_fetch_and_search(monkeypatch):
+    import httpx
+    from app.services.metadata_mapping import classify_candidate_media_type
+    from app.services.metadata_providers.nhentai import NhentaiProvider
+
+    captured_headers = []
+    captured_paths = []
+
+    gallery_708907 = {
+        "id": 708907,
+        "media_id": "4430585",
+        "title": {
+            "english": "[Miyasaka Miyu] Douceur Ruban -Miyasaka Miyu Gashuu-",
+            "japanese": "[宮坂みゆ] Douceur Ruban -宮坂みゆ画集-",
+            "pretty": "Douceur Ruban -Miyasaka Miyu Gashuu-",
+        },
+        "scanlator": "TestScan",
+        "upload_date": 1798201359,
+        "num_pages": 125,
+        "num_favorites": 101,
+        "tags": [
+            {"id": 6346, "type": "language", "name": "translated", "slug": "translated", "url": "/language/translated/", "count": 1},
+            {"id": 6347, "type": "language", "name": "japanese", "slug": "japanese", "url": "/language/japanese/", "count": 1},
+            {"id": 33173, "type": "category", "name": "manga", "slug": "manga", "url": "/category/manga/", "count": 1},
+            {"id": 20905, "type": "tag", "name": "full color", "slug": "full-color", "url": "/tag/full-color/", "count": 1},
+            {"id": 27378, "type": "tag", "name": "artbook", "slug": "artbook", "url": "/tag/artbook/", "count": 1},
+            {"id": 999, "type": "parody", "name": "original", "slug": "original", "url": "/parody/original/", "count": 1},
+            {"id": 19464, "type": "artist", "name": "miyasaka miyu", "slug": "miyasaka-miyu", "url": "/artist/miyasaka-miyu/", "count": 1},
+            {"id": 2222, "type": "group", "name": "canvas garden", "slug": "canvas-garden", "url": "/group/canvas-garden/", "count": 1},
+        ],
+    }
+
+    gallery_non_h = {
+        "id": 999001,
+        "media_id": "111222",
+        "title": {"english": "[Circle X (Artist Y)] Safe Book", "japanese": "", "pretty": "Safe Book"},
+        "upload_date": 1700000000,
+        "num_pages": 24,
+        "num_favorites": 5,
+        "tags": [
+            {"id": 1, "type": "category", "name": "non-h", "slug": "non-h", "url": "/category/non-h/", "count": 1},
+            {"id": 2, "type": "language", "name": "english", "slug": "english", "url": "/language/english/", "count": 1},
+        ],
+    }
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured_headers.append(dict(request.headers))
+        captured_paths.append(request.url.path + (f"?{request.url.query.decode()}" if request.url.query else ""))
+        if request.url.path == "/api/v2/galleries/708907":
+            return httpx.Response(200, json=gallery_708907)
+        if request.url.path == "/api/v2/galleries/999001":
+            return httpx.Response(200, json=gallery_non_h)
+        if request.url.path == "/api/v2/galleries/404":
+            return httpx.Response(404, json={"error": "not found"})
+        if request.url.path == "/api/v2/galleries/403":
+            return httpx.Response(403, text="Forbidden")
+        if request.url.path == "/api/v2/search":
+            return httpx.Response(
+                200,
+                json={
+                    "result": [
+                        {
+                            "id": 708907,
+                            "media_id": "4430585",
+                            "english_title": "[Miyasaka Miyu] Douceur Ruban -Miyasaka Miyu Gashuu-",
+                            "japanese_title": "[宮坂みゆ] Douceur Ruban -宮坂みゆ画集-",
+                            "thumbnail": "galleries/4430585/thumb.webp",
+                            "thumbnail_width": 250,
+                            "thumbnail_height": 354,
+                            "num_pages": 125,
+                            "num_favorites": 101,
+                            "tag_ids": [6346, 19464],
+                        }
+                    ],
+                    "num_pages": 1,
+                    "per_page": 25,
+                    "total": 1,
+                },
+            )
+        return httpx.Response(404, json={"error": "unexpected"})
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    monkeypatch.setattr(settings, "nhentai_api_key", "")
+    prov = NhentaiProvider(http_client=mock_client, min_request_interval=0.0)
+
+    # Unauthenticated fetch works without Authorization header
+    cand = await prov.fetch_by_url("https://nhentai.net/g/708907/", target_type="book")
+    assert cand is not None
+    assert cand.provider == "nhentai"
+    assert cand.external_id == "708907"
+    assert cand.url == "https://nhentai.net/g/708907/"
+    assert cand.title == "[Miyasaka Miyu] Douceur Ruban -Miyasaka Miyu Gashuu-"
+    assert cand.authors == ["miyasaka miyu", "canvas garden"]
+    assert cand.language == "ja"
+    assert cand.genres == ["Manga"]
+    assert "full color" in cand.tags and "artbook" in cand.tags and "original" in cand.tags
+    assert cand.age_rating == 18
+    assert cand.content_rating == "EXPLICIT"
+    assert cand.published_date == "2026-12-25"
+    assert cand.extra["pages"] == 125
+    assert cand.extra["media_id"] == "4430585"
+    assert "authorization" not in captured_headers[-1]
+    assert classify_candidate_media_type(cand) == "doujinshi"
+
+    # Optional API key sends Authorization: Key <key> (NOT Bearer)
+    monkeypatch.setattr(settings, "nhentai_api_key", "nh_secret_key")
+    non_h = await prov.fetch_by_url("nhentai:999001", target_type="book")
+    assert non_h is not None
+    assert non_h.authors == ["Artist Y", "Circle X"]
+    assert non_h.language == "en"
+    assert non_h.genres == ["Non-H"]
+    assert non_h.age_rating is None
+    assert non_h.content_rating is None
+    assert captured_headers[-1].get("authorization") == "Key nh_secret_key"
+
+    # 404 returns None; 403 raises RuntimeError
+    assert await prov.fetch_by_url("nhentai:404") is None
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        await prov.fetch_by_url("nhentai:403")
+
+    # Numeric search shortcuts straight to gallery fetch
+    id_results = await prov.search("708907")
+    assert len(id_results) == 1
+    assert id_results[0].external_id == "708907"
+
+    # Title search hits /api/v2/search then enriches via /api/v2/galleries/{id}
+    title_results = await prov.search("Douceur Ruban")
+    assert len(title_results) == 1
+    assert title_results[0].authors == ["miyasaka miyu", "canvas garden"]
+    assert any(p.startswith("/api/v2/search?") for p in captured_paths)
+
+    await mock_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_nhentai_weblink_auto_link_and_api_endpoint(tmp_path, monkeypatch):
+    from app.services.metadata_providers.base import MetadataCandidate
+
+    db = Database(str(tmp_path / "nhentai_wl.db"))
+    await db.connect()
+    await db.upsert_libraries([{"id": 1, "name": "Doujin", "paths": []}])
+    await db.upsert_series_batch([
+        {"id": "1-nh1", "library_id": 1, "name": "Sample NH Series", "slug": "sample-nh", "books_count": 2},
+    ])
+    await db.upsert_books_batch([
+        {
+            "id": 6001,
+            "series_id": "1-nh1",
+            "library_id": 1,
+            "name": "Sample NH Book 1",
+            "number": 1.0,
+            "book_type": "CBZ",
+            "raw_json": json.dumps({
+                "id": 6001,
+                "metadata": {
+                    "title": "Sample NH Book 1",
+                    "comicMetadata": {"webLink": "https://nhentai.net/g/708907/"},
+                },
+            }),
+        },
+        {
+            "id": 6002,
+            "series_id": "1-nh1",
+            "library_id": 1,
+            "name": "Sample NH Book 2",
+            "number": 2.0,
+            "book_type": "CBZ",
+            "raw_json": json.dumps({
+                "id": 6002,
+                "metadata": {
+                    "title": "Sample NH Book 2",
+                    "comicInfo": {"web": "nhentai.net/g/708908"},
+                },
+            }),
+        },
+    ])
+
+    rules_svc = MetadataRuleService(db)
+    svc = MetadataMappingService(db, rules_svc)
+
+    # 1. Works without API key!
+    monkeypatch.setattr(settings, "nhentai_api_key", "")
+    monkeypatch.setattr(settings, "mapping_auto_link_nhentai_weblink", False)
+    res_disabled = await svc.queue_nhentai_weblink_books(auto_start_worker=False)
+    assert res_disabled["skipped_reason"] == "disabled"
+    assert res_disabled["queued"] == 0
+
+    # 2. Enabled without API key: queues both
+    monkeypatch.setattr(settings, "mapping_auto_link_nhentai_weblink", True)
+    monkeypatch.setattr(settings, "mapping_auto_apply_manual_url", True)
+
+    async def _fake_fetch(url, target_type="book", volume_number=None):
+        gid = "708907" if "708907" in url else "708908"
+        return MetadataCandidate(
+            provider="nhentai",
+            external_id=gid,
+            url=f"https://nhentai.net/g/{gid}/",
+            title=f"NH Gallery {gid}",
+            authors=["miyasaka miyu"],
+            tags=["artbook"],
+            confidence=1.0,
+            match_type="book",
+        )
+
+    res_q = await svc.queue_nhentai_weblink_books(auto_start_worker=False)
+    assert res_q["matched"] == 2
+    assert res_q["queued"] == 2
+
+    q1 = await db.get_mapping_queue_item_by_target("book", "6001")
+    q2 = await db.get_mapping_queue_item_by_target("book", "6002")
+    assert q1 is not None and q1["status"] == "pending_fetch"
+    assert q2 is not None and q2["status"] == "pending_fetch"
+
+    # Reject q2 for 708908 -> subsequent scan skips it
+    await db.update_mapping_queue_item(int(q2["id"]), {"status": "rejected"})
+    res_re = await svc.queue_nhentai_weblink_books(auto_start_worker=False)
+    assert res_re["skipped_existing"] == 2
+    assert res_re["queued"] == 0
+
+    # Fetch q1 and approve (simulating auto-apply)
+    with patch.object(svc.nhentai_provider, "fetch_by_url", side_effect=_fake_fetch):
+        fetched = await svc.fetch_item(int(q1["id"]))
+        assert fetched["status"] == "pending_review"
+        assert fetched["proposed_metadata"]["extra"]["crossmatch_source"] == "weblink"
+        approval = await svc.approve_item(int(q1["id"]), merge_mode="fill_missing", apply_rules=False, writeback=False)
+        assert approval["status"] == "applied"
+
+    links = await db.get_target_provider_links("book", "6001")
+    assert len(links) == 1
+    assert links[0]["provider"] == "nhentai"
+    assert links[0]["match_source"] == "auto_weblink"
+
+    # API endpoints: scan-nhentai-weblinks returns 200 even without API key, and preferences toggle persists
+    cfg_path = tmp_path / "cfg_nh.json"
+    monkeypatch.setattr(settings, "config_path", str(cfg_path))
+    app = FastAPI()
+    app.include_router(get_admin_router(db, None, None, None))
+    app.include_router(get_admin_mapping_router(db, svc))
+    with (
+        patch("app.routers.admin_mapping.require_admin_session", new=AsyncMock(return_value=_admin_user())),
+        patch("app.routers.admin_webui.require_admin_session", new=AsyncMock(return_value=_admin_user())),
+        patch.object(svc, "start_worker", return_value={"status": "started"}),
+    ):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            rs = await client.get("/admin/api/series/search")
+            assert rs.status_code == 200
+            provs = [p["provider"] for p in rs.json()["series"][0]["mapped_providers"]]
+            assert "nhentai" in provs
+
+            r200 = await client.post("/admin/api/mapping/scan-nhentai-weblinks")
+            assert r200.status_code == 200
+            assert "counts" in r200.json()
+
+            rp = await client.post(
+                "/admin/api/mapping/preferences",
+                json={"mapping_auto_link_nhentai_weblink": False},
+            )
+            assert rp.status_code == 200
+            assert rp.json()["mapping_preferences"]["mapping_auto_link_nhentai_weblink"] is False
+            assert json.loads(cfg_path.read_text())["mapping_auto_link_nhentai_weblink"] is False
+
+    await db.close()

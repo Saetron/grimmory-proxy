@@ -4370,6 +4370,9 @@ class Database:
                 "rated_books_count": await _scalar(
                     "SELECT COUNT(*) FROM books WHERE deleted = 0 AND COALESCE(age_rating, CAST(json_extract(raw_json, '$.metadata.ageRating') AS INTEGER)) IS NOT NULL"
                 ),
+                "isbn10_books_count": await _scalar(
+                    "SELECT COUNT(*) FROM books WHERE deleted = 0 AND TRIM(COALESCE(json_extract(raw_json, '$.metadata.isbn10'), json_extract(raw_json, '$.isbn10'), '')) != ''"
+                ),
                 "rules_total": await _scalar("SELECT COUNT(*) FROM metadata_rules"),
                 "rules_enabled": await _scalar("SELECT COUNT(*) FROM metadata_rules WHERE enabled = 1"),
             }
@@ -5188,20 +5191,22 @@ class Database:
                     result.setdefault(str(item["target_id"]), []).append(item)
         return result
 
-    async def get_books_with_koakuma_weblink_candidates(
+    async def get_books_with_provider_weblink_candidates(
         self,
+        provider: str,
         host_patterns: List[str],
         book_ids: Optional[List[int]] = None,
     ) -> List[Dict[str, Any]]:
+        prov = str(provider or "").strip().lower()
         clean_patterns = list(dict.fromkeys(str(p).strip() for p in (host_patterns or []) if str(p).strip()))
-        if not clean_patterns:
+        if not prov or not clean_patterns:
             return []
         like_clauses = " OR ".join("b.raw_json LIKE ?" for _ in clean_patterns)
-        params: List[Any] = [f"%{p}%" for p in clean_patterns]
+        params: List[Any] = [f"%{p}%" for p in clean_patterns] + [prov]
         where_parts = [
             "b.deleted = 0",
             f"({like_clauses})",
-            "NOT EXISTS (SELECT 1 FROM target_provider_links tpl WHERE tpl.target_type = 'book' AND tpl.target_id = CAST(b.id AS TEXT) AND tpl.provider = 'koakuma')",
+            "NOT EXISTS (SELECT 1 FROM target_provider_links tpl WHERE tpl.target_type = 'book' AND tpl.target_id = CAST(b.id AS TEXT) AND tpl.provider = ?)",
         ]
         if book_ids is not None:
             clean_ids = [int(bid) for bid in book_ids]
@@ -5223,6 +5228,15 @@ class Database:
             cur = await db.execute(sql, params)
             rows = await cur.fetchall()
             return [dict(r) for r in rows]
+
+    async def get_books_with_koakuma_weblink_candidates(
+        self,
+        host_patterns: List[str],
+        book_ids: Optional[List[int]] = None,
+    ) -> List[Dict[str, Any]]:
+        return await self.get_books_with_provider_weblink_candidates(
+            "koakuma", host_patterns, book_ids=book_ids
+        )
 
     async def get_target_provider_links_by_provider(
         self,

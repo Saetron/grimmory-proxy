@@ -11,7 +11,13 @@ from app.config import settings
 from app.database import Database
 from app.routers.admin_webui import require_admin_session, templates
 from app.services.auth import AuthService
-from app.services.metadata_mapping import ALL_PROVIDERS, DEFAULT_PROVIDERS, MAPPING_FIELDS, MetadataMappingService
+from app.services.metadata_mapping import MAPPING_FIELDS, MetadataMappingService
+from app.services.metadata_providers.registry import (
+    get_default_provider_names,
+    get_provider_descriptors,
+    get_provider_labels,
+    get_provider_names,
+)
 
 logger = logging.getLogger("grimmory-proxy.admin_mapping")
 
@@ -86,6 +92,7 @@ class ManualMatchRequest(BaseModel):
 class MappingPreferencesRequest(BaseModel):
     mapping_auto_apply_manual_url: Optional[bool] = None
     mapping_auto_link_koakuma_weblink: Optional[bool] = None
+    mapping_auto_link_nhentai_weblink: Optional[bool] = None
     mapping_auto_crossmatch_bookwalker_mangabaka: Optional[bool] = None
     mapping_auto_apply_bookwalker_mangabaka_url: Optional[bool] = None
     mapping_writeback_enabled: Optional[bool] = None
@@ -207,8 +214,10 @@ def get_admin_mapping_router(
                 "googlebooks_status": mapping_service.get_googlebooks_status(),
                 "worker_status": mapping_service.get_worker_status(),
                 "apply_status": mapping_service.get_apply_status(),
-                "all_providers": list(ALL_PROVIDERS),
-                "default_providers": list(DEFAULT_PROVIDERS),
+                "all_providers": list(get_provider_names()),
+                "default_providers": list(get_default_provider_names()),
+                "provider_labels": get_provider_labels(),
+                "provider_descriptors": get_provider_descriptors(),
                 "mapping_fields": list(MAPPING_FIELDS),
                 "mapping_preferences": mapping_service.get_mapping_preferences(),
             },
@@ -228,8 +237,10 @@ def get_admin_mapping_router(
             "googlebooks_status": mapping_service.get_googlebooks_status(),
             "worker_status": mapping_service.get_worker_status(),
             "apply_status": mapping_service.get_apply_status(),
-            "all_providers": list(ALL_PROVIDERS),
-            "default_providers": list(DEFAULT_PROVIDERS),
+            "all_providers": list(get_provider_names()),
+            "default_providers": list(get_default_provider_names()),
+            "provider_labels": get_provider_labels(),
+            "provider_descriptors": get_provider_descriptors(),
             "mapping_fields": list(MAPPING_FIELDS),
             "mapping_preferences": mapping_service.get_mapping_preferences(),
         }
@@ -245,6 +256,8 @@ def get_admin_mapping_router(
             updates["mapping_auto_apply_manual_url"] = body.mapping_auto_apply_manual_url
         if body.mapping_auto_link_koakuma_weblink is not None:
             updates["mapping_auto_link_koakuma_weblink"] = body.mapping_auto_link_koakuma_weblink
+        if body.mapping_auto_link_nhentai_weblink is not None:
+            updates["mapping_auto_link_nhentai_weblink"] = body.mapping_auto_link_nhentai_weblink
         if body.mapping_auto_crossmatch_bookwalker_mangabaka is not None:
             updates["mapping_auto_crossmatch_bookwalker_mangabaka"] = body.mapping_auto_crossmatch_bookwalker_mangabaka
         if body.mapping_auto_apply_bookwalker_mangabaka_url is not None:
@@ -552,6 +565,13 @@ def get_admin_mapping_router(
         if not str(settings.koakuma_api_key or "").strip():
             raise HTTPException(status_code=400, detail="KOAKUMA_API_KEY is not configured in Settings.")
         res = await mapping_service.queue_koakuma_weblink_books(auto_start_worker=True, force=True)
+        counts = await db.get_mapping_queue_counts()
+        return {**res, "counts": counts, "worker_status": mapping_service.get_worker_status()}
+
+    @router.post("/admin/api/mapping/scan-nhentai-weblinks")
+    async def scan_nhentai_weblinks_endpoint(request: Request) -> Dict[str, Any]:
+        await require_admin_session(request)
+        res = await mapping_service.queue_nhentai_weblink_books(auto_start_worker=True, force=True)
         counts = await db.get_mapping_queue_counts()
         return {**res, "counts": counts, "worker_status": mapping_service.get_worker_status()}
 

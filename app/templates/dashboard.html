@@ -203,16 +203,7 @@
 {% block scripts %}
 <script src="/static/app.js?v={{ app_version }}"></script>
 <script>
-const PROVIDER_LABELS = {
-  mangabaka: "MangaBaka",
-  bookwalker: "BOOK☆WALKER",
-  jnovel: "J-Novel Club",
-  hanashi: "Hanashi Media",
-  mangapassion: "Manga Passion",
-  openlibrary: "Open Library",
-  googlebooks: "Google Books",
-  koakuma: "Koakuma",
-};
+const PROVIDER_LABELS = {{ (provider_labels or {}) | tojson }};
 
 function safeHttpUrl(raw) {
   if (!raw) return "";

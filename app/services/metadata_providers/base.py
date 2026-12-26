@@ -4,13 +4,13 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 import html
 import re
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 _VOL_CLEAN_RE = re.compile(
-    r"(?i)(?:[\s,:\-–—]+(?:vol(?:ume)?\.?|v\.?|part|pt\.?|book|ch(?:apter)?\.?|#)\s*\d+(?:\.\d+)?|\s*\((?:light novel|novel|manga|comic|digital|ebook)\)|\s*\[(?:light novel|novel|manga|comic|digital|ebook)\])+$"
+    r"(?i)(?:[\s,:\-–—]+(?:vol(?:ume)?\.?|v\.?|band|bd\.?|tome|part|pt\.?|book|ch(?:apter)?\.?|#)\s*\d+(?:\.\d+)?|\s*\((?:light novel|novel|manga|comic|digital|ebook)\)|\s*\[(?:light novel|novel|manga|comic|digital|ebook)\])+$"
 )
 _VOL_NUM_RE = re.compile(
-    r"(?i)(?:vol(?:ume)?\.?|v\.?|part|pt\.?|book|#)\s*(\d+(?:\.\d+)?)\b"
+    r"(?i)(?:vol(?:ume)?\.?|v\.?|band|bd\.?|tome|part|pt\.?|book|#)\s*(\d+(?:\.\d+)?)\b"
 )
 _TRAILING_NUM_RE = re.compile(r"(?:^|\s)(\d{1,3}(?:\.\d+)?)\s*$")
 _NON_ALNUM_RE = re.compile(r"[^\w\s]", flags=re.UNICODE)
@@ -199,6 +199,12 @@ class BaseMetadataProvider(ABC):
 
     name: str = ""
     label: str = ""
+    url_prefixes: Tuple[str, ...] = ()
+    domain_hint: str = ""
+    supported_target_types: Tuple[str, ...] = ("series", "book")
+    default_enabled: bool = False
+    manual_search_order: int = 100
+    supports_series_volume_mapping: bool = False
 
     def _get_rate_lock(self) -> asyncio.Lock:
         try:
@@ -211,6 +217,44 @@ class BaseMetadataProvider(ABC):
             self._rate_lock = lock
             self._rate_lock_loop = loop
         return lock
+
+    async def close(self) -> None:
+        """Optional async cleanup hook invoked on service shutdown."""
+        return None
+
+    @staticmethod
+    def parse_url_info(url: str) -> Optional[Tuple[str, str]]:
+        """Optional helper returning `(kind, external_id)` for volume-mappable providers."""
+        return None
+
+    async def fetch_series_entries(self, series_url: str) -> Dict[str, Any]:
+        """Optional helper returning series metadata + volume/chapter entries."""
+        raise NotImplementedError(
+            f"Provider '{self.name}' does not support series-to-volume mapping"
+        )
+
+    def is_series_volume_mapping_url(self, url: str) -> bool:
+        """Returns True when `url` is a series URL supported for per-volume mapping."""
+        if not self.supports_series_volume_mapping or not url:
+            return False
+        info = self.parse_url_info(str(url))
+        if info is not None:
+            return info[0] == "series"
+        return "/series/" in str(url).lower()
+
+    @classmethod
+    def descriptor(cls) -> Dict[str, Any]:
+        """Serializable metadata describing this provider's UI label and capabilities."""
+        return {
+            "name": cls.name,
+            "label": cls.label or cls.name,
+            "url_prefixes": list(cls.url_prefixes),
+            "domain_hint": cls.domain_hint,
+            "supported_target_types": list(cls.supported_target_types),
+            "default_enabled": bool(cls.default_enabled),
+            "manual_search_order": int(cls.manual_search_order),
+            "supports_series_volume_mapping": bool(cls.supports_series_volume_mapping),
+        }
 
     @abstractmethod
     def supports_url(self, url: str) -> bool:

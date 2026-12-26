@@ -208,6 +208,12 @@ class OpenLibraryProvider(BaseMetadataProvider):
 
     name = "openlibrary"
     label = "Open Library"
+    url_prefixes = ("openlibrary:",)
+    domain_hint = "openlibrary.org"
+    supported_target_types = ("series", "book")
+    default_enabled = False
+    manual_search_order = 60
+    supports_series_volume_mapping = False
 
     def __init__(
         self,

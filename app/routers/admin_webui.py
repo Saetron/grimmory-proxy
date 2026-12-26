@@ -33,6 +33,13 @@ templates = Jinja2Templates(directory=str(templates_dir))
 templates.env.globals["app_version"] = settings.app_version
 templates.env.globals["grimmory_url"] = settings.grimmory_url
 templates.env.globals["grimmory_public_url"] = settings.public_grimmory_url
+from app.services.metadata_providers.registry import (
+    get_provider_descriptors as _get_provider_descriptors,
+    get_provider_labels as _get_provider_labels,
+    get_provider_names as _get_provider_names,
+)
+
+templates.env.globals["provider_labels"] = _get_provider_labels()
 
 
 class CalcPagesRequest(BaseModel):
@@ -385,6 +392,7 @@ def get_admin_router(
                 "active_page": "dashboard",
                 "libraries": libraries,
                 "users": users_list,
+                "provider_labels": _get_provider_labels(),
                 "stats": stats,
                 "calc_job": calc_job_status,
                 "sync_job": sync_service.status,
@@ -494,6 +502,7 @@ def get_admin_router(
                 "active_page": "stats",
                 "stats": stats,
                 "thumbnail_count": thumb_count,
+                "provider_labels": _get_provider_labels(),
                 "thumbnail_bytes": thumb_bytes,
                 "memory_telemetry": mem_telemetry,
                 "catalog_audit": catalog_audit,
@@ -1016,7 +1025,7 @@ def get_admin_router(
         cfg_dict = settings.to_config_dict()
         cfg_path = str(settings.resolve_config_path())
         raw_json_str = json.dumps(cfg_dict, indent=2)
-        from app.services.metadata_mapping import ALL_PROVIDERS, get_mappings_backup_status
+        from app.services.metadata_mapping import get_mappings_backup_status
 
         libraries = await db.get_libraries()
 
@@ -1033,7 +1042,9 @@ def get_admin_router(
                 "mappings_backup_status": get_mappings_backup_status(),
                 "raw_json": raw_json_str,
                 "libraries": libraries,
-                "all_providers": list(ALL_PROVIDERS),
+                "all_providers": list(_get_provider_names()),
+                "provider_labels": _get_provider_labels(),
+                "provider_descriptors": _get_provider_descriptors(),
                 "metadata_job_status": metadata_rule_service.get_status() if metadata_rule_service is not None else None,
                 "app_version": settings.app_version,
                 "grimmory_url": settings.grimmory_url,
@@ -1850,7 +1861,7 @@ def get_admin_router(
         from app.services.metadata_rules import export_portable_rules
 
         cfg_out = settings.to_config_dict()
-        secret_fields = ("sync_password", "koakuma_api_key", "google_books_api_key", "notification_pushover_token")
+        secret_fields = ("sync_password", "koakuma_api_key", "nhentai_api_key", "google_books_api_key", "notification_pushover_token")
         if not include_secrets:
             for sf in secret_fields:
                 if cfg_out.get(sf):

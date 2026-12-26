@@ -188,6 +188,12 @@ class MangaPassionProvider(BaseMetadataProvider):
 
     name = "mangapassion"
     label = "Manga Passion"
+    url_prefixes = ("mangapassion:",)
+    domain_hint = "manga-passion.de"
+    supported_target_types = ("series", "book")
+    default_enabled = False
+    manual_search_order = 40
+    supports_series_volume_mapping = False
 
     def __init__(
         self,

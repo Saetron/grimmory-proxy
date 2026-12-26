@@ -47,11 +47,19 @@ from app.services.metadata_providers import (
     MangaBakaProvider,
     MangaPassionProvider,
     MetadataCandidate,
+    NhentaiProvider,
     OpenLibraryProvider,
+    build_providers,
     compute_title_similarity,
     extract_volume_number,
+    get_default_provider_names,
+    get_provider_domain_hints,
+    get_provider_labels,
+    get_provider_names,
+    get_provider_url_prefixes,
 )
 from app.services.metadata_providers.koakuma import extract_koakuma_url_from_book_raw
+from app.services.metadata_providers.nhentai import extract_nhentai_url_from_book_raw
 from app.services.metadata_rules import (
     MetadataRuleService,
     VALID_TAXONOMY_FIELDS,
@@ -85,8 +93,8 @@ MAPPING_FIELDS = (
     "isbn",
 )
 
-DEFAULT_PROVIDERS = ("mangabaka", "jnovel", "bookwalker")
-ALL_PROVIDERS = ("mangabaka", "jnovel", "bookwalker", "hanashi", "mangapassion", "openlibrary", "googlebooks", "koakuma")
+DEFAULT_PROVIDERS = get_default_provider_names()
+ALL_PROVIDERS = get_provider_names()
 
 
 def _description_force_fields(
@@ -245,7 +253,7 @@ def classify_candidate_media_type(cand: Any) -> str:
     cat_slug = str(extra.get("category_slug") or "").strip().lower()
     if cat_slug in ("doujinshi", "artistcg", "cosplay"):
         return "doujinshi"
-    if cat_slug == "manga" and provider == "koakuma":
+    if cat_slug == "manga" and provider in ("koakuma", "nhentai"):
         return "doujinshi"
 
     for g in genres:
@@ -278,7 +286,7 @@ _BW_SIDE_STORY_RE = re.compile(
     r"(?i)\b(?:side\s+stor(?:y|ies)|short\s+stor(?:y|ies)|extra|special|fan\s*book|guide\s*book|"
     r"anthology|spin[\s\-]?off|gaiden|omake|bonus|interlude|ex|0\.5)\b"
 )
-_BW_NORM_VOL_RE = re.compile(r"(?i)\b(?:volume|vol\.?|book|v)\s*0*(\d+(?:\.\d+)?)\b")
+_BW_NORM_VOL_RE = re.compile(r"(?i)\b(?:volume|vol\.?|band|bd\.?|tome|book|v)\s*0*(\d+(?:\.\d+)?)\b")
 _BW_NORM_CH_RE = re.compile(r"(?i)(?:\b(?:chapter|ch\.?)\s*|#\s*)0*(\d+(?:\.\d+)?)\b")
 _BW_NORM_PART_RE = re.compile(r"(?i)\b(?:part|pt\.?)\s*0*(\d+(?:\.\d+)?)\b")
 _BW_HASH_NUM_RE = re.compile(r"#\s*(\d+(?:\.\d+)?)\b")
@@ -421,7 +429,7 @@ def resolve_provider_order_for_library(
         lib_map = normalize_mapping_library_providers(settings.mapping_library_providers)
         _extend(lib_map.get(str(library_id), []))
 
-    _extend(ALL_PROVIDERS)
+    _extend(get_provider_names())
     return order
 
 
@@ -1006,27 +1014,20 @@ class MetadataMappingService:
         self.metadata_rule_service = metadata_rule_service
         self.mangabaka_manager = mangabaka_manager or MangaBakaDumpManager()
         self.bookwalker_manager = bookwalker_manager or BookWalkerDumpManager()
-        self.mangabaka_provider = MangaBakaProvider(dump_manager=self.mangabaka_manager)
-        self.jnovel_provider = JNovelClubProvider()
-        self.bookwalker_provider = BookWalkerProvider(
-            mangabaka_provider=self.mangabaka_provider,
-            dump_manager=self.bookwalker_manager,
+        self.providers: Dict[str, BaseMetadataProvider] = build_providers(
+            mangabaka_manager=self.mangabaka_manager,
+            bookwalker_manager=self.bookwalker_manager,
         )
-        self.koakuma_provider = KoakumaProvider()
-        self.hanashi_provider = HanashiMediaProvider()
-        self.mangapassion_provider = MangaPassionProvider()
-        self.openlibrary_provider = OpenLibraryProvider()
-        self.googlebooks_provider = GoogleBooksProvider()
-        self.providers: Dict[str, BaseMetadataProvider] = {
-            "mangabaka": self.mangabaka_provider,
-            "jnovel": self.jnovel_provider,
-            "bookwalker": self.bookwalker_provider,
-            "hanashi": self.hanashi_provider,
-            "mangapassion": self.mangapassion_provider,
-            "openlibrary": self.openlibrary_provider,
-            "googlebooks": self.googlebooks_provider,
-            "koakuma": self.koakuma_provider,
-        }
+        # Convenience attributes retained for direct access and test overrides.
+        self.mangabaka_provider: MangaBakaProvider = self.providers["mangabaka"]  # type: ignore[assignment]
+        self.jnovel_provider: JNovelClubProvider = self.providers["jnovel"]  # type: ignore[assignment]
+        self.bookwalker_provider: BookWalkerProvider = self.providers["bookwalker"]  # type: ignore[assignment]
+        self.koakuma_provider: KoakumaProvider = self.providers["koakuma"]  # type: ignore[assignment]
+        self.nhentai_provider: NhentaiProvider = self.providers["nhentai"]  # type: ignore[assignment]
+        self.hanashi_provider: HanashiMediaProvider = self.providers["hanashi"]  # type: ignore[assignment]
+        self.mangapassion_provider: MangaPassionProvider = self.providers["mangapassion"]  # type: ignore[assignment]
+        self.openlibrary_provider: OpenLibraryProvider = self.providers["openlibrary"]  # type: ignore[assignment]
+        self.googlebooks_provider: GoogleBooksProvider = self.providers["googlebooks"]  # type: ignore[assignment]
         self._worker_task: Optional[asyncio.Task] = None
         self._stop_requested = False
         self._apply_queue: List[Dict[str, Any]] = []
@@ -1209,6 +1210,11 @@ class MetadataMappingService:
             "url": (settings.koakuma_url or "").strip(),
             "configured": bool((settings.koakuma_url or "").strip()),
             "has_api_key": bool((settings.koakuma_api_key or "").strip()),
+        }
+
+    def get_nhentai_status(self) -> Dict[str, Any]:
+        return {
+            "has_api_key": bool((settings.nhentai_api_key or "").strip()),
         }
 
     def get_googlebooks_status(self) -> Dict[str, Any]:
@@ -1395,13 +1401,8 @@ class MetadataMappingService:
             self._apply_task.cancel()
         self.mangabaka_manager.cancel_download()
         self.bookwalker_manager.cancel_download()
-        await self.jnovel_provider.close()
-        await self.bookwalker_provider.close()
-        await self.hanashi_provider.close()
-        await self.mangapassion_provider.close()
-        await self.openlibrary_provider.close()
-        await self.googlebooks_provider.close()
-        await self.koakuma_provider.close()
+        for prov in self.providers.values():
+            await prov.close()
 
     def _normalize_providers(self, providers: Optional[Sequence[str]]) -> List[str]:
         if not providers:
@@ -1479,6 +1480,7 @@ class MetadataMappingService:
         return {
             "mapping_auto_apply_manual_url": bool(settings.mapping_auto_apply_manual_url),
             "mapping_auto_link_koakuma_weblink": bool(settings.mapping_auto_link_koakuma_weblink),
+            "mapping_auto_link_nhentai_weblink": bool(settings.mapping_auto_link_nhentai_weblink),
             "mapping_auto_crossmatch_bookwalker_mangabaka": bool(settings.mapping_auto_crossmatch_bookwalker_mangabaka),
             "mapping_auto_apply_bookwalker_mangabaka_url": bool(settings.mapping_auto_apply_bookwalker_mangabaka_url),
             "mapping_writeback_enabled": bool(settings.mapping_writeback_enabled),
@@ -1694,7 +1696,7 @@ class MetadataMappingService:
                 "target_name": str(row.get("name") or f"Series {tid}"),
                 "series_name": str(row.get("name") or ""),
                 "volume_number": None,
-                "providers": list(ALL_PROVIDERS),
+                "providers": list(get_provider_names()),
             }
         else:
             rows = await self.db.get_books_for_mapping_enqueue(target_ids=[tid])
@@ -1709,7 +1711,7 @@ class MetadataMappingService:
                 "target_name": b_name,
                 "series_name": str(row.get("series_name") or ""),
                 "volume_number": extract_volume_number(b_name, row.get("number")),
-                "providers": list(ALL_PROVIDERS),
+                "providers": list(get_provider_names()),
             }
 
         q_item = await self.db.upsert_manual_mapping_item(item_payload)
@@ -1717,12 +1719,14 @@ class MetadataMappingService:
         if fetched is None:
             raise ValueError("Failed to load mapping queue item")
 
+        sel_prov = str(fetched.get("selected_provider") or "").strip().lower()
         sel_url = str(fetched.get("selected_url") or "")
+        sel_provider_obj = self.providers.get(sel_prov)
         is_bw_series = bool(
             fetched.get("target_type") == "series"
-            and fetched.get("selected_provider") in ("bookwalker", "hanashi")
             and fetched.get("status") == "pending_review"
-            and "/series/" in sel_url.lower()
+            and sel_provider_obj is not None
+            and sel_provider_obj.is_series_volume_mapping_url(sel_url)
         )
         if is_bw_series:
             return {
@@ -1796,20 +1800,16 @@ class MetadataMappingService:
         fetch_errors: List[str] = []
 
         try:
-            is_direct_url = query_text.lower().startswith(
-                ("http://", "https://", "mangabaka:", "mangapassion:", "hanashi:", "koakuma:", "openlibrary:", "googlebooks:")
-            )
+            is_direct_url = query_text.lower().startswith(get_provider_url_prefixes())
             if is_direct_url:
                 matched_provider: Optional[BaseMetadataProvider] = None
-                for pname in ALL_PROVIDERS:
-                    prov = self.providers[pname]
+                for prov in self.providers.values():
                     if prov.supports_url(query_text):
                         matched_provider = prov
                         break
                 if matched_provider is None:
-                    raise ValueError(
-                        "URL is not from a supported provider (bookwalker.com, hanashi.media, j-novel.club, mangabaka.org, manga-passion.de, openlibrary.org, books.google.com, koakuma)"
-                    )
+                    supported = ", ".join(get_provider_domain_hints())
+                    raise ValueError(f"URL is not from a supported provider ({supported})")
                 cand = await matched_provider.fetch_by_url(
                     query_text, target_type=target_type, volume_number=vol_num
                 )
@@ -1926,6 +1926,8 @@ class MetadataMappingService:
                             f"({int((res.get('confidence') or 0) * 100)}%)"
                         )
                         if is_auto_weblink and bool(settings.mapping_auto_apply_manual_url):
+                            prov_key = str(res.get("selected_provider") or item.get("selected_provider") or "").strip().lower()
+                            prov_label = get_provider_labels().get(prov_key, prov_key or "Web Link")
                             try:
                                 prefs = self.get_mapping_preferences()
                                 await self.approve_item(
@@ -1935,17 +1937,19 @@ class MetadataMappingService:
                                     apply_rules=bool(prefs["mapping_apply_rules"]),
                                     writeback=bool(prefs["mapping_writeback_enabled"]),
                                 )
-                                self._log(f"Auto-applied Koakuma Web Link for '{item['target_name']}'")
+                                self._log(f"Auto-applied {prov_label} Web Link for '{item['target_name']}'")
                             except Exception as apply_exc:
-                                self._log(f"ERROR auto-applying Koakuma Web Link '{item['target_name']}': {apply_exc}")
-                                logger.warning(f"Failed auto-applying Koakuma Web Link item {qid}: {apply_exc}")
+                                self._log(f"ERROR auto-applying {prov_label} Web Link '{item['target_name']}': {apply_exc}")
+                                logger.warning(f"Failed auto-applying {prov_label} Web Link item {qid}: {apply_exc}")
                     elif res and res.get("status") == "error":
                         self.worker_status["error_count"] += 1
                         err_msg = str(res.get("error_message") or "")
                         self._log(f"ERROR '{item['target_name']}': {err_msg}")
                         if is_auto_weblink and ("HTTP 401" in err_msg or "HTTP 403" in err_msg):
-                            self._log("Stopping worker due to Koakuma authentication/access error.")
-                            logger.warning(f"Stopping mapping worker after Koakuma auth error: {err_msg}")
+                            prov_key = str(res.get("selected_provider") or item.get("selected_provider") or "").strip().lower()
+                            prov_label = get_provider_labels().get(prov_key, prov_key or "Web Link")
+                            self._log(f"Stopping worker due to {prov_label} authentication/access error.")
+                            logger.warning(f"Stopping mapping worker after {prov_label} auth error: {err_msg}")
                             break
                     else:
                         self._log(f"No match found for '{item['target_name']}'")
@@ -2294,15 +2298,16 @@ class MetadataMappingService:
             except Exception as lnk_err:
                 logger.debug(f"Could not persist target_provider_link for {item['target_type']}:{item['target_id']}: {lnk_err}")
 
+        sel_prov_obj = self.providers.get(sel_prov)
         if (
             item.get("target_type") == "book"
-            and sel_prov in ("bookwalker", "hanashi")
+            and sel_prov_obj is not None
+            and sel_prov_obj.supports_series_volume_mapping
             and sel_url
         ):
             try:
                 norm_book_url = sel_url.split("?")[0].rstrip("/")
-                prov_obj = self.hanashi_provider if sel_prov == "hanashi" else self.bookwalker_provider
-                info = prov_obj.parse_url_info(norm_book_url)
+                info = sel_prov_obj.parse_url_info(norm_book_url)
                 if info and info[0] in ("volume", "chapter"):
                     await self.db.upsert_book_provider_mappings(
                         [(int(item["target_id"]), sel_prov, norm_book_url)]
@@ -2618,20 +2623,22 @@ class MetadataMappingService:
         series_url = ""
         series_prov = ""
         sel_p = str(item.get("selected_provider") or "").strip().lower()
-        if sel_p in ("bookwalker", "hanashi"):
+        sel_p_obj = self.providers.get(sel_p)
+        if sel_p_obj is not None and sel_p_obj.supports_series_volume_mapping:
             series_prov = sel_p
             series_url = str(item.get("selected_url") or "")
         else:
             links = await self.db.get_target_provider_links("series", str(item["target_id"]))
             for lnk in links:
                 lp = str(lnk.get("provider") or "").strip().lower()
-                if lp in ("bookwalker", "hanashi") and lnk.get("url"):
+                lp_obj = self.providers.get(lp)
+                if lp_obj is not None and lp_obj.supports_series_volume_mapping and lnk.get("url"):
                     series_prov = lp
                     series_url = str(lnk["url"])
                     break
-        if not series_url or not series_prov:
-            raise ValueError("Queue item is not a BookWalker or Hanashi series match")
-        active_provider = self.hanashi_provider if series_prov == "hanashi" else self.bookwalker_provider
+        active_provider = self.providers.get(series_prov) if series_prov else None
+        if not series_url or active_provider is None:
+            raise ValueError("Queue item is not linked to a provider that supports series-to-volume mapping")
         info = active_provider.parse_url_info(series_url)
         if not info or info[0] != "series":
             raise ValueError(f"Selected {series_prov} URL is not a series URL")
@@ -2711,10 +2718,19 @@ class MetadataMappingService:
 
         series_url_init = str(item.get("selected_url") or "")
         sel_prov_init = str(item.get("selected_provider") or "").strip().lower()
-        if sel_prov_init == "hanashi" or self.hanashi_provider.supports_url(series_url_init):
-            series_prov = "hanashi"
-            active_provider = self.hanashi_provider
+        active_provider: Optional[BaseMetadataProvider] = None
+        series_prov = ""
+        init_obj = self.providers.get(sel_prov_init)
+        if init_obj is not None and init_obj.supports_series_volume_mapping:
+            series_prov = sel_prov_init
+            active_provider = init_obj
         else:
+            for pname, pobj in self.providers.items():
+                if pobj.supports_series_volume_mapping and pobj.supports_url(series_url_init):
+                    series_prov = pname
+                    active_provider = pobj
+                    break
+        if active_provider is None:
             series_prov = "bookwalker"
             active_provider = self.bookwalker_provider
 
@@ -2800,6 +2816,10 @@ class MetadataMappingService:
                                 cand_dict["genres"] = _dedupe_strings(
                                     list(cand_dict.get("genres") or []) + list(series_fallback.get("genres") or [])
                                 )
+                                if cand_dict.get("age_rating") is None and series_fallback.get("age_rating") is not None:
+                                    cand_dict["age_rating"] = series_fallback["age_rating"]
+                                if not cand_dict.get("content_rating") and series_fallback.get("content_rating"):
+                                    cand_dict["content_rating"] = series_fallback["content_rating"]
                             fetched_cache[entry_url] = cand_dict
                         else:
                             fetch_errors.append(f"Book {bid}: no data returned for '{entry_url}'")
@@ -2945,11 +2965,11 @@ class MetadataMappingService:
                     external_id=item.get("selected_external_id"),
                     proposed_metadata=item.get("proposed_metadata") if isinstance(item.get("proposed_metadata"), dict) else None,
                     confidence=float(item.get("confidence") or 1.0),
-                    match_source=f"{sel_prov}_series" if sel_prov in ("bookwalker", "hanashi") else "manual",
+                    match_source=f"{sel_prov}_series" if active_provider.supports_series_volume_mapping else "manual",
                 )
             except Exception as lnk_err:
                 logger.debug(f"Could not persist series link for {sid}: {lnk_err}")
-        if sel_prov in ("bookwalker", "hanashi"):
+        if active_provider.supports_series_volume_mapping:
             try:
                 upsert_rows: List[Tuple[int, str, str]] = []
                 unmapped_book_ids: List[int] = []
@@ -3510,7 +3530,8 @@ class MetadataMappingService:
         removed_link = await self.db.delete_target_provider_link(ttype, tid, prov)
         removed_volumes = 0
         removed_missing = 0
-        if prov in ("bookwalker", "hanashi"):
+        prov_obj = self.providers.get(prov)
+        if prov_obj is not None and prov_obj.supports_series_volume_mapping:
             if ttype == "series":
                 removed_volumes = await self.db.delete_book_provider_mappings_for_series(tid, prov)
                 if prov == "bookwalker":
@@ -3967,6 +3988,98 @@ class MetadataMappingService:
                         "auto_weblink": True,
                         "provider": "koakuma",
                         "url": koakuma_url,
+                    },
+                    "error_message": None,
+                },
+            )
+            queued += 1
+
+        worker_started = False
+        if queued > 0 and auto_start_worker:
+            self.start_worker()
+            worker_started = True
+
+        return {
+            "scanned": len(rows),
+            "matched": matched,
+            "queued": queued,
+            "skipped_existing": skipped_existing,
+            "worker_started": worker_started,
+        }
+
+    async def queue_nhentai_weblink_books(
+        self,
+        book_ids: Optional[List[int]] = None,
+        auto_start_worker: bool = True,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Scans Grimmory books for nhentai gallery URLs stored in ComicInfo Web Link
+        (`metadata.comicMetadata.webLink`) and queues unlinked books for nhentai fetch.
+        Works without an API key (uses nhentai REST API v2).
+        """
+        if not force and not bool(settings.mapping_auto_link_nhentai_weblink):
+            return {
+                "scanned": 0,
+                "matched": 0,
+                "queued": 0,
+                "skipped_existing": 0,
+                "worker_started": False,
+                "skipped_reason": "disabled",
+            }
+
+        rows = await self.db.get_books_with_provider_weblink_candidates(
+            "nhentai", ["nhentai.net"], book_ids=book_ids
+        )
+        matched = 0
+        queued = 0
+        skipped_existing = 0
+
+        for row in rows:
+            raw = parse_raw_json(row.get("raw_json"))
+            nhentai_url = extract_nhentai_url_from_book_raw(raw, self.nhentai_provider)
+            if not nhentai_url:
+                continue
+            gid = self.nhentai_provider.extract_gallery_id_from_url(nhentai_url)
+            if not gid:
+                continue
+            matched += 1
+
+            bid_str = str(row["id"])
+            existing_q = await self.db.get_mapping_queue_item_by_target("book", bid_str)
+            if existing_q:
+                ex_status = str(existing_q.get("status") or "")
+                ex_prov = str(existing_q.get("selected_provider") or "").lower()
+                ex_ext = str(existing_q.get("selected_external_id") or "")
+                if ex_status in ("pending_fetch", "fetching", "pending_review") or (
+                    ex_status == "rejected" and ex_prov == "nhentai" and ex_ext == str(gid)
+                ):
+                    skipped_existing += 1
+                    continue
+
+            q_item = await self.db.upsert_manual_mapping_item(
+                {
+                    "target_type": "book",
+                    "target_id": bid_str,
+                    "library_id": int(row.get("library_id") or 1),
+                    "target_name": str(row.get("name") or f"Book {bid_str}"),
+                    "series_name": row.get("series_name"),
+                    "volume_number": row.get("number"),
+                    "providers": ["nhentai"],
+                }
+            )
+            await self.db.update_mapping_queue_item(
+                int(q_item["id"]),
+                {
+                    "status": "pending_fetch",
+                    "selected_provider": "nhentai",
+                    "selected_external_id": str(gid),
+                    "selected_url": nhentai_url,
+                    "confidence": 1.0,
+                    "proposed_metadata": {
+                        "auto_weblink": True,
+                        "provider": "nhentai",
+                        "url": nhentai_url,
                     },
                     "error_message": None,
                 },

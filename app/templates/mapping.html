@@ -176,7 +176,7 @@
         </div>
       </div>
 
-      {% set prov_labels = {'mangabaka': 'MangaBaka', 'jnovel': 'J-Novel Club', 'bookwalker': 'BOOK☆WALKER', 'hanashi': 'Hanashi Media', 'mangapassion': 'Manga Passion', 'openlibrary': 'Open Library', 'googlebooks': 'Google Books', 'koakuma': 'Koakuma'} %}
+      {% set prov_labels = provider_labels or {} %}
       <div style="display: flex; gap: 0.85rem; flex-wrap: wrap; align-items: center; font-size: 0.8rem; margin-bottom: 0.65rem;">
         <span style="color: var(--color-text-muted);">Providers:</span>
         {% for prov in all_providers %}
@@ -215,6 +215,7 @@
         <button type="button" id="btn-clear-finished" class="btn btn-ghost btn-sm" title="Clear applied and rejected queue items">Clear Finished</button>
         <button type="button" id="btn-crossmatch-bw-mb" class="btn btn-secondary btn-sm" title="Cross-match all BOOK☆WALKER-linked series and books to MangaBaka offline">Cross-Match MangaBaka</button>
         <button type="button" id="btn-scan-koakuma-weblinks" class="btn btn-secondary btn-sm" title="Scan books for Koakuma URLs in Grimmory ComicInfo Web Link (requires Koakuma API key)">Link Koakuma Web Links</button>
+        <button type="button" id="btn-scan-nhentai-weblinks" class="btn btn-secondary btn-sm" title="Scan books for nhentai URLs in Grimmory ComicInfo Web Link">Link nhentai Web Links</button>
       </div>
   </div>
 
@@ -236,6 +237,10 @@
         <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
           <input type="checkbox" id="pref-auto-link-koakuma-weblink" {% if prefs.get('mapping_auto_link_koakuma_weblink', True) %}checked{% endif %}>
           <span>Auto-link books with Koakuma Web Link (requires API key)</span>
+        </label>
+        <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
+          <input type="checkbox" id="pref-auto-link-nhentai-weblink" {% if prefs.get('mapping_auto_link_nhentai_weblink', True) %}checked{% endif %}>
+          <span>Auto-link books with nhentai Web Link</span>
         </label>
         <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
           <input type="checkbox" id="pref-auto-crossmatch-bw-mb" {% if prefs.get('mapping_auto_crossmatch_bookwalker_mangabaka', True) %}checked{% endif %}>
@@ -872,6 +877,8 @@ window.INITIAL_MAPPING_STATE = {
   apply_status: {{ (apply_status or {}) | tojson }},
   all_providers: {{ all_providers | tojson }},
   default_providers: {{ default_providers | tojson }},
+  provider_labels: {{ (provider_labels or {}) | tojson }},
+  provider_descriptors: {{ (provider_descriptors or []) | tojson }},
   mapping_fields: {{ mapping_fields | tojson }},
   mapping_preferences: {{ mapping_preferences | tojson }},
 };

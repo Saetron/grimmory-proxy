@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 
-from app.config import settings
+from app import config as _app_config
 from app.services.metadata_providers.base import (
     BaseMetadataProvider,
     MetadataCandidate,
@@ -76,6 +76,12 @@ class GoogleBooksProvider(BaseMetadataProvider):
 
     name = "googlebooks"
     label = "Google Books"
+    url_prefixes = ("googlebooks:",)
+    domain_hint = "books.google.com"
+    supported_target_types = ("series", "book")
+    default_enabled = False
+    manual_search_order = 70
+    supports_series_volume_mapping = False
 
     def __init__(
         self,
@@ -91,7 +97,7 @@ class GoogleBooksProvider(BaseMetadataProvider):
         self._rate_lock: Optional[asyncio.Lock] = None
 
     def _resolve_api_key(self) -> str:
-        raw = self._api_key if self._api_key is not None else settings.google_books_api_key
+        raw = self._api_key if self._api_key is not None else _app_config.settings.google_books_api_key
         return str(raw or "").strip()
 
     def _ensure_client(self) -> httpx.AsyncClient:
