@@ -337,7 +337,7 @@ def _cast_setting_value(field_name: str, value: Any, current_val: Any) -> Any:
             ):
                 return max(0, parsed_int)
             if field_name == "image_prefetch_pages":
-                return max(0, min(5, parsed_int))
+                return max(0, min(8, parsed_int))
             return parsed_int
         except (ValueError, TypeError):
             return current_val
@@ -680,8 +680,8 @@ class Settings(BaseSettings):
         description="Disk directory for cached compressed pages when image_cache_type='disk'",
     )
     image_prefetch_pages: int = Field(
-        default=2,
-        description="Number of upcoming comic/book pages to prefetch into MemoryPageCache in background (0-5, 0 to disable)",
+        default=3,
+        description="Number of upcoming comic/book pages to prefetch into MemoryPageCache in background (0-8, 0 to disable; works with compression on or off)",
     )
     notifications_enabled: bool = Field(
         default=False,

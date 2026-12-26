@@ -1,11 +1,13 @@
 import asyncio
 from contextlib import asynccontextmanager
+import hashlib
 import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
 import secrets
 import sqlite3
+import time
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import uuid
 import aiosqlite
@@ -492,6 +494,7 @@ class Database:
         self._pool_conns: List[aiosqlite.Connection] = []
         self._pool_loop = None
         self._pool_db_path: Optional[str] = None
+        self._api_key_last_touch: Dict[str, float] = {}
 
     def enable_pool(self, max_size: int = 4) -> None:
         self._pool_enabled = True
@@ -2600,23 +2603,47 @@ class Database:
                 for r in rows
             ]
 
+    async def _touch_api_key_last_used(self, key: str) -> None:
+        try:
+            async with self.write_db() as db:
+                await db.execute(
+                    "UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE key = ?",
+                    (key,),
+                )
+                await db.commit()
+        except Exception as exc:
+            logger.debug(f"Could not update api_keys.last_used_at: {exc}")
+
     async def get_user_id_by_api_key(self, key: str) -> Optional[int]:
-        async with self.write_db() as db:
+        async with self.get_db() as db:
             db.row_factory = aiosqlite.Row
             cursor = await db.execute(
                 "SELECT user_id FROM api_keys WHERE key = ?",
                 (key,),
             )
             row = await cursor.fetchone()
-            if row:
-                user_id = row["user_id"]
-                await db.execute(
-                    "UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE key = ?",
-                    (key,),
-                )
-                await db.commit()
-                return user_id
-            return None
+            if not row:
+                return None
+            user_id = row["user_id"]
+
+        now = time.monotonic()
+        key_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        last_touch = self._api_key_last_touch.get(key_hash, 0.0)
+        if last_touch <= 0.0 or (now - last_touch) >= 60.0:
+            if len(self._api_key_last_touch) >= 1000:
+                cutoff = now - 60.0
+                for kh, ts in list(self._api_key_last_touch.items()):
+                    if ts <= cutoff:
+                        self._api_key_last_touch.pop(kh, None)
+                if len(self._api_key_last_touch) >= 1000:
+                    self._api_key_last_touch.pop(next(iter(self._api_key_last_touch)), None)
+            self._api_key_last_touch[key_hash] = now
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(self._touch_api_key_last_used(key))
+            except RuntimeError:
+                pass
+        return user_id
 
     async def delete_api_key(self, user_id: int, key_id: str) -> bool:
         async with self.write_db() as db:

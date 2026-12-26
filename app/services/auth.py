@@ -24,8 +24,13 @@ security_basic = HTTPBasic(auto_error=False)
 _active_sessions: Dict[str, UserSession] = {}
 # Opaque cookie sessions: cookie_id -> (UserSession, cookie_expires_at)
 _cookie_sessions: Dict[str, Tuple[UserSession, datetime]] = {}
+# Short-TTL API-key session cache: sha256(api_key) -> (monotonic_expires_at, UserSession)
+_api_key_sessions: Dict[str, Tuple[float, UserSession]] = {}
+_API_KEY_CACHE_TTL_SECONDS = 60.0
 # Cache keyed-hash(username, password) -> token for quick Basic Auth re-use
 _credential_tokens: Dict[str, str] = {}
+_credential_locks: Dict[str, asyncio.Lock] = {}
+_credential_locks_loop = None
 _last_user_touch: Dict[int, float] = {}
 
 # Per-process random key for hashing cached credentials
@@ -158,7 +163,41 @@ class AuthService:
             if now_wall - ts >= 3600.0:
                 _last_user_touch.pop(uid, None)
                 removed += 1
+
+        for ck, lock in list(_credential_locks.items()):
+            if not lock.locked():
+                _credential_locks.pop(ck, None)
+                removed += 1
+
+        for kh, (exp_mono, _) in list(_api_key_sessions.items()):
+            if now_mono >= exp_mono:
+                _api_key_sessions.pop(kh, None)
+                removed += 1
         return removed
+
+    @classmethod
+    def invalidate_api_key_cache(cls, user_id: Optional[int] = None) -> int:
+        """Evict cached API-key sessions for a user (or all users when user_id is None)."""
+        if user_id is None:
+            removed = len(_api_key_sessions)
+            _api_key_sessions.clear()
+            return removed
+        to_remove = [kh for kh, (_, s) in list(_api_key_sessions.items()) if s.user_id == user_id]
+        for kh in to_remove:
+            _api_key_sessions.pop(kh, None)
+        return len(to_remove)
+
+    @staticmethod
+    def _get_credential_lock(cache_key: str) -> asyncio.Lock:
+        global _credential_locks_loop
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if _credential_locks_loop is not loop:
+            _credential_locks.clear()
+            _credential_locks_loop = loop
+        return _credential_locks.setdefault(cache_key, asyncio.Lock())
 
     @staticmethod
     def _credential_key(username: str, password: str) -> str:
@@ -224,7 +263,8 @@ class AuthService:
         # Credential cache entries are hashed, so match them via the token they resolve to.
         for key in [k for k, t in list(_credential_tokens.items()) if t in tokens_to_remove]:
             _credential_tokens.pop(key, None)
-        return len(tokens_to_remove) + len(cookies_to_remove)
+        api_keys_removed = cls.invalidate_api_key_cache(user_id)
+        return len(tokens_to_remove) + len(cookies_to_remove) + api_keys_removed
 
     @classmethod
     async def touch_user_activity(cls, user_id: int) -> None:
@@ -254,48 +294,60 @@ class AuthService:
             if cached_session:
                 return cached_session
 
-        throttle_key = cls._throttle_key(username, client_ip)
-        cls._check_throttle(throttle_key)
-
+        cred_lock = cls._get_credential_lock(cache_key)
         try:
-            login_resp = await grimmory_client.login(username, password)
-            token = login_resp.accessToken
-            user = await grimmory_client.get_current_user(token)
+            async with cred_lock:
+                cached_token = _credential_tokens.get(cache_key)
+                if cached_token:
+                    cached_session = cls.get_cached_session(cached_token)
+                    if cached_session:
+                        return cached_session
 
-            assigned_libs = parse_assigned_libraries(user.assignedLibraries)
-            session = UserSession(
-                user_id=user.id,
-                username=user.username,
-                token=token,
-                is_admin=user.permissions.admin,
-                assigned_library_ids=assigned_libs,
-                expires_at=datetime.now(timezone.utc) + timedelta(seconds=login_resp.expires),
-            )
-            cls.cache_session(session)
-            _credential_tokens[cache_key] = token
+                throttle_key = cls._throttle_key(username, client_ip)
+                cls._check_throttle(throttle_key)
 
-            # Store user data in SQLite once upon login in background
-            try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(user_sync_service.save_user_data(session))
-            except Exception as e:
-                logger.warning(f"Error saving user login record for {username}: {e}")
+                try:
+                    login_resp = await grimmory_client.login(username, password)
+                    token = login_resp.accessToken
+                    user = await grimmory_client.get_current_user(token)
 
-            # Capture initial read states from Grimmory upon login in background
-            try:
-                user_sync_service.trigger_background_sync(session)
-            except Exception as e:
-                logger.warning(f"Error triggering Grimmory read states sync for user {username}: {e}")
+                    assigned_libs = parse_assigned_libraries(user.assignedLibraries)
+                    session = UserSession(
+                        user_id=user.id,
+                        username=user.username,
+                        token=token,
+                        is_admin=user.permissions.admin,
+                        assigned_library_ids=assigned_libs,
+                        expires_at=datetime.now(timezone.utc) + timedelta(seconds=login_resp.expires),
+                    )
+                    cls.cache_session(session)
+                    _credential_tokens[cache_key] = token
 
-            return session
-        except Exception as e:
-            cls._record_failure(throttle_key)
-            logger.warning(f"Failed authentication for user {username}: {e}")
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid credentials",
-                headers={"WWW-Authenticate": 'Basic realm="Komga"'},
-            )
+                    # Store user data in SQLite once upon login in background
+                    try:
+                        loop = asyncio.get_running_loop()
+                        loop.create_task(user_sync_service.save_user_data(session))
+                    except Exception as e:
+                        logger.warning(f"Error saving user login record for {username}: {e}")
+
+                    # Capture initial read states from Grimmory upon login in background
+                    try:
+                        user_sync_service.trigger_background_sync(session)
+                    except Exception as e:
+                        logger.warning(f"Error triggering Grimmory read states sync for user {username}: {e}")
+
+                    return session
+                except Exception as e:
+                    cls._record_failure(throttle_key)
+                    logger.warning(f"Failed authentication for user {username}: {e}")
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Invalid credentials",
+                        headers={"WWW-Authenticate": 'Basic realm="Komga"'},
+                    )
+        finally:
+            if _credential_locks.get(cache_key) is cred_lock and not cred_lock.locked():
+                _credential_locks.pop(cache_key, None)
 
     @classmethod
     async def get_session_from_token(cls, token: str) -> Optional[UserSession]:
@@ -420,6 +472,16 @@ class AuthService:
             or request.query_params.get("api_key")
         )
         if api_key:
+            key_hash = _hash_cookie_token(api_key)
+            now_mono = time.monotonic()
+            cached_api = _api_key_sessions.get(key_hash)
+            if cached_api is not None:
+                exp_mono, cached_session = cached_api
+                if now_mono < exp_mono:
+                    await cls.touch_user_activity(cached_session.user_id)
+                    return cached_session
+                _api_key_sessions.pop(key_hash, None)
+
             from app.main import db
             user_id = await db.get_user_id_by_api_key(api_key)
             if user_id is not None:
@@ -437,7 +499,7 @@ class AuthService:
                             user_token = await grimmory_client.get_sync_token()
                         except Exception:
                             pass
-                    return UserSession(
+                    session = UserSession(
                         user_id=user_row["id"],
                         username=user_row["username"],
                         token=user_token,
@@ -445,6 +507,14 @@ class AuthService:
                         assigned_library_ids=assigned_libs,
                         expires_at=datetime.now(timezone.utc) + timedelta(days=30),
                     )
+                    if len(_api_key_sessions) >= _MAX_CACHED_SESSIONS:
+                        for kh, (exp_m, _) in list(_api_key_sessions.items()):
+                            if now_mono >= exp_m:
+                                _api_key_sessions.pop(kh, None)
+                        if len(_api_key_sessions) >= _MAX_CACHED_SESSIONS:
+                            _api_key_sessions.pop(next(iter(_api_key_sessions)), None)
+                    _api_key_sessions[key_hash] = (now_mono + _API_KEY_CACHE_TTL_SECONDS, session)
+                    return session
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or revoked API key",

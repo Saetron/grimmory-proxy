@@ -135,13 +135,13 @@
         <div class="form-group" style="margin-bottom: 0;">
           <label for="image_cache_memory_max_items">Max RAM Cache Pages</label>
           <input type="number" id="image_cache_memory_max_items" name="image_cache_memory_max_items" class="form-control" value="{{ settings.image_cache_memory_max_items }}" min="10" max="1000">
-          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Max compressed pages retained in RAM (~30-50 MB RAM for 150 pages).</span>
+          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Max pages retained in RAM (compressed or original, capped at 128 MiB by default).</span>
         </div>
 
         <div class="form-group" style="margin-bottom: 0;">
           <label for="image_prefetch_pages">Prefetch Next Pages</label>
-          <input type="number" id="image_prefetch_pages" name="image_prefetch_pages" class="form-control" value="{{ settings.image_prefetch_pages }}" min="0" max="5">
-          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Pre-loads upcoming pages into RAM cache in the background for instant page turns (0 to disable).</span>
+          <input type="number" id="image_prefetch_pages" name="image_prefetch_pages" class="form-control" value="{{ settings.image_prefetch_pages }}" min="0" max="8">
+          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Pre-loads upcoming pages into RAM cache in the background for instant page turns (works with compression on or off; 0 to disable).</span>
         </div>
       </div>
     </div>

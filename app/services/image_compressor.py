@@ -40,7 +40,7 @@ class MemoryPageCache:
     for reader page flips.
     """
 
-    def __init__(self, max_items: int = 150, max_bytes: int = 64 * 1024 * 1024):
+    def __init__(self, max_items: int = 150, max_bytes: int = 128 * 1024 * 1024):
         self.max_items = max_items
         self.max_bytes = max_bytes
         self._cache: OrderedDict[str, Tuple[bytes, str, float]] = OrderedDict()
@@ -62,6 +62,8 @@ class MemoryPageCache:
             return None
 
     def set(self, key: str, data: bytes, mime_type: str) -> None:
+        if self.max_bytes > 0 and len(data) > self.max_bytes:
+            return
         with self._lock:
             if key in self._cache:
                 old_data, _, _ = self._cache[key]
@@ -161,8 +163,12 @@ class DiskPageCache:
             logger.warning(f"Error writing to disk page cache: {e}")
 
     def has_key(self, key: str) -> bool:
-        with self._lock:
-            return key in self._cache
+        try:
+            file_path = self._get_path(key)
+            meta_path = self._get_path(f"{key}_meta", ext="txt")
+            return file_path.is_file() and meta_path.is_file()
+        except Exception:
+            return False
 
     def clear(self) -> None:
         try:
@@ -204,8 +210,8 @@ class ImageCompressor:
     def __init__(self):
         self.memory_cache = MemoryPageCache(max_items=settings.image_cache_memory_max_items)
         self.disk_cache = DiskPageCache(base_dir=settings.image_cache_disk_dir)
-        self._prefetch_inflight: Set[Tuple[int, int, str]] = set()
         self._prefetch_tasks: Set[asyncio.Task] = set()
+        self._inflight_fetches: Dict[str, asyncio.Task] = {}
         self._prefetch_sem: Optional[asyncio.Semaphore] = None
         self._prefetch_loop = None
 
@@ -215,19 +221,44 @@ class ImageCompressor:
         except RuntimeError:
             loop = None
         if self._prefetch_sem is None or self._prefetch_loop != loop:
-            self._prefetch_sem = asyncio.Semaphore(2)
+            self._prefetch_sem = asyncio.Semaphore(3)
+            self._inflight_fetches.clear()
             self._prefetch_loop = loop
         return self._prefetch_sem
 
-    def _resolve_target_format(self, convert: Optional[str]) -> Optional[Tuple[str, bool]]:
+    def _sync_inflight_loop(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if self._prefetch_loop is not loop:
+            self._inflight_fetches.clear()
+            self._prefetch_sem = asyncio.Semaphore(3)
+            self._prefetch_loop = loop
+
+    def _resolve_cache_variant(
+        self, convert: Optional[str]
+    ) -> Tuple[str, Optional[str], int, int, bool]:
+        """Return (variant_tag, target_format_or_none, quality, max_dim, force_format)."""
         client_requested_convert = convert is not None and convert.strip() != ""
+        quality = max(1, min(100, settings.image_compression_quality))
+        max_dim = max(0, settings.image_compression_max_dimension)
         if client_requested_convert:
-            return convert.strip().lower(), True
+            fmt = convert.strip().lower()
+            return f"{fmt}:{quality}:{max_dim}", fmt, quality, max_dim, True
         if settings.image_compression_enabled:
-            fmt_setting = settings.image_compression_format.lower()
-            if fmt_setting != "original":
-                return fmt_setting, False
-        return None
+            fmt = settings.image_compression_format.lower()
+            return f"{fmt}:{quality}:{max_dim}", fmt, quality, max_dim, False
+        return "raw", None, 0, 0, False
+
+    def _build_cache_key(
+        self,
+        book_id: int,
+        page_number: int,
+        convert: Optional[str] = None,
+    ) -> str:
+        variant_tag, _, _, _, _ = self._resolve_cache_variant(convert)
+        return f"{book_id}:{page_number}:{variant_tag}"
 
     def get_cached_page(
         self,
@@ -235,17 +266,70 @@ class ImageCompressor:
         page_number: int,
         convert: Optional[str] = None,
     ) -> Optional[Tuple[bytes, str]]:
-        resolved = self._resolve_target_format(convert)
-        if resolved is None:
-            return None
         cache = self._get_cache()
         if not cache:
             return None
-        target_format, _ = resolved
-        quality = max(1, min(100, settings.image_compression_quality))
-        max_dim = max(0, settings.image_compression_max_dimension)
-        cache_key = f"{book_id}:{page_number}:{target_format}:{quality}:{max_dim}"
+        cache_key = self._build_cache_key(book_id, page_number, convert)
         return cache.get(cache_key)
+
+    async def fetch_or_get_page(
+        self,
+        book_id: int,
+        page_number: int,
+        token: Optional[str],
+        convert: Optional[str] = None,
+        fetcher=None,
+    ) -> Optional[Tuple[bytes, str]]:
+        """
+        Return a cached or fetched/processed page using single-flight deduplication
+        so concurrent foreground requests and background prefetches share one upstream fetch.
+        If a joined prefetch task is cancelled or fails to return data, fall through once
+        to a direct foreground fetch.
+        """
+        cached = self.get_cached_page(book_id, page_number, convert=convert)
+        if cached is not None:
+            return cached
+
+        self._sync_inflight_loop()
+        cache_key = self._build_cache_key(book_id, page_number, convert)
+        existing = self._inflight_fetches.get(cache_key)
+        if existing is not None and not existing.done():
+            was_prefetch = existing in self._prefetch_tasks
+            try:
+                joined_result = await asyncio.shield(existing)
+            except asyncio.CancelledError:
+                if not was_prefetch or not existing.cancelled():
+                    raise
+                joined_result = None
+            if joined_result is not None:
+                return joined_result
+            if not was_prefetch:
+                return None
+
+        from app.clients.grimmory import grimmory_client
+
+        fetch_fn = fetcher or grimmory_client.stream_page_image
+
+        async def _run_single_flight() -> Optional[Tuple[bytes, str]]:
+            try:
+                raw_bytes = await fetch_fn(book_id, page_number, token=token)
+                if not raw_bytes:
+                    return None
+                return await self.process_page_image(
+                    book_id=book_id,
+                    page_number=page_number,
+                    raw_bytes=raw_bytes,
+                    convert=convert,
+                    skip_cache_lookup=True,
+                )
+            finally:
+                cur = asyncio.current_task()
+                if self._inflight_fetches.get(cache_key) is cur:
+                    self._inflight_fetches.pop(cache_key, None)
+
+        task = asyncio.get_running_loop().create_task(_run_single_flight())
+        self._inflight_fetches[cache_key] = task
+        return await asyncio.shield(task)
 
     def schedule_prefetch(
         self,
@@ -255,62 +339,69 @@ class ImageCompressor:
         token: Optional[str],
         convert: Optional[str] = None,
     ) -> None:
-        prefetch_count = max(0, min(5, int(settings.image_prefetch_pages or 0)))
+        prefetch_count = max(0, min(8, int(settings.image_prefetch_pages or 0)))
         if prefetch_count <= 0 or settings.image_cache_type.lower() != "memory":
-            return
-        resolved = self._resolve_target_format(convert)
-        if resolved is None:
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
 
-        target_format, _ = resolved
-        quality = max(1, min(100, settings.image_compression_quality))
-        max_dim = max(0, settings.image_compression_max_dimension)
+        self._sync_inflight_loop()
         from app.clients.grimmory import grimmory_client
 
         for offset in range(1, prefetch_count + 1):
             next_page = current_page + offset
             if page_count > 0 and next_page > page_count:
                 break
-            cache_key = f"{book_id}:{next_page}:{target_format}:{quality}:{max_dim}"
-            inflight_key = (int(book_id), int(next_page), cache_key)
-            if self.memory_cache.has_key(cache_key) or inflight_key in self._prefetch_inflight:
+            cache_key = self._build_cache_key(book_id, next_page, convert)
+            if self.memory_cache.has_key(cache_key):
+                continue
+            existing = self._inflight_fetches.get(cache_key)
+            if existing is not None and not existing.done():
                 continue
 
-            self._prefetch_inflight.add(inflight_key)
-
-            async def _run_prefetch(p_num: int = next_page, key: Tuple[int, int, str] = inflight_key) -> None:
+            async def _run_prefetch(
+                p_num: int = next_page,
+                c_key: str = cache_key,
+            ) -> Optional[Tuple[bytes, str]]:
                 sem = self._get_prefetch_sem()
                 try:
                     async with sem:
                         raw_bytes = await grimmory_client.stream_page_image(book_id, p_num, token=token)
-                        if raw_bytes:
-                            await self.process_page_image(
-                                book_id=book_id,
-                                page_number=p_num,
-                                raw_bytes=raw_bytes,
-                                convert=convert,
-                            )
+                        if not raw_bytes:
+                            return None
+                        return await self.process_page_image(
+                            book_id=book_id,
+                            page_number=p_num,
+                            raw_bytes=raw_bytes,
+                            convert=convert,
+                            skip_cache_lookup=True,
+                        )
                 except asyncio.CancelledError:
-                    pass
+                    return None
                 except Exception as exc:
                     logger.debug(f"Page prefetch skipped for book={book_id} page={p_num}: {exc}")
+                    return None
                 finally:
-                    self._prefetch_inflight.discard(key)
+                    cur = asyncio.current_task()
+                    if self._inflight_fetches.get(c_key) is cur:
+                        self._inflight_fetches.pop(c_key, None)
 
             task = loop.create_task(_run_prefetch())
+            self._inflight_fetches[cache_key] = task
             self._prefetch_tasks.add(task)
             task.add_done_callback(self._prefetch_tasks.discard)
 
     def cancel_prefetches(self) -> None:
-        for t in list(self._prefetch_tasks):
+        prefetch_set = set(self._prefetch_tasks)
+        for t in list(prefetch_set):
             if not t.done():
                 t.cancel()
         self._prefetch_tasks.clear()
-        self._prefetch_inflight.clear()
+        for k, t in list(self._inflight_fetches.items()):
+            if t in prefetch_set or t.done():
+                self._inflight_fetches.pop(k, None)
 
     def _get_cache(self):
         cache_type = settings.image_cache_type.lower()
@@ -409,6 +500,7 @@ class ImageCompressor:
         page_number: int,
         raw_bytes: bytes,
         convert: Optional[str] = None,
+        skip_cache_lookup: bool = False,
     ) -> Tuple[bytes, str]:
         """
         Process, transcode, and compress page image asynchronously.
@@ -417,24 +509,36 @@ class ImageCompressor:
         if not raw_bytes:
             return raw_bytes, "image/jpeg"
 
-        # Determine target format and whether compression should run
-        client_requested_convert = convert is not None and convert.strip() != ""
-        target_format: Optional[str] = None
-        force_format = False
+        # Determine target format and cache variant key
+        _, configured_fmt, quality, max_dim, force_format = self._resolve_cache_variant(convert)
+        cache = self._get_cache()
+        cache_key = self._build_cache_key(book_id, page_number, convert)
 
-        if client_requested_convert:
-            target_format = convert.strip().lower()
-            force_format = True
-        elif settings.image_compression_enabled:
+        # Check cache first for all modes (unless caller just checked it)
+        if cache and not skip_cache_lookup:
+            cached_result = cache.get(cache_key)
+            if cached_result is not None:
+                return cached_result
+
+        if configured_fmt is None:
+            # Compression disabled and no conversion requested: cache raw bytes in RAM/disk
+            orig_mime = detect_image_mime(raw_bytes)
+            if cache:
+                cache.set(cache_key, raw_bytes, orig_mime)
+            return raw_bytes, orig_mime
+
+        target_format = configured_fmt
+        if not force_format:
             # Check minimum size threshold before applying compression
             threshold_bytes = settings.image_compression_min_size_kb * 1024
             if len(raw_bytes) < threshold_bytes:
-                # Page is already sufficiently small; return original without recompressing
-                return raw_bytes, detect_image_mime(raw_bytes)
+                # Page is already sufficiently small; cache and serve original without recompressing
+                orig_mime = detect_image_mime(raw_bytes)
+                if cache:
+                    cache.set(cache_key, raw_bytes, orig_mime)
+                return raw_bytes, orig_mime
 
-            fmt_setting = settings.image_compression_format.lower()
-            if fmt_setting == "original":
-                # Detect original format
+            if configured_fmt == "original":
                 orig_mime = detect_image_mime(raw_bytes)
                 if "png" in orig_mime:
                     target_format = "png"
@@ -442,22 +546,6 @@ class ImageCompressor:
                     target_format = "webp"
                 else:
                     target_format = "jpeg"
-            else:
-                target_format = fmt_setting
-        else:
-            # Compression disabled and no conversion requested
-            return raw_bytes, detect_image_mime(raw_bytes)
-
-        quality = max(1, min(100, settings.image_compression_quality))
-        max_dim = max(0, settings.image_compression_max_dimension)
-
-        # Check cache
-        cache = self._get_cache()
-        cache_key = f"{book_id}:{page_number}:{target_format}:{quality}:{max_dim}"
-        if cache:
-            cached_result = cache.get(cache_key)
-            if cached_result is not None:
-                return cached_result
 
         # Run compression in thread pool to prevent blocking the async event loop
         compressed_bytes, content_type = await asyncio.to_thread(
@@ -469,7 +557,7 @@ class ImageCompressor:
             force_format,
         )
 
-        # Store in cache
+        # Store in cache under the variant-specific cache_key (including "original")
         if cache:
             cache.set(cache_key, compressed_bytes, content_type)
 

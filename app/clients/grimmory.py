@@ -80,15 +80,25 @@ class GrimmoryClient:
             follow_redirects=True,
             limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
         )
+        self._media_http_client = httpx.AsyncClient(
+            base_url=self.base_url,
+            timeout=httpx.Timeout(connect=10.0, read=25.0, write=15.0, pool=15.0),
+            follow_redirects=True,
+            limits=httpx.Limits(max_connections=30, max_keepalive_connections=20),
+        )
 
     async def close(self) -> None:
-        await self._http_client.aclose()
+        try:
+            await self._http_client.aclose()
+        finally:
+            await self._media_http_client.aclose()
 
     def update_base_url(self, new_url: str) -> None:
         """Updates the target Grimmory base URL and resets cached sync authentication."""
         cleaned = new_url.rstrip("/")
         self.base_url = cleaned
         self._http_client.base_url = httpx.URL(cleaned)
+        self._media_http_client.base_url = httpx.URL(cleaned)
         self._sync_token = None
         self._sync_token_expires_at = None
         self._user_favorites_cache.clear()
@@ -133,11 +143,17 @@ class GrimmoryClient:
         force: bool = False,
         max_retries: int = 2,
         base_delay: float = 2.0,
+        failed_token: Optional[str] = None,
     ) -> str:
-        """Get or refresh dedicated sync account token with retry on transient errors."""
+        """Get or refresh dedicated sync account token with single-flight protection and retry."""
         async with self.lock:
             now = datetime.now(timezone.utc)
-            if not force and self._sync_token and self._sync_token_expires_at and (self._sync_token_expires_at - now).total_seconds() > 120:
+            has_fresh_token = (
+                self._sync_token
+                and self._sync_token_expires_at
+                and (self._sync_token_expires_at - now).total_seconds() > 120
+            )
+            if has_fresh_token and (not force or (failed_token is not None and self._sync_token != failed_token)):
                 return self._sync_token
 
             if not settings.sync_username or not settings.sync_password:
@@ -198,17 +214,30 @@ class GrimmoryClient:
             headers["Authorization"] = f"Bearer {token}"
         return headers
 
+    async def _refresh_token_after_auth_failure(self, failed_token: Optional[str]) -> Tuple[str, bool]:
+        """Return (replacement_token, used_cached_sync_token) after a 401/403 response."""
+        if failed_token and failed_token != self._sync_token:
+            candidate = await self.get_sync_token(force=False)
+            if candidate and candidate != failed_token:
+                return candidate, True
+        refreshed = await self.get_sync_token(force=True, failed_token=failed_token)
+        return refreshed, False
+
     async def _request_with_auth(
         self,
         method: str,
         url: str,
         token: Optional[str] = None,
         retry_always: bool = False,
+        http_client: Optional[httpx.AsyncClient] = None,
+        retry_delay: float = 1.5,
+        retry_transient_status: bool = False,
         **kwargs: Any,
     ) -> Tuple[httpx.Response, str]:
         is_sync = self._is_sync_token(token)
         auth_token = token or await self.get_sync_token()
-        http_fn = getattr(self._http_client, method.lower())
+        client = http_client or self._http_client
+        http_fn = getattr(client, method.lower())
         is_get = method.upper() == "GET"
         try:
             resp = await http_fn(url, headers=self._headers(auth_token), **kwargs)
@@ -217,11 +246,27 @@ class GrimmoryClient:
                 raise
             reason = str(exc).strip() or type(exc).__name__
             logger.debug(f"Grimmory GET {url} failed ({reason}); retrying once...")
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(retry_delay)
+            resp = await http_fn(url, headers=self._headers(auth_token), **kwargs)
+        if is_get and retry_transient_status and resp.status_code in (429, 502, 503, 504):
+            wait_s = retry_delay
+            retry_after = resp.headers.get("Retry-After") if hasattr(resp, "headers") else None
+            if retry_after:
+                try:
+                    wait_s = min(2.0, max(0.0, float(retry_after)))
+                except (TypeError, ValueError):
+                    pass
+            logger.debug(f"Grimmory GET {url} returned HTTP {resp.status_code}; retrying once in {wait_s:.2f}s...")
+            if wait_s > 0:
+                await asyncio.sleep(wait_s)
             resp = await http_fn(url, headers=self._headers(auth_token), **kwargs)
         if resp.status_code in (401, 403) and (retry_always or is_sync):
-            auth_token = await self.get_sync_token(force=True)
-            resp = await http_fn(url, headers=self._headers(auth_token), **kwargs)
+            new_token, used_cached = await self._refresh_token_after_auth_failure(auth_token)
+            resp = await http_fn(url, headers=self._headers(new_token), **kwargs)
+            auth_token = new_token
+            if resp.status_code in (401, 403) and used_cached:
+                auth_token = await self.get_sync_token(force=True, failed_token=new_token)
+                resp = await http_fn(url, headers=self._headers(auth_token), **kwargs)
         return resp, auth_token
 
     # ---------------- Upstream Queries ----------------
@@ -496,10 +541,19 @@ class GrimmoryClient:
     # ---------------- Streaming & Media ----------------
 
     async def stream_thumbnail(self, book_id: int, token: Optional[str] = None) -> Optional[bytes]:
-        """Fetch thumbnail bytes from Grimmory."""
+        """Fetch thumbnail bytes from Grimmory via the dedicated media HTTP pool."""
+        eff_token = None if (settings.sync_username and settings.sync_password) else token
         for path in [f"/api/v1/media/book/{book_id}/thumbnail", f"/api/v1/media/book/{book_id}/cover"]:
             try:
-                resp, _ = await self._request_with_auth("GET", path, token=token, retry_always=True)
+                resp, _ = await self._request_with_auth(
+                    "GET",
+                    path,
+                    token=eff_token,
+                    retry_always=True,
+                    http_client=self._media_http_client,
+                    retry_delay=0.3,
+                    retry_transient_status=True,
+                )
                 if resp.status_code == 200 and resp.content:
                     return resp.content
             except Exception as e:
@@ -507,8 +561,17 @@ class GrimmoryClient:
         return None
 
     async def stream_page_image(self, book_id: int, page_number: int, token: Optional[str] = None) -> Optional[bytes]:
+        eff_token = None if (settings.sync_username and settings.sync_password) else token
         path = f"/api/v1/media/book/{book_id}/cbx/pages/{page_number}"
-        resp, _ = await self._request_with_auth("GET", path, token=token, retry_always=True)
+        resp, _ = await self._request_with_auth(
+            "GET",
+            path,
+            token=eff_token,
+            retry_always=True,
+            http_client=self._media_http_client,
+            retry_delay=0.3,
+            retry_transient_status=True,
+        )
         if resp.status_code == 200:
             return resp.content
         return None
@@ -519,9 +582,14 @@ class GrimmoryClient:
         resp = await self._http_client.send(req, stream=True)
         if resp.status_code in (401, 403):
             await resp.aclose()
-            auth_token = await self.get_sync_token(force=True)
-            req = self._http_client.build_request("GET", f"/api/v1/books/{book_id}/download", headers=self._headers(auth_token))
+            new_token, used_cached = await self._refresh_token_after_auth_failure(auth_token)
+            req = self._http_client.build_request("GET", f"/api/v1/books/{book_id}/download", headers=self._headers(new_token))
             resp = await self._http_client.send(req, stream=True)
+            if resp.status_code in (401, 403) and used_cached:
+                await resp.aclose()
+                auth_token = await self.get_sync_token(force=True, failed_token=new_token)
+                req = self._http_client.build_request("GET", f"/api/v1/books/{book_id}/download", headers=self._headers(auth_token))
+                resp = await self._http_client.send(req, stream=True)
         resp.raise_for_status()
         return resp
 

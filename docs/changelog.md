@@ -10,7 +10,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **GHCR Container Cleanup Workflow (`.github/workflows/cleanup-packages.yml`, `scripts/cleanup_ghcr.py`)**: Added a weekly + manual (`workflow_dispatch`, default `dry_run: true`) cleanup workflow and stdlib-only Python helper that keeps `latest` plus the newest `keep_tags` tagged releases (default `5`), inspects kept multi-arch OCI indexes / BuildKit attestations to protect referenced child manifests, skips untagged deletions as a fail-safe if manifest inspection fails, and writes a Markdown report to `GITHUB_STEP_SUMMARY`.
+- **GHCR Container Cleanup Workflow (`.github/workflows/cleanup-packages.yml`, `scripts/cleanup_ghcr.py`)**: Added a weekly and manual (`workflow_dispatch`, default `dry_run: true`) workflow that keeps `latest` plus the newest `keep_tags` releases (default `5`), inspects kept multi-arch OCI indexes / BuildKit attestations to protect referenced child manifests, skips untagged deletions as a fail-safe if manifest inspection fails, and writes a summary to `GITHUB_STEP_SUMMARY`.
+
+### Performance
+- **Fast Reader Page Streaming & Caching**:
+  - Isolated reader page and thumbnail streaming onto a dedicated `httpx.AsyncClient` pool (`read=25s`, fast `0.3s` retry on network errors and transient `429`/`502`/`503`/`504` responses) so background catalog syncs and archive downloads cannot stall page turns.
+  - Enabled `MemoryPageCache` (`128 MiB` cap, skipping single entries `> max_bytes`) and background prefetch (`IMAGE_PREFETCH_PAGES`, default `3`, max `8`, concurrency `3`) even when image compression is disabled or pages fall below `IMAGE_COMPRESSION_MIN_SIZE_KB`.
+  - Added single-flight request deduplication (`ImageCompressor.fetch_or_get_page()`) so rapid page flips coalesce onto active prefetches (falling through cleanly if a prefetch is cancelled or fails), plus a 5-minute in-memory book metadata cache for non-admin library access checks and prefetch scheduling.
+- **Lock-Free API-Key Auth & Caching**: Moved `Database.get_user_id_by_api_key()` off `write_lock` onto the read pool with 60s-throttled background `last_used_at` updates, and added a 60s hashed in-memory API-key session cache invalidated immediately on key deletion or user purge.
+
+### Fixed
+- **Token-Refresh Stampede on Expired JWTs**: Prevented concurrent `401`/`403` responses on expired user cookie or API-key tokens from triggering repeated forced Grimmory logins; media reads proactively use the auto-renewed sync token when configured (after Komga library access checks pass), concurrent sync-token refreshes share a single login, and Basic Auth logins are deduplicated per credential.
+- **Disk Page Cache Lookup**: Fixed `DiskPageCache.has_key()` referencing non-existent attributes and guarded against invalid page numbers (`< 1`) before hitting Grimmory.
 
 ### Dependencies
 - Bumped `actions/setup-node` from `4` to `7` in `.github/workflows/tests.yml` (#99).

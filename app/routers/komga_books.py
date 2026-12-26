@@ -5,6 +5,7 @@ import json
 import logging
 import mimetypes
 import posixpath
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -25,7 +26,7 @@ from app.services.filter_utils import (
     require_library_access,
     resolve_effective_library_ids,
 )
-from app.services.image_compressor import image_compressor
+from app.services.image_compressor import detect_image_mime, image_compressor
 from app.services.koreader_utils import (
     build_grimmory_progress_request,
     send_koreader_progress_sync,
@@ -40,6 +41,9 @@ _page_progress_locks: Dict[tuple, asyncio.Lock] = {}
 _pending_upstream_progress: Dict[tuple, Dict[str, Any]] = {}
 _upstream_progress_tasks: Dict[tuple, asyncio.Task] = {}
 _upstream_progress_flush_events: Dict[tuple, asyncio.Event] = {}
+_book_meta_cache: Dict[int, Tuple[float, Optional[int], int]] = {}
+_BOOK_META_TTL_SECONDS = 300.0
+_BOOK_META_MAX_ENTRIES = 500
 
 
 def prune_page_progress_locks() -> int:
@@ -57,6 +61,11 @@ def prune_page_progress_locks() -> int:
     for key in list(_upstream_progress_flush_events.keys()):
         if key not in _upstream_progress_tasks and key not in _pending_upstream_progress:
             _upstream_progress_flush_events.pop(key, None)
+            removed += 1
+    now = time.monotonic()
+    for bid, (ts, _, _) in list(_book_meta_cache.items()):
+        if now - ts >= _BOOK_META_TTL_SECONDS:
+            _book_meta_cache.pop(bid, None)
             removed += 1
     return removed
 
@@ -627,19 +636,43 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
             if _page_progress_locks.get(lock_key) is lock and not lock.locked():
                 _page_progress_locks.pop(lock_key, None)
 
+    async def _get_cached_book_meta(book_id: int) -> Optional[Tuple[Optional[int], int]]:
+        """Return (library_id, page_count) from short-TTL RAM cache or SQLite."""
+        now = time.monotonic()
+        cached_entry = _book_meta_cache.get(book_id)
+        if cached_entry is not None and (now - cached_entry[0]) < _BOOK_META_TTL_SECONDS:
+            return cached_entry[1], cached_entry[2]
+        try:
+            rec = await db.get_book_by_id(book_id)
+        except Exception:
+            return None
+        if not rec:
+            return None
+        lib_id = rec.get("library_id")
+        p_count = int(rec.get("page_count") or 0)
+        if len(_book_meta_cache) >= _BOOK_META_MAX_ENTRIES:
+            for bid, (ts, _, _) in list(_book_meta_cache.items()):
+                if now - ts >= _BOOK_META_TTL_SECONDS:
+                    _book_meta_cache.pop(bid, None)
+            if len(_book_meta_cache) >= _BOOK_META_MAX_ENTRIES:
+                _book_meta_cache.pop(next(iter(_book_meta_cache)), None)
+        _book_meta_cache[book_id] = (now, lib_id, p_count)
+        return lib_id, p_count
+
     async def _maybe_schedule_prefetch(
         book_id: int,
         page_number: int,
         token: Optional[str],
         convert: Optional[str],
+        known_page_count: Optional[int] = None,
     ) -> None:
         if int(settings.image_prefetch_pages or 0) <= 0 or settings.image_cache_type.lower() != "memory":
             return
-        try:
-            rec = await db.get_book_by_id(book_id)
-            p_count = int((rec.get("page_count") if rec else 0) or 0)
-        except Exception:
-            p_count = 0
+        if known_page_count is not None:
+            p_count = known_page_count
+        else:
+            meta = await _get_cached_book_meta(book_id)
+            p_count = meta[1] if meta is not None else 0
         image_compressor.schedule_prefetch(
             book_id=book_id,
             current_page=page_number,
@@ -655,49 +688,60 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
         convert: Optional[str] = None,
         raw: bool = False,
     ) -> Response:
-        if user and not user.is_admin and user.assigned_library_ids:
-            record = await db.get_book_by_id(book_id)
-            if record:
-                require_library_access(user, record.get("library_id"), detail="Book not found")
+        if page_number < 1:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Page image not found")
 
-        if page_number > 0 and user:
+        known_page_count: Optional[int] = None
+        if user and not user.is_admin and user.assigned_library_ids:
+            meta = await _get_cached_book_meta(book_id)
+            if meta is not None:
+                require_library_access(user, meta[0], detail="Book not found")
+                known_page_count = meta[1]
+
+        if user:
             asyncio.create_task(_record_page_read_progress(user, book_id, page_number))
 
-        if not raw:
-            cached = image_compressor.get_cached_page(book_id, page_number, convert=convert)
-            if cached is not None:
-                await _maybe_schedule_prefetch(book_id, page_number, user.token if user else None, convert)
-                return Response(content=cached[0], media_type=cached[1])
+        user_token = user.token if user else None
 
-        img_bytes = await grimmory_client.stream_page_image(book_id, page_number, token=user.token)
+        if not raw:
+            result = await image_compressor.fetch_or_get_page(
+                book_id=book_id,
+                page_number=page_number,
+                token=user_token,
+                convert=convert,
+                fetcher=grimmory_client.stream_page_image,
+            )
+            if result is not None:
+                await _maybe_schedule_prefetch(book_id, page_number, user_token, convert, known_page_count)
+                return Response(content=result[0], media_type=result[1])
+
+            # Fallback to book thumbnail if page image not directly streamable
+            img_bytes = thumbnail_cache.get_thumbnail("book", str(book_id))
+            if not img_bytes:
+                img_bytes = await grimmory_client.stream_thumbnail(book_id, token=user_token)
+            if not img_bytes:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Page image not found")
+
+            img_bytes, content_type = await image_compressor.process_page_image(
+                book_id=book_id,
+                page_number=page_number,
+                raw_bytes=img_bytes,
+                convert=convert,
+            )
+            await _maybe_schedule_prefetch(book_id, page_number, user_token, convert, known_page_count)
+            return Response(content=img_bytes, media_type=content_type)
+
+        img_bytes = await grimmory_client.stream_page_image(book_id, page_number, token=user_token)
         if not img_bytes:
             # Fallback to book thumbnail if page image not directly streamable
             img_bytes = thumbnail_cache.get_thumbnail("book", str(book_id))
             if not img_bytes:
-                img_bytes = await grimmory_client.stream_thumbnail(book_id, token=user.token)
+                img_bytes = await grimmory_client.stream_thumbnail(book_id, token=user_token)
 
         if not img_bytes:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Page image not found")
 
-        if raw:
-            content_type = "image/jpeg"
-            if img_bytes[:8] == b"\x89PNG\r\n\x1a\n":
-                content_type = "image/png"
-            elif img_bytes[:4] == b"RIFF" and img_bytes[8:12] == b"WEBP":
-                content_type = "image/webp"
-            elif img_bytes[:6] in (b"GIF87a", b"GIF89a"):
-                content_type = "image/gif"
-            return Response(content=img_bytes, media_type=content_type)
-
-        img_bytes, content_type = await image_compressor.process_page_image(
-            book_id=book_id,
-            page_number=page_number,
-            raw_bytes=img_bytes,
-            convert=convert,
-        )
-        await _maybe_schedule_prefetch(book_id, page_number, user.token if user else None, convert)
-
-        return Response(content=img_bytes, media_type=content_type)
+        return Response(content=img_bytes, media_type=detect_image_mime(img_bytes))
 
     @router.get("/api/v1/books/{book_id}/pages/{page_number}")
     async def get_book_page_image(

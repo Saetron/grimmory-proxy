@@ -137,6 +137,7 @@ async def delete_user_api_key(
 ) -> Response:
     from app.main import db
     await db.delete_api_key(user.user_id, key_id)
+    AuthService.invalidate_api_key_cache(user.user_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

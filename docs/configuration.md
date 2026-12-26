@@ -42,10 +42,10 @@
 | `IMAGE_COMPRESSION_QUALITY` | `80` | Quality setting (1–100) for on-the-fly compressed reader pages. |
 | `IMAGE_COMPRESSION_MAX_DIMENSION` | `1920` | Maximum width or height in pixels for compressed pages (`0` to preserve original dimensions). |
 | `IMAGE_COMPRESSION_MIN_SIZE_KB` | `400` | Minimum file size in KB before compression is applied (smaller pages are served as-is to save CPU). |
-| `IMAGE_CACHE_TYPE` | `memory` | Cache backend for compressed pages (`memory`, `none`, or `disk`). `memory` uses zero SSD writes. |
-| `IMAGE_CACHE_MEMORY_MAX_ITEMS` | `150` | Maximum number of compressed pages retained in memory LRU cache. |
-| `IMAGE_CACHE_DISK_DIR` | `/app/data/page_cache` | Disk directory for cached compressed pages when `IMAGE_CACHE_TYPE=disk`. |
-| `IMAGE_PREFETCH_PAGES` | `2` | Number of upcoming reader pages to prefetch into RAM cache in the background (`0` to disable; max `5`). Prefetched pages do not record read progress. |
+| `IMAGE_CACHE_TYPE` | `memory` | Cache backend for reader pages (`memory`, `none`, or `disk`; works for both compressed and original pages). `memory` uses zero SSD writes. |
+| `IMAGE_CACHE_MEMORY_MAX_ITEMS` | `150` | Maximum number of pages retained in memory LRU cache (capped at `128 MiB` by default). |
+| `IMAGE_CACHE_DISK_DIR` | `/app/data/page_cache` | Disk directory for cached pages when `IMAGE_CACHE_TYPE=disk`. |
+| `IMAGE_PREFETCH_PAGES` | `3` | Number of upcoming reader pages to prefetch into RAM cache in the background (`0` to disable; max `8`). Works with compression on or off; prefetched pages do not record read progress. |
 | `MEMORY_GC_INTERVAL_MINUTES` | `15` | Interval in minutes for periodic WAL checkpointing, idle cache pruning, gen-2 cyclic garbage collection, and heap trimming (`0` to disable). |
 | `SQLITE_CACHE_SIZE` | `-8000` | SQLite page cache size limit in KiB (negative value specifies KiB; Docker image sets `-2000` for lower RAM usage). |
 | `SQLITE_MMAP_SIZE` | `67108864` | SQLite memory-mapped I/O size limit in bytes (`0` to disable mmap; Docker image sets `0` to minimize RSS). |
@@ -109,7 +109,7 @@ MariaDB 11.6.2+ enables `innodb_snapshot_isolation = ON` by default, which can r
 ## Memory Management, Page Prefetch & Periodic GC
 
 - **Periodic GC Loop (`MEMORY_GC_INTERVAL_MINUTES=15`)**: Runs a passive SQLite WAL checkpoint, shrinks idle SQLite pool memory, prunes expired/idle entries from in-memory caches and lock tables, triggers generation-2 cyclic garbage collection, and invokes glibc `malloc_trim(0)` on Linux. Live telemetry and a manual **Reclaim Memory** button are available on `/stats`.
-- **Reader Page Prefetch (`IMAGE_PREFETCH_PAGES=2`)**: Prefetches the next 1–5 pages into `MemoryPageCache` while reading so page turns serve directly from RAM without hitting Grimmory. Prefetched pages never update reading progress.
+- **Reader Page Prefetch (`IMAGE_PREFETCH_PAGES=3`)**: Prefetches up to 8 upcoming pages into `MemoryPageCache` while reading (with compression on or off, including pages below `IMAGE_COMPRESSION_MIN_SIZE_KB`) so page turns serve directly from RAM without hitting Grimmory. Concurrent foreground requests coalesce onto active prefetches via single-flight deduplication, and prefetched pages never update reading progress.
 - **Docker Low-RAM Defaults**: The `Dockerfile` sets `MALLOC_ARENA_MAX=2`, `SQLITE_CACHE_SIZE=-2000`, and `SQLITE_MMAP_SIZE=0` to keep long-running container RSS compact.
 
 ---
