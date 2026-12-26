@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **CI Release Notes Extraction (`.github/workflows/ci.yml`)**: Stripped trailing `---` horizontal rules and reference links when generating `release_notes.md` from `CHANGELOG.md` so automated GitHub Releases match changelog sections cleanly.
+
 ---
 
 ## [1.14.10] - 2026-12-26

@@ -151,6 +151,7 @@ jobs:
           pattern = rf'## \[{re.escape(version)}(?:\.0)?\][^\n]*\n(.*?)(?=\n## \[|\Z)'
           match = re.search(pattern, changelog, re.DOTALL)
           notes = match.group(1).strip() if match else f'Release v{version}'
+          notes = re.sub(r'\n---\s*(?:\n\[[^\]]+\]:.*)*$', '', notes, flags=re.S).strip()
           Path('release_notes.md').write_text(notes, encoding='utf-8')
           "
           gh release create "$TAG" --title "$TAG" --notes-file release_notes.md || gh release edit "$TAG" --title "$TAG" --notes-file release_notes.md
