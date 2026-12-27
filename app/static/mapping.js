@@ -92,6 +92,7 @@
 
   const state = {
     mode: "queue",
+    queueLoaded: false,
     statusFilter: "pending_review",
     providerFilter: "",
     page: 0,
@@ -231,6 +232,9 @@
     banner._hideTimer = window.setTimeout(() => {
       banner.style.display = "none";
     }, 6000);
+    if (typeof window.showToast === "function") {
+      window.showToast(msg, isError ? "danger" : "success");
+    }
   }
 
   async function apiJson(url, options = {}) {
@@ -300,7 +304,7 @@
     if (!mb) return;
     const badge = document.getElementById("mb-status-badge");
     if (badge) {
-      badge.textContent = mb.installed ? "Installed" : "Not Downloaded";
+      badge.textContent = `MangaBaka: ${mb.installed ? "Installed" : "Not Downloaded"}`;
       badge.className = `chip-pill ${mb.installed ? "chip-pill-success" : "chip-pill-danger"}`;
     }
     const ver = document.getElementById("mb-version");
@@ -316,10 +320,6 @@
     if (progBox) progBox.style.display = mb.is_downloading || mb.error_message ? "block" : "none";
     if (progMsg) progMsg.textContent = mb.error_message ? `Error: ${mb.error_message}` : (mb.stage || "");
     if (progFill) progFill.style.width = `${Math.max(0, Math.min(100, Number(mb.progress_pct || 0)))}%`;
-    const hrsInput = document.getElementById("mb-update-hours");
-    if (hrsInput && document.activeElement !== hrsInput && mb.update_interval_hours !== undefined) {
-      hrsInput.value = String(mb.update_interval_hours);
-    }
     const nextEl = document.getElementById("mb-next-check");
     if (nextEl) nextEl.textContent = formatAutoUpdateNote(mb);
   }
@@ -328,7 +328,7 @@
     if (!bw) return;
     const badge = document.getElementById("bw-db-status-badge");
     if (badge) {
-      badge.textContent = bw.installed ? "Installed" : "Not Downloaded";
+      badge.textContent = `BOOK☆WALKER: ${bw.installed ? "Installed" : "Not Downloaded"}`;
       badge.className = `chip-pill ${bw.installed ? "chip-pill-success" : "chip-pill-danger"}`;
     }
     const ver = document.getElementById("bw-db-version");
@@ -348,10 +348,6 @@
     if (progBox) progBox.style.display = bw.is_downloading || bw.error_message ? "block" : "none";
     if (progMsg) progMsg.textContent = bw.error_message ? `Error: ${bw.error_message}` : (bw.stage || "");
     if (progFill) progFill.style.width = `${Math.max(0, Math.min(100, Number(bw.progress_pct || 0)))}%`;
-    const hrsInput = document.getElementById("bw-update-hours");
-    if (hrsInput && document.activeElement !== hrsInput && bw.update_interval_hours !== undefined) {
-      hrsInput.value = String(bw.update_interval_hours);
-    }
     const nextEl = document.getElementById("bw-next-check");
     if (nextEl) nextEl.textContent = formatAutoUpdateNote(bw);
   }
@@ -562,7 +558,136 @@
     });
   }
 
+  function syncMappingUrl({ push = false } = {}) {
+    if (!window.UrlState) return;
+    const payload = { mode: state.mode !== "queue" ? state.mode : null };
+    if (state.mode === "queue") {
+      const statusParam = state.statusFilter === "" ? "all" : state.statusFilter;
+      payload.status = statusParam !== "pending_review" ? statusParam : null;
+      payload.provider = state.providerFilter || null;
+      payload.page = state.page > 0 ? state.page + 1 : null;
+      payload.item = state.selectedQueueId || null;
+    } else if (state.mode === "manual") {
+      const targetType = document.getElementById("manual-target-type")?.value || "series";
+      const libVal = document.getElementById("manual-library-select")?.value || "";
+      const langVal = document.getElementById("manual-language-select")?.value || "";
+      const pubVal = document.getElementById("manual-publisher-select")?.value || "";
+      const searchVal = document.getElementById("manual-search-input")?.value?.trim() || "";
+      const missingOnly = Boolean(document.getElementById("manual-missing-only")?.checked);
+      const unmappedOnly = Boolean(document.getElementById("manual-unmapped-only")?.checked);
+      payload.type = targetType !== "series" ? targetType : null;
+      payload.library = libVal || null;
+      payload.language = langVal || null;
+      payload.publisher = pubVal || null;
+      payload.q = searchVal || null;
+      payload.missing = missingOnly ? true : null;
+      payload.unmapped = unmappedOnly ? true : null;
+    } else if (state.mode === "missing") {
+      const libVal = document.getElementById("missing-library-select")?.value || "";
+      const kindVal = document.getElementById("missing-kind-select")?.value || "";
+      const searchVal = document.getElementById("missing-search-input")?.value?.trim() || "";
+      const showDismissed = Boolean(document.getElementById("missing-show-dismissed")?.checked);
+      payload.library = libVal || null;
+      payload.kind = kindVal || null;
+      payload.q = searchVal || null;
+      payload.dismissed = showDismissed ? true : null;
+      payload.page = state.missingPage > 0 ? state.missingPage + 1 : null;
+    }
+    window.UrlState.write(payload, { replace: !push, keepOnly: [] });
+  }
+
+  function updateQueueBulkButtonsState() {
+    ["btn-queue-reapply-all", "btn-queue-remove-all"].forEach((id) => {
+      const b = document.getElementById(id);
+      if (!b) return;
+      b.disabled = Boolean(state.providerFilter);
+      b.title = state.providerFilter ? "Bulk actions apply to the whole status tab; clear the provider filter to use them." : "";
+    });
+  }
+
+  async function hydrateMappingFromUrl() {
+    const params = window.UrlState ? window.UrlState.read() : new URLSearchParams(window.location.search);
+    const rawMode = params.get("mode") || "queue";
+    const mode = rawMode === "manual" ? "manual" : (rawMode === "missing" ? "missing" : "queue");
+
+    if (mode === "queue") {
+      const rawStatus = params.get("status");
+      if (rawStatus === "all") state.statusFilter = "";
+      else if (rawStatus && ["pending_review", "pending_fetch", "no_match", "applied", "rejected", "error"].includes(rawStatus)) {
+        state.statusFilter = rawStatus;
+      } else {
+        state.statusFilter = "pending_review";
+      }
+      document.querySelectorAll("#mapping-status-tabs .tab-btn").forEach((b) => {
+        b.classList.toggle("active", (b.dataset.status ?? "") === state.statusFilter);
+      });
+      const provSel = document.getElementById("queue-provider-filter");
+      if (provSel) {
+        const pv = params.get("provider") || "";
+        if (pv && window.UrlState && window.UrlState.setSelectIfValid(provSel, pv)) {
+          state.providerFilter = pv;
+        } else {
+          provSel.value = "";
+          state.providerFilter = "";
+        }
+      }
+      updateQueueBulkButtonsState();
+      const parsedPage = parseInt(params.get("page") || "1", 10);
+      state.page = Math.max(0, (Number.isFinite(parsedPage) && parsedPage > 0 ? parsedPage : 1) - 1);
+      const parsedItem = parseInt(params.get("item") || "", 10);
+      state.selectedQueueId = Number.isFinite(parsedItem) && parsedItem > 0 ? parsedItem : null;
+      state.selectedItem = null;
+    } else if (mode === "manual") {
+      const tSel = document.getElementById("manual-target-type");
+      if (tSel) {
+        const tv = params.get("type") || "series";
+        if (!window.UrlState || !window.UrlState.setSelectIfValid(tSel, tv)) tSel.value = "series";
+      }
+      const libSel = document.getElementById("manual-library-select");
+      if (libSel) {
+        const lv = params.get("library") || "";
+        if (!lv || !window.UrlState || !window.UrlState.setSelectIfValid(libSel, lv)) libSel.value = "";
+      }
+      const langSel = document.getElementById("manual-language-select");
+      if (langSel) {
+        const lg = params.get("language") || "";
+        if (!lg || !window.UrlState || !window.UrlState.setSelectIfValid(langSel, lg)) langSel.value = "";
+      }
+      const pubSel = document.getElementById("manual-publisher-select");
+      if (pubSel) {
+        const pb = params.get("publisher") || "";
+        if (!pb || !window.UrlState || !window.UrlState.setSelectIfValid(pubSel, pb)) pubSel.value = "";
+      }
+      const sInput = document.getElementById("manual-search-input");
+      if (sInput) sInput.value = params.get("q") || "";
+      const missCb = document.getElementById("manual-missing-only");
+      if (missCb) missCb.checked = params.get("missing") === "1" || params.get("missing") === "true";
+      const unmapCb = document.getElementById("manual-unmapped-only");
+      if (unmapCb) unmapCb.checked = params.get("unmapped") === "1" || params.get("unmapped") === "true";
+    } else if (mode === "missing") {
+      const libSel = document.getElementById("missing-library-select");
+      if (libSel) {
+        const lv = params.get("library") || "";
+        if (!lv || !window.UrlState || !window.UrlState.setSelectIfValid(libSel, lv)) libSel.value = "";
+      }
+      const kindSel = document.getElementById("missing-kind-select");
+      if (kindSel) {
+        const kv = params.get("kind") || "";
+        if (!kv || !window.UrlState || !window.UrlState.setSelectIfValid(kindSel, kv)) kindSel.value = "";
+      }
+      const sInput = document.getElementById("missing-search-input");
+      if (sInput) sInput.value = params.get("q") || "";
+      const disCb = document.getElementById("missing-show-dismissed");
+      if (disCb) disCb.checked = params.get("dismissed") === "1" || params.get("dismissed") === "true";
+      const parsedPage = parseInt(params.get("page") || "1", 10);
+      state.missingPage = Math.max(0, (Number.isFinite(parsedPage) && parsedPage > 0 ? parsedPage : 1) - 1);
+    }
+
+    await switchMode(mode, { syncUrl: false, forceReload: true });
+  }
+
   async function loadQueue(preserveSelection = true) {
+    state.queueLoaded = true;
     const params = new URLSearchParams({
       page: String(state.page),
       size: String(state.size),
@@ -609,6 +734,7 @@
   async function selectQueueItem(queueId) {
     state.selectedQueueId = queueId;
     state.selectedItem = state.items.find((i) => i.id === queueId) || null;
+    syncMappingUrl();
     renderQueueList();
     if (state.selectedItem) {
       await renderInspector(state.selectedItem);
@@ -628,7 +754,7 @@
       if (summaryEl) summaryEl.textContent = "No matched metadata selected yet.";
       const tr = el("tr");
       const td = el("td", null, "Use Manual Search or Paste a Direct URL above to fetch candidate metadata.");
-      td.colSpan = 3;
+      td.colSpan = 4;
       td.style.padding = "1rem";
       td.style.color = "var(--color-text-muted)";
       tr.appendChild(td);
@@ -665,14 +791,56 @@
         summaryEl.textContent = tagsHint ? `${baseSummary} • ${tagsHint}` : baseSummary;
       }
 
+      const changedOnly = Boolean(document.getElementById("insp-diff-changed-only")?.checked);
+      let renderedRows = 0;
+
+      const normalizeListItems = (val, key) => {
+        if (!Array.isArray(val)) return [];
+        return val
+          .map((x) => {
+            if (key === "authors" && x && typeof x === "object") return String(x.name || "").trim();
+            return String(x || "").trim();
+          })
+          .filter(Boolean);
+      };
+
       DIFF_FIELDS.forEach(({ key, label }) => {
-        const tr = el("tr");
         const beforeVal = before[key];
         const afterVal = after[key];
         const changed = !valuesEqual(beforeVal, afterVal);
+        if (changedOnly && !changed) return;
+        renderedRows += 1;
+
+        const tr = el("tr");
         if (changed) {
           tr.style.background = "rgba(99, 102, 241, 0.08)";
         }
+
+        const modeSel = document.querySelector(`.insp-field-mode-select[data-field="${key}"]`);
+        const curMode = modeSel ? modeSel.value : (LIST_FIELDS.has(key) ? "merge" : "fill_missing");
+        const tdApply = el("td");
+        tdApply.style.padding = "0.5rem 0.4rem";
+        tdApply.style.textAlign = "center";
+        tdApply.style.borderTop = "1px solid var(--color-border)";
+        tdApply.style.verticalAlign = "top";
+        const applyCb = document.createElement("input");
+        applyCb.type = "checkbox";
+        applyCb.className = "insp-diff-apply-cb";
+        applyCb.dataset.field = key;
+        applyCb.checked = curMode !== "ignore";
+        applyCb.title = curMode === "ignore" ? `Enable applying ${label}` : `Skip applying ${label}`;
+        applyCb.setAttribute("aria-label", `Apply ${label}`);
+        applyCb.addEventListener("change", () => {
+          if (!modeSel) return;
+          if (applyCb.checked) {
+            modeSel.value = modeSel.dataset.prevMode || DEFAULT_FIELD_MODES[key] || (LIST_FIELDS.has(key) ? "merge" : "fill_missing");
+          } else {
+            if (modeSel.value !== "ignore") modeSel.dataset.prevMode = modeSel.value;
+            modeSel.value = "ignore";
+          }
+          refreshPreviewDiff();
+        });
+        tdApply.appendChild(applyCb);
 
         const tdField = el("td", null, label);
         tdField.style.padding = "0.5rem 0.65rem";
@@ -694,7 +862,33 @@
         tdAfter.style.borderTop = "1px solid var(--color-border)";
         tdAfter.style.verticalAlign = "top";
 
-        if (key === "description") {
+        if (LIST_FIELDS.has(key) && changed) {
+          const bList = normalizeListItems(beforeVal, key);
+          const aList = normalizeListItems(afterVal, key);
+          const bSet = new Set(bList.map((s) => s.toLowerCase()));
+          const aSet = new Set(aList.map((s) => s.toLowerCase()));
+          tdBefore.textContent = formatFieldValue(beforeVal, key);
+          const pillWrap = el("div");
+          pillWrap.style.display = "flex";
+          pillWrap.style.flexWrap = "wrap";
+          pillWrap.style.gap = "0.3rem";
+          aList.forEach((itemText) => {
+            const isNew = !bSet.has(itemText.toLowerCase());
+            pillWrap.appendChild(
+              el("span", isNew ? "chip-pill chip-pill-success" : "chip-pill", isNew ? `+ ${itemText}` : itemText)
+            );
+          });
+          bList.forEach((itemText) => {
+            if (!aSet.has(itemText.toLowerCase())) {
+              pillWrap.appendChild(el("span", "chip-pill chip-pill-danger diff-chip-removed", `− ${itemText}`));
+            }
+          });
+          if (!pillWrap.children.length) {
+            tdAfter.textContent = "(empty)";
+          } else {
+            tdAfter.appendChild(pillWrap);
+          }
+        } else if (key === "description") {
           const beforeWrap = el("div", null, formatFieldValue(beforeVal, key));
           beforeWrap.style.whiteSpace = "pre-wrap";
           beforeWrap.style.wordBreak = "break-word";
@@ -713,9 +907,20 @@
           tdAfter.textContent = formatFieldValue(afterVal, key);
         }
 
-        tr.append(tdField, tdBefore, tdAfter);
+        tr.append(tdApply, tdField, tdBefore, tdAfter);
         tbody.appendChild(tr);
       });
+
+      if (changedOnly && renderedRows === 0) {
+        const tr = el("tr");
+        const td = el("td", null, "No fields changed with current settings.");
+        td.colSpan = 4;
+        td.style.padding = "1rem";
+        td.style.textAlign = "center";
+        td.style.color = "var(--color-text-muted)";
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      }
     } catch (err) {
       if (summaryEl) summaryEl.textContent = `Preview failed: ${err.message}`;
     }
@@ -1123,36 +1328,6 @@
       }
     });
 
-    document.getElementById("btn-mb-save-interval")?.addEventListener("click", async () => {
-      const val = Math.max(0, Number(document.getElementById("mb-update-hours")?.value || 0));
-      try {
-        const res = await apiJson("/admin/api/mapping/preferences", {
-          method: "POST",
-          body: { mangabaka_update_interval_hours: val },
-        });
-        state.preferences = res.mapping_preferences || state.preferences;
-        updateMangaBakaCard(res.mangabaka_status);
-        showBanner(val > 0 ? `MangaBaka DB auto-update set to every ${val} hour(s).` : "MangaBaka DB auto-update disabled.");
-      } catch (err) {
-        showBanner(err.message, true);
-      }
-    });
-
-    document.getElementById("btn-bw-save-interval")?.addEventListener("click", async () => {
-      const val = Math.max(0, Number(document.getElementById("bw-update-hours")?.value || 0));
-      try {
-        const res = await apiJson("/admin/api/mapping/preferences", {
-          method: "POST",
-          body: { bookwalker_update_interval_hours: val },
-        });
-        state.preferences = res.mapping_preferences || state.preferences;
-        updateBookWalkerCard(res.bookwalker_status);
-        showBanner(val > 0 ? `BOOK☆WALKER DB auto-update set to every ${val} hour(s).` : "BOOK☆WALKER DB auto-update disabled.");
-      } catch (err) {
-        showBanner(err.message, true);
-      }
-    });
-
     document.getElementById("map-library-select")?.addEventListener("change", (ev) => {
       const libId = String(ev.target?.value || "").trim();
       const libMap = state.preferences?.mapping_library_providers || {};
@@ -1304,6 +1479,7 @@
         state.page = 0;
         state.selectedQueueId = null;
         state.selectedItem = null;
+        syncMappingUrl({ push: true });
         await loadQueue(false);
       });
     });
@@ -1313,18 +1489,15 @@
       state.page = 0;
       state.selectedQueueId = null;
       state.selectedItem = null;
-      ["btn-queue-reapply-all", "btn-queue-remove-all"].forEach((id) => {
-        const b = document.getElementById(id);
-        if (!b) return;
-        b.disabled = Boolean(state.providerFilter);
-        b.title = state.providerFilter ? "Bulk actions apply to the whole status tab; clear the provider filter to use them." : "";
-      });
+      updateQueueBulkButtonsState();
+      syncMappingUrl();
       await loadQueue(false);
     });
 
     document.getElementById("btn-page-prev")?.addEventListener("click", async () => {
       if (state.page > 0) {
         state.page -= 1;
+        syncMappingUrl();
         await loadQueue(false);
       }
     });
@@ -1333,6 +1506,7 @@
       const totalPages = Math.max(1, Math.ceil(state.total / state.size));
       if (state.page + 1 < totalPages) {
         state.page += 1;
+        syncMappingUrl();
         await loadQueue(false);
       }
     });
@@ -1370,255 +1544,6 @@
     document.querySelectorAll(".insp-field-mode-select").forEach((sel) => {
       sel.addEventListener("change", refreshPreviewDiff);
     });
-
-  function updatePrefPrioRanks(listEl) {
-    const items = Array.from(listEl.querySelectorAll(".provider-priority-item"));
-    items.forEach((item, idx) => {
-      const rank = item.querySelector(".provider-priority-rank");
-      if (rank) rank.textContent = `#${idx + 1}`;
-      const upBtn = item.querySelector(".prio-move-up");
-      const downBtn = item.querySelector(".prio-move-down");
-      if (upBtn) upBtn.disabled = idx === 0;
-      if (downBtn) downBtn.disabled = idx === items.length - 1;
-    });
-  }
-
-  function renderPrefFieldPrioRow(field) {
-    const chipsEl = document.querySelector(`.pref-field-prio-chips[data-field="${field}"]`);
-    const addSel = document.querySelector(`.pref-field-prio-add[data-field="${field}"]`);
-    const clearBtn = document.querySelector(`.pref-field-prio-clear[data-field="${field}"]`);
-    if (!chipsEl) return;
-    const list = Array.isArray(state.fieldProviderPriority[field]) ? state.fieldProviderPriority[field] : [];
-    clearNode(chipsEl);
-    if (!list.length) {
-      chipsEl.appendChild(el("span", "field-priority-empty", "Uses global order"));
-    } else {
-      list.forEach((prov, idx) => {
-        const chip = el("span", "field-priority-chip");
-        chip.appendChild(el("span", null, `${idx + 1}. ${PROVIDER_LABELS[prov] || prov}`));
-
-        const leftBtn = el("button", null, "←");
-        leftBtn.type = "button";
-        leftBtn.title = "Higher priority";
-        leftBtn.disabled = idx === 0;
-        leftBtn.addEventListener("click", () => {
-          const next = list.slice();
-          [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
-          state.fieldProviderPriority[field] = next;
-          renderPrefFieldPrioRow(field);
-        });
-        chip.appendChild(leftBtn);
-
-        const rightBtn = el("button", null, "→");
-        rightBtn.type = "button";
-        rightBtn.title = "Lower priority";
-        rightBtn.disabled = idx === list.length - 1;
-        rightBtn.addEventListener("click", () => {
-          const next = list.slice();
-          [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
-          state.fieldProviderPriority[field] = next;
-          renderPrefFieldPrioRow(field);
-        });
-        chip.appendChild(rightBtn);
-
-        const rmBtn = el("button", null, "×");
-        rmBtn.type = "button";
-        rmBtn.title = `Remove ${PROVIDER_LABELS[prov] || prov}`;
-        rmBtn.addEventListener("click", () => {
-          const next = list.filter((p) => p !== prov);
-          if (next.length) state.fieldProviderPriority[field] = next;
-          else delete state.fieldProviderPriority[field];
-          renderPrefFieldPrioRow(field);
-        });
-        chip.appendChild(rmBtn);
-        chipsEl.appendChild(chip);
-      });
-    }
-    if (addSel) {
-      const used = new Set(list);
-      Array.from(addSel.options).forEach((opt) => {
-        if (!opt.value) return;
-        opt.hidden = used.has(opt.value);
-        opt.disabled = used.has(opt.value);
-      });
-      addSel.value = "";
-    }
-    if (clearBtn) clearBtn.disabled = !list.length;
-  }
-
-  function initProviderPriorityControls() {
-    const listEl = document.getElementById("pref-provider-priority-list");
-    if (listEl) {
-      let dragEl = null;
-      updatePrefPrioRanks(listEl);
-      listEl.addEventListener("dragstart", (ev) => {
-        const item = ev.target.closest(".provider-priority-item");
-        if (!item) return;
-        dragEl = item;
-        item.classList.add("dragging");
-        if (ev.dataTransfer) {
-          ev.dataTransfer.effectAllowed = "move";
-          ev.dataTransfer.setData("text/plain", item.dataset.provider || "");
-        }
-      });
-      listEl.addEventListener("dragend", () => {
-        if (dragEl) dragEl.classList.remove("dragging");
-        dragEl = null;
-        listEl.querySelectorAll(".provider-priority-item.drag-over").forEach((n) => n.classList.remove("drag-over"));
-      });
-      listEl.addEventListener("dragover", (ev) => {
-        const target = ev.target.closest(".provider-priority-item");
-        if (!target || !dragEl || target === dragEl) return;
-        ev.preventDefault();
-        listEl.querySelectorAll(".provider-priority-item.drag-over").forEach((n) => n.classList.remove("drag-over"));
-        target.classList.add("drag-over");
-      });
-      listEl.addEventListener("drop", (ev) => {
-        const target = ev.target.closest(".provider-priority-item");
-        if (!target || !dragEl || target === dragEl) return;
-        ev.preventDefault();
-        target.classList.remove("drag-over");
-        const items = Array.from(listEl.querySelectorAll(".provider-priority-item"));
-        const fromIdx = items.indexOf(dragEl);
-        const toIdx = items.indexOf(target);
-        if (fromIdx < 0 || toIdx < 0) return;
-        if (fromIdx < toIdx) {
-          target.after(dragEl);
-        } else {
-          target.before(dragEl);
-        }
-        listEl.dataset.customSet = "true";
-        updatePrefPrioRanks(listEl);
-      });
-      listEl.addEventListener("click", (ev) => {
-        const upBtn = ev.target.closest(".prio-move-up");
-        const downBtn = ev.target.closest(".prio-move-down");
-        if (!upBtn && !downBtn) return;
-        const item = ev.target.closest(".provider-priority-item");
-        if (!item) return;
-        if (upBtn && item.previousElementSibling) {
-          item.previousElementSibling.before(item);
-          listEl.dataset.customSet = "true";
-          updatePrefPrioRanks(listEl);
-        } else if (downBtn && item.nextElementSibling) {
-          item.nextElementSibling.after(item);
-          listEl.dataset.customSet = "true";
-          updatePrefPrioRanks(listEl);
-        }
-      });
-      document.getElementById("btn-reset-pref-provider-priority")?.addEventListener("click", () => {
-        const byProv = new Map();
-        listEl.querySelectorAll(".provider-priority-item").forEach((n) => {
-          byProv.set(n.dataset.provider, n);
-        });
-        (initialState.all_providers || []).forEach((p) => {
-          const node = byProv.get(p);
-          if (node) listEl.appendChild(node);
-        });
-        listEl.dataset.customSet = "false";
-        updatePrefPrioRanks(listEl);
-      });
-    }
-
-    document.querySelectorAll(".pref-field-prio-chips").forEach((node) => {
-      const field = node.dataset.field;
-      if (!field) return;
-      renderPrefFieldPrioRow(field);
-      const addSel = document.querySelector(`.pref-field-prio-add[data-field="${field}"]`);
-      addSel?.addEventListener("change", () => {
-        const val = addSel.value;
-        if (!val) return;
-        const cur = Array.isArray(state.fieldProviderPriority[field]) ? state.fieldProviderPriority[field].slice() : [];
-        if (!cur.includes(val)) {
-          cur.push(val);
-          state.fieldProviderPriority[field] = cur;
-        }
-        renderPrefFieldPrioRow(field);
-      });
-      const clearBtn = document.querySelector(`.pref-field-prio-clear[data-field="${field}"]`);
-      clearBtn?.addEventListener("click", () => {
-        delete state.fieldProviderPriority[field];
-        renderPrefFieldPrioRow(field);
-      });
-    });
-  }
-
-    document.getElementById("btn-save-mapping-prefs")?.addEventListener("click", async () => {
-      const fieldModes = {};
-      document.querySelectorAll(".pref-field-mode-select").forEach((sel) => {
-        if (sel.dataset.field) fieldModes[sel.dataset.field] = sel.value;
-      });
-      const provModes = {};
-      document.querySelectorAll(".pref-provider-mode-select").forEach((sel) => {
-        if (!sel.value || !sel.dataset.provider || !sel.dataset.field) return;
-        (provModes[sel.dataset.provider] ||= {})[sel.dataset.field] = sel.value;
-      });
-      const libProviders = {};
-      document.querySelectorAll(".pref-lib-provider-cb:checked").forEach((cb) => {
-        const lid = cb.dataset.libraryId;
-        if (!lid) return;
-        if (!libProviders[lid]) libProviders[lid] = [];
-        libProviders[lid].push(cb.value);
-      });
-      const prioListEl = document.getElementById("pref-provider-priority-list");
-      const providerPriority = prioListEl && prioListEl.dataset.customSet === "true"
-        ? Array.from(prioListEl.querySelectorAll(".provider-priority-item"))
-            .map((node) => node.dataset.provider)
-            .filter(Boolean)
-        : [];
-      const fieldProviderPriority = {};
-      Object.entries(state.fieldProviderPriority || {}).forEach(([field, list]) => {
-        if (Array.isArray(list) && list.length) fieldProviderPriority[field] = list.slice();
-      });
-      const weblinkPrefs = {};
-      document.querySelectorAll(".pref-auto-link-weblink-cb").forEach((cb) => {
-        if (cb.dataset.provider) weblinkPrefs[cb.dataset.provider] = Boolean(cb.checked);
-      });
-      try {
-        const res = await apiJson("/admin/api/mapping/preferences", {
-          method: "POST",
-          body: {
-            mapping_auto_apply_manual_url: Boolean(document.getElementById("pref-auto-apply")?.checked),
-            mapping_auto_link_weblinks: weblinkPrefs,
-            mapping_auto_crossmatch_bookwalker_mangabaka: Boolean(document.getElementById("pref-auto-crossmatch-bw-mb")?.checked),
-            mapping_auto_apply_bookwalker_mangabaka_url: Boolean(document.getElementById("pref-auto-apply-bw-mb")?.checked),
-            mapping_writeback_enabled: Boolean(document.getElementById("pref-writeback")?.checked),
-            mapping_apply_rules: Boolean(document.getElementById("pref-apply-rules")?.checked),
-            mapping_field_modes: fieldModes,
-            mapping_provider_field_modes: provModes,
-            mapping_library_providers: libProviders,
-            mapping_provider_priority: providerPriority,
-            mapping_field_provider_priority: fieldProviderPriority,
-          },
-        });
-        state.preferences = res.mapping_preferences || state.preferences;
-        state.fieldProviderPriority = Object.assign({}, state.preferences.mapping_field_provider_priority || {});
-        document.querySelectorAll(".pref-field-prio-chips").forEach((node) => {
-          if (node.dataset.field) renderPrefFieldPrioRow(node.dataset.field);
-        });
-        const manualAuto = document.getElementById("manual-auto-apply");
-        if (manualAuto) manualAuto.checked = Boolean(state.preferences.mapping_auto_apply_manual_url);
-        const savedWeblinks = state.preferences.mapping_auto_link_weblinks || {};
-        document.querySelectorAll(".pref-auto-link-weblink-cb").forEach((cb) => {
-          const prov = cb.dataset.provider;
-          if (prov && Object.prototype.hasOwnProperty.call(savedWeblinks, prov)) {
-            cb.checked = Boolean(savedWeblinks[prov]);
-          }
-        });
-        const bwMbCross = document.getElementById("pref-auto-crossmatch-bw-mb");
-        if (bwMbCross) bwMbCross.checked = Boolean(state.preferences.mapping_auto_crossmatch_bookwalker_mangabaka);
-        const bwMbAuto = document.getElementById("pref-auto-apply-bw-mb");
-        if (bwMbAuto) bwMbAuto.checked = Boolean(state.preferences.mapping_auto_apply_bookwalker_mangabaka_url);
-        const inspRules = document.getElementById("insp-apply-rules");
-        if (inspRules) inspRules.checked = Boolean(state.preferences.mapping_apply_rules);
-        applyPresetToInspector("defaults");
-        showBanner("Saved default mapping, precedence, overwrite policies, and per-library search providers.");
-        await refreshPreviewDiff();
-      } catch (err) {
-        showBanner(err.message, true);
-      }
-    });
-    initProviderPriorityControls();
 
     document.getElementById("btn-crossmatch-bw-mb")?.addEventListener("click", async () => {
       const btn = document.getElementById("btn-crossmatch-bw-mb");
@@ -1914,7 +1839,6 @@
     });
 
     document.getElementById("btn-ms-modal-close")?.addEventListener("click", closeManualSearchModal);
-    document.getElementById("btn-ms-modal-cancel")?.addEventListener("click", closeManualSearchModal);
     document.getElementById("btn-ms-modal-search")?.addEventListener("click", () => runManualSearchModalQuery());
     document.getElementById("ms-modal-query")?.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") {
@@ -1982,7 +1906,7 @@
     // Mode tabs (Approval Queue vs Manual Match Table)
     document.querySelectorAll("#mapping-mode-tabs .tab-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        await switchMode(btn.dataset.mode || "queue");
+        await switchMode(btn.dataset.mode || "queue", { syncUrl: true, push: true });
       });
     });
 
@@ -2037,6 +1961,7 @@
     document.getElementById("btn-missing-prev")?.addEventListener("click", () => {
       if (state.missingPage > 0) {
         state.missingPage -= 1;
+        syncMappingUrl();
         loadMissingBooks();
       }
     });
@@ -2044,15 +1969,18 @@
       const totalPages = Math.max(1, Math.ceil(state.missingTotalSeries / state.missingSize));
       if (state.missingPage + 1 < totalPages) {
         state.missingPage += 1;
+        syncMappingUrl();
         loadMissingBooks();
       }
     });
   }
 
-  async function switchMode(newMode) {
+  async function switchMode(newMode, { syncUrl = true, push = false, forceReload = false } = {}) {
     state.mode = newMode === "manual" ? "manual" : (newMode === "missing" ? "missing" : "queue");
     document.querySelectorAll("#mapping-mode-tabs .tab-btn").forEach((b) => {
-      b.classList.toggle("active", b.dataset.mode === state.mode);
+      const active = b.dataset.mode === state.mode;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", active ? "true" : "false");
     });
     const queuePanel = document.getElementById("mapping-panel-queue");
     const manualPanel = document.getElementById("mapping-panel-manual");
@@ -2061,8 +1989,16 @@
     if (manualPanel) manualPanel.style.display = state.mode === "manual" ? "block" : "none";
     if (missingPanel) missingPanel.style.display = state.mode === "missing" ? "block" : "none";
 
-    if (state.mode === "manual" && !state.manualLoaded) {
-      await loadManualCatalog(true);
+    if (syncUrl) syncMappingUrl({ push });
+
+    if (state.mode === "queue") {
+      if (!state.queueLoaded || forceReload) {
+        await loadQueue(Boolean(state.selectedQueueId));
+      }
+    } else if (state.mode === "manual") {
+      if (!state.manualLoaded || forceReload) {
+        await loadManualCatalog(true);
+      }
     } else if (state.mode === "missing") {
       await loadMissingBooks();
     }
@@ -2371,6 +2307,7 @@
   }
 
   async function loadMissingBooks() {
+    if (state.mode === "missing") syncMappingUrl();
     try {
       const libVal = document.getElementById("missing-library-select")?.value || "";
       const kindVal = document.getElementById("missing-kind-select")?.value || "";
@@ -3276,6 +3213,7 @@
       if (langVal) params.set("language", langVal);
       if (pubVal) params.set("publisher", pubVal);
       if (searchVal) params.set("search", searchVal);
+      if (reset && state.mode === "manual") syncMappingUrl();
 
       const data = await apiJson(`/admin/api/mapping/catalog?${params.toString()}`);
       const newRows = data.items || [];
@@ -3306,6 +3244,63 @@
     updateApplyStatusBar(initialState.apply_status);
     bindEvents();
 
+    document.getElementById("insp-diff-changed-only")?.addEventListener("change", () => {
+      if (state.selectedItem) refreshPreviewDiff();
+    });
+
+    document.addEventListener("keydown", (ev) => {
+      const target = ev.target;
+      const tag = target && target.tagName ? target.tagName.toUpperCase() : "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (target && target.isContentEditable)) {
+        return;
+      }
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      const openModal = Array.from(document.querySelectorAll(".ui-modal-backdrop")).some(
+        (m) => m.style.display && m.style.display !== "none"
+      );
+      if (openModal) return;
+
+      const key = ev.key;
+      if (key === "/") {
+        ev.preventDefault();
+        const searchId = state.mode === "manual"
+          ? "manual-search-input"
+          : (state.mode === "missing" ? "missing-search-input" : "insp-search-input");
+        document.getElementById(searchId)?.focus();
+      } else if (key === "?") {
+        ev.preventDefault();
+        if (window.showToast) {
+          window.showToast("Shortcuts: J/↓ Next · K/↑ Prev · A Approve · Shift+A Proxy Only · R Reject · S Skip · / Search", "info", { duration: 6000 });
+        }
+      } else if (state.mode === "queue" && state.items.length) {
+        if (key === "j" || key === "ArrowDown") {
+          ev.preventDefault();
+          const curIdx = state.items.findIndex((x) => x.id === state.selectedQueueId);
+          const nextIdx = Math.min(state.items.length - 1, curIdx + 1);
+          selectQueueItem(state.items[nextIdx].id);
+        } else if (key === "k" || key === "ArrowUp") {
+          ev.preventDefault();
+          const curIdx = state.items.findIndex((x) => x.id === state.selectedQueueId);
+          const prevIdx = Math.max(0, (curIdx === -1 ? 0 : curIdx) - 1);
+          selectQueueItem(state.items[prevIdx].id);
+        } else if (key === "a" || key === "A") {
+          if (state.selectedItem && state.selectedItem.proposed_metadata) {
+            ev.preventDefault();
+            const wb = ev.shiftKey ? false : Boolean(state.preferences?.mapping_writeback_enabled ?? true);
+            handleApprove(wb);
+          }
+        } else if (key === "r" || key === "R") {
+          if (state.selectedItem) {
+            ev.preventDefault();
+            document.getElementById("btn-reject-item")?.click();
+          }
+        } else if (key === "s" || key === "S") {
+          ev.preventDefault();
+          document.getElementById("btn-skip-next")?.click();
+        }
+      }
+    });
+
     const busy = Boolean(
       initialState.worker_status?.is_running ||
       initialState.apply_status?.is_running ||
@@ -3314,6 +3309,9 @@
       initialState.bookwalker_status?.is_downloading
     );
     if (busy) ensurePolling(true);
-    await loadQueue(false);
+    window.addEventListener("popstate", () => {
+      hydrateMappingFromUrl();
+    });
+    await hydrateMappingFromUrl();
   });
 })();

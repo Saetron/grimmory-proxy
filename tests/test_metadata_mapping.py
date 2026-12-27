@@ -1203,11 +1203,14 @@ async def test_bookwalker_chapters_descriptions_isbn_policies_and_series_modal(t
     from app.services.metadata_providers.bookwalker import _combine_descriptions
     from app.services.metadata_rules import format_description_for_grimmory
 
-    # 1. Verify UI has modal & ISBN preference select with zero inline onclick=
+    # 1. Verify UI has modal & links to Settings (no duplicated policy form) with zero inline onclick=
     html_text = Path("app/templates/mapping.html").read_text(encoding="utf-8")
+    settings_html_text = Path("app/templates/settings.html").read_text(encoding="utf-8")
     js_text = Path("app/static/mapping.js").read_text(encoding="utf-8")
     assert "bw-series-modal" in html_text
-    assert "pref-mode-{{ field }}" in html_text
+    assert "/settings#mapping-providers-settings" in html_text
+    assert "pref-mode-" not in html_text
+    assert "mfm-{{ field }}" in settings_html_text
     assert "onclick=" not in html_text.lower()
     assert "onclick=" not in js_text.lower()
 
@@ -1415,11 +1418,15 @@ async def test_bookwalker_chapters_descriptions_isbn_policies_and_series_modal(t
         created_qids = []
         try:
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-                # Verify rendered /mapping page contains ISBN select & BookWalker series modal
+                # Verify rendered /mapping page contains BookWalker series modal & Settings link, and /settings has mfm-isbn
                 page_res = await client.get("/mapping", headers=admin_headers)
                 assert page_res.status_code == 200
-                assert "pref-mode-isbn" in page_res.text
                 assert "bw-series-modal" in page_res.text
+                assert "/settings#mapping-providers-settings" in page_res.text
+                assert "pref-mode-isbn" not in page_res.text
+                settings_res = await client.get("/settings", headers=admin_headers)
+                assert settings_res.status_code == 200
+                assert "mfm-isbn" in settings_res.text
 
                 # Save default preferences: auto-apply ON, tags merge, isbn ignore
                 pref_res = await client.post(

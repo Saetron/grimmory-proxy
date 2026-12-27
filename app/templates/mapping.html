@@ -3,11 +3,11 @@
 {% block title %}Metadata Mapping - Grimmory Proxy Admin{% endblock %}
 
 {% block content %}
-<div style="max-width: 1280px; margin: 0 auto;">
-  <div style="margin-bottom: 1.5rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem;">
-    <div>
-      <h1 style="font-size: 1.5rem; font-weight: 800; color: var(--color-text-strong); display: flex; align-items: center; gap: 0.6rem;">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+<div class="page-shell">
+  <div class="page-header">
+    <div class="page-header-main">
+      <h1 class="page-title">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="11" cy="11" r="8"></circle>
           <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
           <path d="M11 8v6"></path>
@@ -15,12 +15,12 @@
         </svg>
         <span>Metadata Mapping</span>
       </h1>
-      <p style="color: var(--color-text-muted); font-size: 0.875rem; margin-top: 0.25rem;">
+      <p class="page-subtitle">
         Match books and series with external metadata sources, preview changes, and update Grimmory.
       </p>
     </div>
-    <div style="display: flex; gap: 0.5rem; align-items: center;">
-      <a href="/metadata" class="btn btn-secondary btn-sm">Metadata Rules &amp; Taxonomy</a>
+    <div class="page-actions">
+      <a href="/settings#mapping-providers-settings" class="btn btn-secondary btn-sm">Mapping Settings</a>
     </div>
   </div>
 
@@ -33,115 +33,115 @@
     <span id="mapping-bg-jobs-text">Applying metadata in background...</span>
   </div>
 
-  <!-- Top Cards: Local Databases (MangaBaka & BOOK☆WALKER) -->
-  <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 1rem; margin-bottom: 1rem;">
-    <!-- MangaBaka Local Dump Card -->
-    <div class="panel-card" style="margin-bottom: 0;">
-      <div class="panel-header" style="margin-bottom: 0.75rem;">
-        <div>
-          <div class="panel-title">MangaBaka Database</div>
-          <div style="font-size: 0.78rem; color: var(--color-text-muted); margin-top: 0.15rem;">
+  <!-- Collapsible Offline Databases (MangaBaka & BOOK☆WALKER) -->
+  {% set bw_st = bookwalker_status or {} %}
+  <details class="panel-card disclosure-card" style="margin-bottom: 1rem;" {% if not mangabaka_status.installed or not bw_st.installed %}open{% endif %}>
+    <summary>
+      <span class="disclosure-summary-title">
+        <svg class="disclosure-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="9 18 15 12 9 6"></polyline>
+        </svg>
+        <span>Offline Databases</span>
+      </span>
+      <span style="display: inline-flex; gap: 0.4rem; flex-wrap: wrap;">
+        <span id="mb-status-badge" class="chip-pill {{ 'chip-pill-success' if mangabaka_status.installed else 'chip-pill-danger' }}">
+          MangaBaka: {{ 'Installed' if mangabaka_status.installed else 'Not Downloaded' }}
+        </span>
+        <span id="bw-db-status-badge" class="chip-pill {{ 'chip-pill-success' if bw_st.installed else 'chip-pill-danger' }}">
+          BOOK☆WALKER: {{ 'Installed' if bw_st.installed else 'Not Downloaded' }}
+        </span>
+      </span>
+    </summary>
+    <div class="disclosure-body">
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 1rem;">
+        <!-- MangaBaka Local Dump Card -->
+        <div style="padding: 1rem; border-radius: var(--radius-md); background: var(--color-card-inner); border: 1px solid var(--color-border);">
+          <div style="font-weight: 700; color: var(--color-text-strong); margin-bottom: 0.2rem;">MangaBaka Database</div>
+          <div style="font-size: 0.76rem; color: var(--color-text-muted); margin-bottom: 0.7rem;">
             Offline database for fast manga and light novel lookups.
           </div>
-        </div>
-        <span id="mb-status-badge" class="chip-pill {{ 'chip-pill-success' if mangabaka_status.installed else 'chip-pill-danger' }}">
-          {{ 'Installed' if mangabaka_status.installed else 'Not Downloaded' }}
-        </span>
-      </div>
 
-      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem 1rem; font-size: 0.82rem; margin-bottom: 0.85rem;">
-        <div>
-          <span style="color: var(--color-text-muted);">Last Updated:</span>
-          <strong id="mb-version" style="color: var(--color-text-strong); margin-left: 0.3rem;">{{ mangabaka_status.dump_date or '—' }}</strong>
-        </div>
-        <div>
-          <span style="color: var(--color-text-muted);">Series:</span>
-          <strong id="mb-series-count" style="color: var(--color-text-strong); margin-left: 0.3rem;">{{ '{:,}'.format(mangabaka_status.series_count) if mangabaka_status.series_count else '—' }}</strong>
-        </div>
-        <div style="grid-column: 1 / -1; word-break: break-all;">
-          <span style="color: var(--color-text-muted);">File:</span>
-          <code id="mb-db-path" style="font-size: 0.76rem; margin-left: 0.3rem;">{{ mangabaka_status.db_path }}</code>
-        </div>
-      </div>
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.4rem 1rem; font-size: 0.8rem; margin-bottom: 0.75rem;">
+            <div>
+              <span style="color: var(--color-text-muted);">Updated:</span>
+              <strong id="mb-version" style="color: var(--color-text-strong); margin-left: 0.25rem;">{{ mangabaka_status.dump_date or '—' }}</strong>
+            </div>
+            <div>
+              <span style="color: var(--color-text-muted);">Series:</span>
+              <strong id="mb-series-count" style="color: var(--color-text-strong); margin-left: 0.25rem;">{{ '{:,}'.format(mangabaka_status.series_count) if mangabaka_status.series_count else '—' }}</strong>
+            </div>
+            <div style="grid-column: 1 / -1; word-break: break-all;">
+              <span style="color: var(--color-text-muted);">File:</span>
+              <code id="mb-db-path" style="font-size: 0.74rem; margin-left: 0.25rem;">{{ mangabaka_status.db_path }}</code>
+            </div>
+          </div>
 
-      <div id="mb-progress-box" style="display: {{ 'block' if mangabaka_status.is_downloading else 'none' }}; margin-bottom: 0.75rem;">
-        <div style="font-size: 0.78rem; color: var(--color-text-secondary); margin-bottom: 0.25rem;" id="mb-progress-msg">
-          {{ mangabaka_status.stage or 'idle' }}
-        </div>
-        <div class="metric-bar-track">
-          <div id="mb-progress-fill" class="metric-bar-fill" style="width: {{ mangabaka_status.progress_pct or 0 }}%;"></div>
-        </div>
-      </div>
+          <div id="mb-progress-box" style="display: {{ 'block' if mangabaka_status.is_downloading else 'none' }}; margin-bottom: 0.7rem;">
+            <div style="font-size: 0.78rem; color: var(--color-text-secondary); margin-bottom: 0.25rem;" id="mb-progress-msg">
+              {{ mangabaka_status.stage or 'idle' }}
+            </div>
+            <div class="metric-bar-track">
+              <div id="mb-progress-fill" class="metric-bar-fill" style="width: {{ mangabaka_status.progress_pct or 0 }}%;"></div>
+            </div>
+          </div>
 
-      <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.65rem;">
-        <button type="button" id="btn-mb-download" class="btn btn-primary btn-sm">Download / Check Update</button>
-        <button type="button" id="btn-mb-force" class="btn btn-secondary btn-sm">Force Re-download</button>
-      </div>
-      <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; padding-top: 0.6rem; border-top: 1px solid var(--color-border); font-size: 0.78rem;">
-        <label for="mb-update-hours" style="color: var(--color-text-muted);">Auto-update (h):</label>
-        <input type="number" id="mb-update-hours" class="form-control" min="0" value="{{ mangabaka_status.update_interval_hours if mangabaka_status.update_interval_hours is defined else 24 }}" style="width: 72px; padding: 0.25rem 0.45rem; font-size: 0.78rem;">
-        <button type="button" id="btn-mb-save-interval" class="btn btn-ghost btn-sm">Save</button>
-        <span id="mb-next-check" style="color: var(--color-text-muted);"></span>
-      </div>
-    </div>
-
-    <!-- BOOK☆WALKER Local Dump Card -->
-    {% set bw_st = bookwalker_status or {} %}
-    <div class="panel-card" style="margin-bottom: 0;">
-      <div class="panel-header" style="margin-bottom: 0.75rem;">
-        <div>
-          <div class="panel-title">BOOK☆WALKER Database</div>
-          <div style="font-size: 0.78rem; color: var(--color-text-muted); margin-top: 0.15rem;">
-            Offline database for fast volume, chapter, and series lookups.
+          <div style="display: flex; gap: 0.45rem; flex-wrap: wrap; align-items: center; justify-content: space-between;">
+            <div style="display: flex; gap: 0.45rem; flex-wrap: wrap;">
+              <button type="button" id="btn-mb-download" class="btn btn-primary btn-sm">Download / Check Update</button>
+              <button type="button" id="btn-mb-force" class="btn btn-secondary btn-sm">Force Re-download</button>
+            </div>
+            <span id="mb-next-check" style="font-size: 0.75rem; color: var(--color-text-muted);"></span>
           </div>
         </div>
-        <span id="bw-db-status-badge" class="chip-pill {{ 'chip-pill-success' if bw_st.installed else 'chip-pill-danger' }}">
-          {{ 'Installed' if bw_st.installed else 'Not Downloaded' }}
-        </span>
-      </div>
 
-      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem 1rem; font-size: 0.82rem; margin-bottom: 0.85rem;">
-        <div>
-          <span style="color: var(--color-text-muted);">Last Updated:</span>
-          <strong id="bw-db-version" style="color: var(--color-text-strong); margin-left: 0.3rem;">{{ bw_st.dump_date or '—' }}</strong>
-        </div>
-        <div>
-          <span style="color: var(--color-text-muted);">Series / Books:</span>
-          <strong id="bw-db-counts" style="color: var(--color-text-strong); margin-left: 0.3rem;">
-            {%- if bw_st.series_count or bw_st.products_count -%}
-              {{ '{:,}'.format(bw_st.series_count or 0) }} / {{ '{:,}'.format(bw_st.products_count or 0) }}
-            {%- else -%}
-              —
-            {%- endif -%}
-          </strong>
-        </div>
-        <div style="grid-column: 1 / -1; word-break: break-all;">
-          <span style="color: var(--color-text-muted);">File:</span>
-          <code id="bw-db-path" style="font-size: 0.76rem; margin-left: 0.3rem;">{{ bw_st.db_path or '' }}</code>
-        </div>
-      </div>
+        <!-- BOOK☆WALKER Local Dump Card -->
+        <div style="padding: 1rem; border-radius: var(--radius-md); background: var(--color-card-inner); border: 1px solid var(--color-border);">
+          <div style="font-weight: 700; color: var(--color-text-strong); margin-bottom: 0.2rem;">BOOK☆WALKER Database</div>
+          <div style="font-size: 0.76rem; color: var(--color-text-muted); margin-bottom: 0.7rem;">
+            Offline database for fast volume, chapter, and series lookups.
+          </div>
 
-      <div id="bw-db-progress-box" style="display: {{ 'block' if bw_st.is_downloading else 'none' }}; margin-bottom: 0.75rem;">
-        <div style="font-size: 0.78rem; color: var(--color-text-secondary); margin-bottom: 0.25rem;" id="bw-db-progress-msg">
-          {{ bw_st.stage or 'idle' }}
-        </div>
-        <div class="metric-bar-track">
-          <div id="bw-db-progress-fill" class="metric-bar-fill" style="width: {{ bw_st.progress_pct or 0 }}%;"></div>
-        </div>
-      </div>
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.4rem 1rem; font-size: 0.8rem; margin-bottom: 0.75rem;">
+            <div>
+              <span style="color: var(--color-text-muted);">Updated:</span>
+              <strong id="bw-db-version" style="color: var(--color-text-strong); margin-left: 0.25rem;">{{ bw_st.dump_date or '—' }}</strong>
+            </div>
+            <div>
+              <span style="color: var(--color-text-muted);">Series / Books:</span>
+              <strong id="bw-db-counts" style="color: var(--color-text-strong); margin-left: 0.25rem;">
+                {%- if bw_st.series_count or bw_st.products_count -%}
+                  {{ '{:,}'.format(bw_st.series_count or 0) }} / {{ '{:,}'.format(bw_st.products_count or 0) }}
+                {%- else -%}
+                  —
+                {%- endif -%}
+              </strong>
+            </div>
+            <div style="grid-column: 1 / -1; word-break: break-all;">
+              <span style="color: var(--color-text-muted);">File:</span>
+              <code id="bw-db-path" style="font-size: 0.74rem; margin-left: 0.25rem;">{{ bw_st.db_path or '' }}</code>
+            </div>
+          </div>
 
-      <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.65rem;">
-        <button type="button" id="btn-bw-db-download" class="btn btn-primary btn-sm">Download / Check Update</button>
-        <button type="button" id="btn-bw-db-force" class="btn btn-secondary btn-sm">Force Re-download</button>
-      </div>
-      <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; padding-top: 0.6rem; border-top: 1px solid var(--color-border); font-size: 0.78rem;">
-        <label for="bw-update-hours" style="color: var(--color-text-muted);">Auto-update (h):</label>
-        <input type="number" id="bw-update-hours" class="form-control" min="0" value="{{ bw_st.update_interval_hours if bw_st.update_interval_hours is defined else 24 }}" style="width: 72px; padding: 0.25rem 0.45rem; font-size: 0.78rem;">
-        <button type="button" id="btn-bw-save-interval" class="btn btn-ghost btn-sm">Save</button>
-        <span id="bw-next-check" style="color: var(--color-text-muted);"></span>
+          <div id="bw-db-progress-box" style="display: {{ 'block' if bw_st.is_downloading else 'none' }}; margin-bottom: 0.7rem;">
+            <div style="font-size: 0.78rem; color: var(--color-text-secondary); margin-bottom: 0.25rem;" id="bw-db-progress-msg">
+              {{ bw_st.stage or 'idle' }}
+            </div>
+            <div class="metric-bar-track">
+              <div id="bw-db-progress-fill" class="metric-bar-fill" style="width: {{ bw_st.progress_pct or 0 }}%;"></div>
+            </div>
+          </div>
+
+          <div style="display: flex; gap: 0.45rem; flex-wrap: wrap; align-items: center; justify-content: space-between;">
+            <div style="display: flex; gap: 0.45rem; flex-wrap: wrap;">
+              <button type="button" id="btn-bw-db-download" class="btn btn-primary btn-sm">Download / Check Update</button>
+              <button type="button" id="btn-bw-db-force" class="btn btn-secondary btn-sm">Force Re-download</button>
+            </div>
+            <span id="bw-next-check" style="font-size: 0.75rem; color: var(--color-text-muted);"></span>
+          </div>
+        </div>
       </div>
     </div>
-  </div>
+  </details>
 
   <!-- Queue Builder & Fetch Worker Card -->
   <div class="panel-card" style="margin-bottom: 1.25rem;">
@@ -226,15 +226,20 @@
   </div>
 
   <!-- Read-Only URL Tester -->
-  <details class="panel-card" style="margin-bottom: 1rem;">
-    <summary style="cursor: pointer; font-weight: 700; font-size: 0.9rem; color: var(--color-text-strong); list-style: none; display: flex; justify-content: space-between; align-items: center;">
-      <span>Test Provider URL (Read-Only Preview)</span>
+  <details class="panel-card disclosure-card" style="margin-bottom: 1rem;">
+    <summary>
+      <span class="disclosure-summary-title">
+        <svg class="disclosure-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="9 18 15 12 9 6"></polyline>
+        </svg>
+        <span>Test Provider URL (Read-Only Preview)</span>
+      </span>
       <span class="chip-pill">No Queue / No Write</span>
     </summary>
-    <div style="margin-top: 0.85rem; padding-top: 0.85rem; border-top: 1px solid var(--color-border);">
-      <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.65rem;">
-        <input type="text" id="test-url-input" class="form-control" style="flex: 1; min-width: 260px;" placeholder="Paste any supported provider URL (e.g. amazon.de/dp/..., jnc-nina.eu/..., nhentai.net/g/..., hanashi.media/...)">
-        <select id="test-url-target-type" class="form-control" style="width: auto;">
+    <div class="disclosure-body">
+      <div class="filter-bar filter-bar-inline" style="margin-bottom: 0.5rem;">
+        <input type="text" id="test-url-input" class="form-control form-control-sm" style="flex: 1; min-width: 260px;" placeholder="Paste any supported provider URL (e.g. amazon.de/dp/..., jnc-nina.eu/..., nhentai.net/g/..., hanashi.media/...)">
+        <select id="test-url-target-type" class="form-control form-control-sm" style="width: auto;">
           <option value="book">Book</option>
           <option value="series">Series</option>
         </select>
@@ -244,236 +249,35 @@
     </div>
   </details>
 
-  <!-- Default Merge / Overwrite Policies -->
+  <!-- Active Policy Summary Strip -->
   {% set prefs = mapping_preferences or {} %}
   {% set pref_modes = prefs.get('mapping_field_modes') or {} %}
   {% set list_fields = ['authors', 'tags', 'genres', 'moods'] %}
-  <details class="panel-card" style="margin-bottom: 1rem;">
-    <summary style="cursor: pointer; font-weight: 700; font-size: 0.9rem; color: var(--color-text-strong); list-style: none; display: flex; justify-content: space-between; align-items: center;">
-      <span>Mapping Policies &amp; Library Sources</span>
-      <span class="chip-pill">Defaults &amp; Per-Library</span>
-    </summary>
-    <div style="margin-top: 0.85rem; padding-top: 0.85rem; border-top: 1px solid var(--color-border);">
-      <div style="display: flex; gap: 1.25rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.85rem; font-size: 0.82rem;">
-        <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
-          <input type="checkbox" id="pref-auto-apply" {% if prefs.get('mapping_auto_apply_manual_url', True) %}checked{% endif %}>
-          <span>Auto-apply when pasting or dropping a link</span>
-        </label>
-        {% set weblink_prefs = prefs.get('mapping_auto_link_weblinks') or {} %}
-        {% for desc in (provider_descriptors or []) if desc.supports_weblink_autolink %}
-          <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
-            <input type="checkbox" class="pref-auto-link-weblink-cb" id="pref-auto-link-{{ desc.name }}-weblink" data-provider="{{ desc.name }}" {% if weblink_prefs.get(desc.name, desc.weblink_default_enabled) %}checked{% endif %}>
-            <span>Auto-link books with {{ desc.label }} Web Link{% if desc.weblink_label_hint %} {{ desc.weblink_label_hint }}{% endif %}</span>
-          </label>
-        {% endfor %}
-        <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
-          <input type="checkbox" id="pref-auto-crossmatch-bw-mb" {% if prefs.get('mapping_auto_crossmatch_bookwalker_mangabaka', True) %}checked{% endif %}>
-          <span>Auto-backlink BOOK☆WALKER ↔ MangaBaka</span>
-        </label>
-        <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
-          <input type="checkbox" id="pref-auto-apply-bw-mb" {% if prefs.get('mapping_auto_apply_bookwalker_mangabaka_url', False) %}checked{% endif %}>
-          <span>Auto-apply exact BOOK☆WALKER ↔ MangaBaka URL matches</span>
-        </label>
-        <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
-          <input type="checkbox" id="pref-writeback" {% if prefs.get('mapping_writeback_enabled', True) %}checked{% endif %}>
-          <span>Write back to Grimmory</span>
-        </label>
-        <label style="display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer;">
-          <input type="checkbox" id="pref-apply-rules" {% if prefs.get('mapping_apply_rules', True) %}checked{% endif %}>
-          <span>Apply Metadata Rules</span>
-        </label>
-      </div>
-      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 0.6rem; margin-bottom: 0.85rem;">
-        {% for field in mapping_fields %}
-          {% set cur_mode = pref_modes.get(field, 'merge' if field in list_fields else 'fill_missing') %}
-          <div>
-            <label for="pref-mode-{{ field }}" style="display: block; font-size: 0.74rem; color: var(--color-text-muted); margin-bottom: 0.15rem;">
-              {{ 'ISBN' if field == 'isbn' else (field | replace('_', ' ') | title) }}
-            </label>
-            <select id="pref-mode-{{ field }}" class="form-control pref-field-mode-select" data-field="{{ field }}" style="font-size: 0.78rem; padding: 0.3rem 0.45rem;">
-              {% if field in list_fields %}
-                <option value="merge" {% if cur_mode == 'merge' %}selected{% endif %}>Add / Merge</option>
-              {% endif %}
-              <option value="fill_missing" {% if cur_mode == 'fill_missing' %}selected{% endif %}>Fill if empty</option>
-              <option value="overwrite" {% if cur_mode == 'overwrite' %}selected{% endif %}>Overwrite</option>
-              <option value="ignore" {% if cur_mode == 'ignore' %}selected{% endif %}>Ignore</option>
-            </select>
-          </div>
-        {% endfor %}
-      </div>
-      {% set prio_cfg = prefs.get('mapping_provider_priority') or [] %}
-      {% set field_prio_cfg = prefs.get('mapping_field_provider_priority') or {} %}
-      {% set eff_prio_ns = namespace(items=[]) %}
-      {% for p in prio_cfg %}
-        {% if p in all_providers and p not in eff_prio_ns.items %}
-          {% set eff_prio_ns.items = eff_prio_ns.items + [p] %}
-        {% endif %}
-      {% endfor %}
-      {% for p in all_providers %}
-        {% if p not in eff_prio_ns.items %}
-          {% set eff_prio_ns.items = eff_prio_ns.items + [p] %}
-        {% endif %}
-      {% endfor %}
-      <div style="margin-bottom: 0.85rem; padding-top: 0.75rem; border-top: 1px solid var(--color-border);">
-        <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.25rem;">
-          <div style="font-size: 0.82rem; font-weight: 700; color: var(--color-text-strong);">
-            Provider Precedence (When Multiple Are Mapped)
-          </div>
-          <button type="button" id="btn-reset-pref-provider-priority" class="btn btn-ghost btn-sm" style="font-size: 0.72rem; padding: 0.15rem 0.45rem;">Reset Default</button>
-        </div>
-        <div style="font-size: 0.75rem; color: var(--color-text-muted); margin-bottom: 0.6rem;">
-          Choose preferred providers per field when multiple sources are linked to the same series or book. Fields without overrides use the global fallback order below.
-        </div>
-
-        <div style="font-size: 0.76rem; font-weight: 600; color: var(--color-text-secondary); margin-bottom: 0.35rem;">
-          Per-Field Preferred Providers
-        </div>
-        <div class="table-responsive" style="border: 1px solid var(--color-border); border-radius: var(--radius-md); margin-bottom: 0.75rem;">
-          <table class="data-table" id="pref-field-provider-priority-table" style="width: 100%; border-collapse: collapse; font-size: 0.75rem;">
-            <thead>
-              <tr>
-                <th style="text-align: left; padding: 0.38rem 0.5rem; width: 18%;">Field</th>
-                <th style="text-align: left; padding: 0.38rem 0.5rem;">Preferred Order (Highest First)</th>
-                <th style="text-align: left; padding: 0.38rem 0.5rem; width: 28%;">Add / Clear</th>
-              </tr>
-            </thead>
-            <tbody>
-              {% for field in mapping_fields %}
-                <tr data-field="{{ field }}">
-                  <td style="padding: 0.35rem 0.5rem; border-top: 1px solid var(--color-border); font-weight: 600;">
-                    {{ 'ISBN' if field == 'isbn' else (field | replace('_', ' ') | title) }}
-                  </td>
-                  <td style="padding: 0.35rem 0.5rem; border-top: 1px solid var(--color-border);">
-                    <div class="field-priority-chips pref-field-prio-chips" data-field="{{ field }}">
-                      {% set f_list = field_prio_cfg.get(field) or [] %}
-                      {% if not f_list %}
-                        <span class="field-priority-empty">Uses global order</span>
-                      {% endif %}
-                    </div>
-                  </td>
-                  <td style="padding: 0.3rem 0.5rem; border-top: 1px solid var(--color-border);">
-                    <div style="display: flex; gap: 0.35rem; align-items: center;">
-                      <select class="form-control pref-field-prio-add" data-field="{{ field }}" style="font-size: 0.72rem; padding: 0.2rem 0.35rem; min-width: 140px;">
-                        <option value="">+ Prefer provider...</option>
-                        {% for prov in all_providers %}
-                          <option value="{{ prov }}">{{ prov_labels.get(prov, prov) }}</option>
-                        {% endfor %}
-                      </select>
-                      <button type="button" class="btn btn-ghost btn-sm pref-field-prio-clear" data-field="{{ field }}" style="font-size: 0.7rem; padding: 0.15rem 0.4rem;">Clear</button>
-                    </div>
-                  </td>
-                </tr>
-              {% endfor %}
-            </tbody>
-          </table>
-        </div>
-
-        <div style="font-size: 0.76rem; font-weight: 600; color: var(--color-text-secondary); margin-bottom: 0.35rem;">
-          Global Fallback Provider Order
-        </div>
-        <div id="pref-provider-priority-list" class="provider-priority-list" data-custom-set="{{ 'true' if prio_cfg else 'false' }}">
-          {% for prov in eff_prio_ns.items %}
-            <div class="provider-priority-item" draggable="true" data-provider="{{ prov }}">
-              <span class="drag-handle" title="Drag to reorder">⋮⋮</span>
-              <span class="provider-priority-rank">#{{ loop.index }}</span>
-              <span class="provider-priority-name">{{ prov_labels.get(prov, prov) }}</span>
-              <span class="provider-priority-actions">
-                <button type="button" class="btn btn-ghost btn-sm prio-move-up" title="Move up" aria-label="Move up">↑</button>
-                <button type="button" class="btn btn-ghost btn-sm prio-move-down" title="Move down" aria-label="Move down">↓</button>
-              </span>
-            </div>
-          {% endfor %}
-        </div>
-      </div>
-
-      {% set prov_modes_cfg = prefs.get('mapping_provider_field_modes') or {} %}
-      <div style="margin-bottom: 0.85rem; padding-top: 0.75rem; border-top: 1px solid var(--color-border);">
-        <div style="font-size: 0.82rem; font-weight: 700; color: var(--color-text-strong); margin-bottom: 0.25rem;">
-          Per-Provider Overwrite Policies
-        </div>
-        <div style="font-size: 0.75rem; color: var(--color-text-muted); margin-bottom: 0.55rem;">
-          Override the defaults above for a specific provider. "Default" uses the global policy for that field.
-        </div>
-        <div class="table-responsive" style="border: 1px solid var(--color-border); border-radius: var(--radius-md);">
-          <table class="data-table" style="width: 100%; border-collapse: collapse; font-size: 0.75rem;">
-            <thead>
-              <tr>
-                <th style="text-align: left; padding: 0.4rem 0.5rem;">Provider</th>
-                {% for field in mapping_fields %}
-                  <th style="text-align: left; padding: 0.4rem 0.4rem;">{{ 'ISBN' if field == 'isbn' else (field | replace('_', ' ') | title) }}</th>
-                {% endfor %}
-              </tr>
-            </thead>
-            <tbody>
-              {% for prov in all_providers %}
-                {% set pm = prov_modes_cfg.get(prov) or {} %}
-                <tr>
-                  <td style="padding: 0.35rem 0.5rem; border-top: 1px solid var(--color-border); font-weight: 600;">{{ prov_labels.get(prov, prov) }}</td>
-                  {% for field in mapping_fields %}
-                    {% set cm = pm.get(field, '') %}
-                    <td style="padding: 0.3rem 0.3rem; border-top: 1px solid var(--color-border);">
-                      <select class="form-control pref-provider-mode-select" data-provider="{{ prov }}" data-field="{{ field }}" style="font-size: 0.72rem; padding: 0.2rem 0.3rem;">
-                        <option value="" {% if not cm %}selected{% endif %}>Default</option>
-                        {% if field in list_fields %}<option value="merge" {% if cm == 'merge' %}selected{% endif %}>Add / Merge</option>{% endif %}
-                        <option value="fill_missing" {% if cm == 'fill_missing' %}selected{% endif %}>Fill if empty</option>
-                        <option value="overwrite" {% if cm == 'overwrite' %}selected{% endif %}>Overwrite</option>
-                        <option value="ignore" {% if cm == 'ignore' %}selected{% endif %}>Ignore</option>
-                      </select>
-                    </td>
-                  {% endfor %}
-                </tr>
-              {% endfor %}
-            </tbody>
-          </table>
-        </div>
-      </div>
-      {% if libraries %}
-        {% set lib_provs_cfg = prefs.get('mapping_library_providers') or {} %}
-        <div style="margin-bottom: 0.85rem; padding-top: 0.75rem; border-top: 1px solid var(--color-border);">
-          <div style="font-size: 0.82rem; font-weight: 700; color: var(--color-text-strong); margin-bottom: 0.25rem;">
-            Per-Library Default Search Providers
-          </div>
-          <div style="font-size: 0.75rem; color: var(--color-text-muted); margin-bottom: 0.55rem;">
-            Choose default search sources for each library. Leave unchecked to use global defaults.
-          </div>
-          <div class="table-responsive" style="border: 1px solid var(--color-border); border-radius: var(--radius-md);">
-            <table class="data-table" style="width: 100%; border-collapse: collapse; font-size: 0.79rem;">
-              <thead>
-                <tr>
-                  <th style="text-align: left; padding: 0.4rem 0.65rem; width: 24%;">Library</th>
-                  <th style="text-align: left; padding: 0.4rem 0.65rem;">Default Search Providers</th>
-                </tr>
-              </thead>
-              <tbody>
-                {% for lib in libraries %}
-                  {% set selected_lp = lib_provs_cfg.get(lib.id|string) or [] %}
-                  <tr>
-                    <td style="padding: 0.45rem 0.65rem; border-top: 1px solid var(--color-border); font-weight: 600;">
-                      {{ lib.name }}
-                    </td>
-                    <td style="padding: 0.45rem 0.65rem; border-top: 1px solid var(--color-border);">
-                      <div style="display: flex; gap: 0.7rem; flex-wrap: wrap;">
-                        {% for prov in all_providers %}
-                          <label style="display: inline-flex; align-items: center; gap: 0.3rem; cursor: pointer;">
-                            <input type="checkbox" class="pref-lib-provider-cb" data-library-id="{{ lib.id }}" value="{{ prov }}" {% if prov in selected_lp %}checked{% endif %}>
-                            <span>{{ prov_labels.get(prov, prov) }}</span>
-                          </label>
-                        {% endfor %}
-                      </div>
-                    </td>
-                  </tr>
-                {% endfor %}
-              </tbody>
-            </table>
-          </div>
-        </div>
+  {% set weblink_prefs = prefs.get('mapping_auto_link_weblinks') or {} %}
+  {% set enabled_weblinks = namespace(names=[]) %}
+  {% for desc in (provider_descriptors or []) if desc.supports_weblink_autolink %}
+    {% if weblink_prefs.get(desc.name, desc.weblink_default_enabled) %}
+      {% set enabled_weblinks.names = enabled_weblinks.names + [desc.label] %}
+    {% endif %}
+  {% endfor %}
+  <div class="policy-strip">
+    <div class="policy-strip-items">
+      <span style="color: var(--color-text-muted); font-weight: 600;">Active Policies:</span>
+      <span class="chip-pill {{ 'chip-pill-primary' if prefs.get('mapping_writeback_enabled', True) else '' }}">
+        {{ 'Write Back to Grimmory' if prefs.get('mapping_writeback_enabled', True) else 'Proxy Only' }}
+      </span>
+      <span class="chip-pill {{ 'chip-pill-success' if prefs.get('mapping_auto_apply_manual_url', True) else '' }}">
+        Auto-Apply URLs: {{ 'On' if prefs.get('mapping_auto_apply_manual_url', True) else 'Off' }}
+      </span>
+      <span class="chip-pill {{ 'chip-pill-success' if prefs.get('mapping_apply_rules', True) else '' }}">
+        Rules: {{ 'On' if prefs.get('mapping_apply_rules', True) else 'Off' }}
+      </span>
+      {% if enabled_weblinks.names %}
+        <span class="chip-pill">Web Links: {{ enabled_weblinks.names | join(', ') }}</span>
       {% endif %}
-      <div style="display: flex; gap: 0.5rem; align-items: center;">
-        <button type="button" id="btn-save-mapping-prefs" class="btn btn-primary btn-sm">Save Policies</button>
-        <a href="/settings#mapping-providers-settings" class="btn btn-ghost btn-sm">Open Full Settings</a>
-      </div>
     </div>
-  </details>
+    <a href="/settings#mapping-providers-settings" class="btn btn-ghost btn-sm">Configure Policies</a>
+  </div>
 
   <!-- Mode Switcher Tabs -->
   <div class="tab-bar" id="mapping-mode-tabs" style="margin-bottom: 1rem;">
@@ -515,14 +319,17 @@
     </button>
   </div>
 
-  <div style="display: flex; gap: 0.5rem; align-items: center; margin-bottom: 0.85rem; font-size: 0.8rem;">
-    <label for="queue-provider-filter" style="color: var(--color-text-muted);">Provider</label>
-    <select id="queue-provider-filter" class="form-control" style="width: auto; min-width: 170px;">
-      <option value="">All providers</option>
-      {% for prov in all_providers %}
-        <option value="{{ prov }}">{{ prov_labels.get(prov, prov) }}</option>
-      {% endfor %}
-    </select>
+  <div style="display: flex; gap: 0.65rem; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-bottom: 0.85rem; font-size: 0.8rem;">
+    <div style="display: flex; gap: 0.5rem; align-items: center;">
+      <label for="queue-provider-filter" style="color: var(--color-text-muted);">Provider</label>
+      <select id="queue-provider-filter" class="form-control" style="width: auto; min-width: 170px;">
+        <option value="">All providers</option>
+        {% for prov in all_providers %}
+          <option value="{{ prov }}">{{ prov_labels.get(prov, prov) }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <span id="mapping-shortcuts-hint" class="chip-pill" title="Keyboard triage shortcuts when not typing in an input">Keys: J/K Nav · A Approve · R Reject · / Search · ? Help</span>
   </div>
 
   <!-- Two-Column Workspace -->
@@ -623,8 +430,14 @@
 
         <!-- Preview Diff Header & Matched Rules -->
         <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem;">
-          <div style="font-size: 0.85rem; font-weight: 700; color: var(--color-text-strong);">
-            Change Preview
+          <div style="display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
+            <div style="font-size: 0.85rem; font-weight: 700; color: var(--color-text-strong);">
+              Change Preview
+            </div>
+            <label class="checkbox-inline" style="font-size: 0.78rem;">
+              <input type="checkbox" id="insp-diff-changed-only">
+              <span>Changed only</span>
+            </label>
           </div>
           <div id="insp-preview-summary" style="font-size: 0.78rem; color: var(--color-text-muted);"></div>
         </div>
@@ -633,6 +446,7 @@
           <table class="data-table" style="width: 100%; border-collapse: collapse; font-size: 0.82rem;">
             <thead>
               <tr>
+                <th style="text-align: center; padding: 0.5rem 0.4rem; width: 52px;">Apply</th>
                 <th style="text-align: left; padding: 0.5rem 0.65rem; width: 140px;">Field</th>
                 <th style="text-align: left; padding: 0.5rem 0.65rem;">Current</th>
                 <th style="text-align: left; padding: 0.5rem 0.65rem;">Proposed</th>
@@ -898,10 +712,6 @@
       <div id="ms-modal-status" class="alert" style="display: none; margin-bottom: 0.7rem;"></div>
 
       <div id="ms-modal-results" class="manual-search-results"></div>
-
-      <div style="display: flex; justify-content: flex-end; gap: 0.5rem; margin-top: 0.85rem; padding-top: 0.65rem; border-top: 1px solid var(--color-border);">
-        <button type="button" id="btn-ms-modal-cancel" class="btn btn-ghost btn-sm">Close</button>
-      </div>
     </div>
   </div>
 </div>

@@ -666,6 +666,71 @@ def get_admin_router(
 
     # ---------------- AJAX Endpoints for WebUI ----------------
 
+    @router.get("/admin/api/activity")
+    async def get_background_activity(request: Request) -> Dict[str, Any]:
+        await require_admin_session(request)
+
+        calc_running = bool(page_calculator.is_running)
+        calc_meta = ""
+        if calc_running:
+            try:
+                calc_job = await _resolve_calc_job_status()
+                if getattr(calc_job, "total_books", 0):
+                    calc_meta = f"{calc_job.processed_books}/{calc_job.total_books}"
+            except Exception:
+                pass
+
+        sync_running = bool(getattr(sync_service.status, "is_running", False))
+        read_sync_running = bool(getattr(user_sync.status, "is_running", False))
+
+        meta_status = metadata_rule_service.get_status() if metadata_rule_service else {}
+        meta_running = bool(meta_status.get("is_running"))
+        meta_meta = ""
+        if meta_running and meta_status.get("total_books"):
+            meta_meta = f"{meta_status.get('processed_books', 0)}/{meta_status.get('total_books', 0)}"
+
+        map_worker_status = metadata_mapping_service.get_worker_status() if metadata_mapping_service else {}
+        map_worker_running = bool(map_worker_status.get("is_running"))
+        map_apply_status = metadata_mapping_service.get_apply_status() if metadata_mapping_service else {}
+        map_apply_running = bool(map_apply_status.get("is_running"))
+
+        active_jobs: List[Dict[str, str]] = []
+        if sync_running:
+            active_jobs.append({"id": "catalog_sync", "label": "Catalog Sync", "meta": "", "href": "/logs?tab=sync"})
+        if read_sync_running:
+            active_jobs.append({"id": "read_sync", "label": "Read Sync", "meta": "", "href": "/logs?tab=read-sync"})
+        if calc_running:
+            active_jobs.append({"id": "page_calc", "label": "Page Calc", "meta": calc_meta, "href": "/pages"})
+        if meta_running:
+            active_jobs.append({"id": "metadata_rules", "label": "Rules Apply", "meta": meta_meta, "href": "/metadata"})
+        if map_worker_running:
+            active_jobs.append({
+                "id": "mapping_worker",
+                "label": "Mapping Fetch",
+                "meta": str(map_worker_status.get("current_item") or "")[:24],
+                "href": "/mapping",
+            })
+        if map_apply_running:
+            active_jobs.append({
+                "id": "mapping_apply",
+                "label": "Mapping Apply",
+                "meta": str(map_apply_status.get("current_item") or "")[:24],
+                "href": "/mapping",
+            })
+
+        return {
+            "any_running": bool(active_jobs),
+            "active_jobs": active_jobs,
+            "jobs": {
+                "catalog_sync": {"running": sync_running},
+                "read_sync": {"running": read_sync_running},
+                "page_calc": {"running": calc_running, "meta": calc_meta},
+                "metadata_rules": {"running": meta_running, "meta": meta_meta},
+                "mapping_worker": {"running": map_worker_running},
+                "mapping_apply": {"running": map_apply_running},
+            },
+        }
+
     @router.get("/admin/api/status")
     async def get_dashboard_status(request: Request) -> Dict[str, Any]:
         user = await require_admin_session(request)

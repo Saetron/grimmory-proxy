@@ -29,6 +29,9 @@ function showCalcBanner(message, type = "info") {
     banner.style.color = "#60a5fa";
   }
   banner.innerText = message;
+  if (typeof window.showToast === "function") {
+    window.showToast(message, type);
+  }
 }
 
 async function triggerPageCalc(missingOnly, clickedBtn = null) {
@@ -605,14 +608,12 @@ function renderPageCalcErrors(errors) {
         </td>
         <td style="color: var(--color-text-secondary); font-size: 0.85rem;">${seriesName}</td>
         <td>
-          <span class="brand-badge" style="font-size: 0.7rem; font-weight: 700; background: rgba(255, 255, 255, 0.06); color: var(--color-text);">
+          <span class="brand-badge" style="font-size: 0.7rem; font-weight: 700; background: rgba(255, 255, 255, 0.06); color: var(--color-text); border-color: var(--color-border);">
             ${btype}
           </span>
         </td>
         <td>
-          <code style="display: block; font-size: 0.75rem; color: #fbcfe8; background: rgba(0, 0, 0, 0.35); padding: 0.25rem 0.5rem; border-radius: 4px; word-break: break-all;">
-            ${filePath}
-          </code>
+          <code class="code-path">${filePath}</code>
         </td>
         <td>
           <div style="color: #f87171; font-size: 0.8rem; line-height: 1.4; word-break: break-word;">
@@ -626,8 +627,8 @@ function renderPageCalcErrors(errors) {
   }).join("");
 
   tableContainer.innerHTML = `
-    <div style="overflow-x: auto;">
-      <table>
+    <div class="table-responsive">
+      <table class="data-table">
         <thead>
           <tr>
             <th style="min-width: 180px;">Book Title</th>
@@ -644,7 +645,7 @@ function renderPageCalcErrors(errors) {
 }
 
 async function retryFailedPageCalc(clickedBtn = null) {
-  const btn = clickedBtn || document.getElementById("btn-calc-retry-failed");
+  const btn = clickedBtn || document.getElementById("btn-retry-failed-top") || document.getElementById("btn-calc-retry-failed");
   const originalHtml = btn ? btn.innerHTML : "";
   if (btn) {
     btn.disabled = true;

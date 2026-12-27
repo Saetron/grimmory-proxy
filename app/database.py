@@ -250,6 +250,14 @@ CREATE TABLE IF NOT EXISTS metadata_rules (
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS metadata_rule_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reason TEXT NOT NULL DEFAULT '',
+    rule_count INTEGER NOT NULL DEFAULT 0,
+    rules_json TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS sync_state (
     key TEXT PRIMARY KEY,
     value TEXT,
@@ -4580,6 +4588,300 @@ class Database:
 
         await self._execute_write_with_retry(_op, "delete_metadata_rule")
         return deleted
+
+    async def bulk_update_metadata_rules(
+        self,
+        rule_ids: List[int],
+        action: str,
+        library_id: Optional[int] = None,
+    ) -> Tuple[int, List[Dict[str, Any]]]:
+        """Bulk enable, disable, delete, or reassign library scope for metadata rules."""
+        if action not in ("enable", "disable", "delete", "set_library"):
+            raise ValueError(f"Unsupported bulk action: {action}")
+        clean_ids: List[int] = []
+        seen = set()
+        for raw_id in rule_ids or []:
+            try:
+                rid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if rid > 0 and rid not in seen:
+                seen.add(rid)
+                clean_ids.append(rid)
+
+        if not clean_ids:
+            return 0, await self.get_metadata_rules(enabled_only=False)
+
+        placeholders = ", ".join("?" for _ in clean_ids)
+        affected = 0
+
+        async def _op(db):
+            nonlocal affected
+            if action == "enable":
+                cur = await db.execute(
+                    f"UPDATE metadata_rules SET enabled = 1, updated_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders})",
+                    clean_ids,
+                )
+            elif action == "disable":
+                cur = await db.execute(
+                    f"UPDATE metadata_rules SET enabled = 0, updated_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders})",
+                    clean_ids,
+                )
+            elif action == "delete":
+                cur = await db.execute(
+                    f"DELETE FROM metadata_rules WHERE id IN ({placeholders})",
+                    clean_ids,
+                )
+            else:
+                cur = await db.execute(
+                    f"UPDATE metadata_rules SET library_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders})",
+                    [library_id, *clean_ids],
+                )
+            affected = int(cur.rowcount or 0)
+
+        await self._execute_write_with_retry(_op, f"bulk_update_metadata_rules:{action}")
+        return affected, await self.get_metadata_rules(enabled_only=False)
+
+    async def apply_merged_metadata_rules(
+        self,
+        merged_groups: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Atomically applies merged rule updates, deletes absorbed rules, and re-indexes positions."""
+        if not merged_groups:
+            return await self.get_metadata_rules(enabled_only=False)
+
+        async def _op(db):
+            for grp in merged_groups:
+                surv_id = grp.get("surviving_rule_id")
+                merged_rule = grp.get("merged_rule") or {}
+                absorbed_ids = [
+                    int(rid) for rid in (grp.get("absorbed_rule_ids") or [])
+                    if rid is not None and int(rid) > 0
+                ]
+                if surv_id is not None and merged_rule:
+                    await db.execute(
+                        """
+                        UPDATE metadata_rules
+                        SET name = ?, match_type = ?, match_pattern = ?, updated_at = CURRENT_TIMESTAMP
+                        WHERE id = ?
+                        """,
+                        (
+                            str(merged_rule.get("name") or ""),
+                            str(merged_rule.get("match_type") or "case_insensitive"),
+                            str(merged_rule.get("match_pattern") or ""),
+                            int(surv_id),
+                        ),
+                    )
+                if absorbed_ids:
+                    placeholders = ", ".join("?" for _ in absorbed_ids)
+                    await db.execute(
+                        f"DELETE FROM metadata_rules WHERE id IN ({placeholders})",
+                        absorbed_ids,
+                    )
+
+            cur = await db.execute("SELECT id FROM metadata_rules ORDER BY position ASC, id ASC")
+            remaining_ids = [int(r[0]) for r in await cur.fetchall()]
+            if remaining_ids:
+                await db.executemany(
+                    "UPDATE metadata_rules SET position = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    [(idx, rid) for idx, rid in enumerate(remaining_ids)],
+                )
+
+        await self._execute_write_with_retry(_op, "apply_merged_metadata_rules")
+        return await self.get_metadata_rules(enabled_only=False)
+
+    async def create_metadata_rule_snapshot(
+        self,
+        reason: str,
+        rules: Optional[List[Dict[str, Any]]] = None,
+        max_keep: int = 20,
+    ) -> Dict[str, Any]:
+        """Stores a portable JSON snapshot of current metadata rules and prunes old snapshots."""
+        snapshot_info: Dict[str, Any] = {}
+        portable_keys = (
+            "name", "enabled", "source_field", "match_type", "match_pattern",
+            "conditions", "action", "target_field", "target_value", "age_rating",
+            "content_rating", "age_rating_mode", "library_id", "stop_on_match",
+        )
+
+        async def _op(db):
+            nonlocal snapshot_info
+            db.row_factory = aiosqlite.Row
+            src_rules = rules
+            if src_rules is None:
+                cur_r = await db.execute("SELECT * FROM metadata_rules ORDER BY position ASC, id ASC")
+                src_rules = [self._row_to_rule(r) for r in await cur_r.fetchall()]
+            portable = [{k: r.get(k) for k in portable_keys} for r in src_rules]
+            rules_json = json.dumps(portable, separators=(",", ":"))
+            cur = await db.execute(
+                """
+                INSERT INTO metadata_rule_snapshots (reason, rule_count, rules_json)
+                VALUES (?, ?, ?)
+                """,
+                (str(reason or "")[:200], len(portable), rules_json),
+            )
+            snap_id = int(cur.lastrowid)
+            if max_keep > 0:
+                await db.execute(
+                    """
+                    DELETE FROM metadata_rule_snapshots
+                    WHERE id NOT IN (
+                        SELECT id FROM metadata_rule_snapshots ORDER BY id DESC LIMIT ?
+                    )
+                    """,
+                    (int(max_keep),),
+                )
+            cur_info = await db.execute(
+                "SELECT id, reason, rule_count, created_at FROM metadata_rule_snapshots WHERE id = ?",
+                (snap_id,),
+            )
+            row = await cur_info.fetchone()
+            snapshot_info = dict(row) if row else {
+                "id": snap_id,
+                "reason": str(reason or "")[:200],
+                "rule_count": len(portable),
+                "created_at": "",
+            }
+
+        await self._execute_write_with_retry(_op, "create_metadata_rule_snapshot")
+        return snapshot_info
+
+    async def list_metadata_rule_snapshots(self, limit: int = 20) -> List[Dict[str, Any]]:
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                """
+                SELECT id, reason, rule_count, created_at
+                FROM metadata_rule_snapshots
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def get_metadata_rule_snapshot(self, snapshot_id: int) -> Optional[Dict[str, Any]]:
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT id, reason, rule_count, rules_json, created_at FROM metadata_rule_snapshots WHERE id = ?",
+                (int(snapshot_id),),
+            )
+            row = await cur.fetchone()
+            if not row:
+                return None
+            data = dict(row)
+            raw_json = data.pop("rules_json", "[]")
+            try:
+                parsed = json.loads(raw_json)
+                data["rules"] = parsed if isinstance(parsed, list) else []
+            except Exception:
+                data["rules"] = []
+            return data
+
+    async def replace_metadata_rule_with_many(
+        self,
+        rule_id: int,
+        new_rules: List[Dict[str, Any]],
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Atomically replaces a single rule with multiple rules at the same position."""
+        found = False
+
+        async def _op(db):
+            nonlocal found
+            cur = await db.execute("SELECT id FROM metadata_rules ORDER BY position ASC, id ASC")
+            existing_ids = [int(r[0]) for r in await cur.fetchall()]
+            if int(rule_id) not in existing_ids:
+                return
+            found = True
+            target_idx = existing_ids.index(int(rule_id))
+            await db.execute("DELETE FROM metadata_rules WHERE id = ?", (int(rule_id),))
+
+            new_ids: List[int] = []
+            for rule in new_rules:
+                conds = rule.get("conditions")
+                conds_json = json.dumps(conds, separators=(",", ":")) if isinstance(conds, list) and conds else None
+                ins = await db.execute(
+                    """
+                    INSERT INTO metadata_rules (
+                        name, enabled, position, source_field, match_type, match_pattern,
+                        action, target_field, target_value, age_rating, content_rating,
+                        age_rating_mode, library_id, stop_on_match, conditions_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rule.get("name", ""),
+                        1 if rule.get("enabled", True) else 0,
+                        target_idx,
+                        rule["source_field"],
+                        rule.get("match_type", "case_insensitive"),
+                        rule["match_pattern"],
+                        rule["action"],
+                        rule.get("target_field"),
+                        rule.get("target_value"),
+                        rule.get("age_rating"),
+                        rule.get("content_rating"),
+                        rule.get("age_rating_mode", "max"),
+                        rule.get("library_id"),
+                        1 if rule.get("stop_on_match", False) else 0,
+                        conds_json,
+                    ),
+                )
+                new_ids.append(int(ins.lastrowid))
+
+            ordered = existing_ids[:target_idx] + new_ids + existing_ids[target_idx + 1:]
+            await db.executemany(
+                "UPDATE metadata_rules SET position = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                [(idx, rid) for idx, rid in enumerate(ordered)],
+            )
+
+        await self._execute_write_with_retry(_op, "replace_metadata_rule_with_many")
+        if not found:
+            return None
+        return await self.get_metadata_rules(enabled_only=False)
+
+    async def get_book_for_inspection(self, book_id: int) -> Optional[Dict[str, Any]]:
+        """Fetches active book details with series and library names for the Metadata Inspector."""
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                """
+                SELECT b.id, b.series_id, b.library_id, b.name, b.number, b.book_type,
+                       b.page_count, b.raw_json, b.upstream_raw_json, b.age_rating,
+                       s.name AS series_name, l.name AS library_name
+                FROM books b
+                LEFT JOIN series s ON s.id = b.series_id
+                LEFT JOIN libraries l ON l.id = b.library_id
+                WHERE b.id = ? AND b.deleted = 0
+                """,
+                (int(book_id),),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def get_books_by_series_ids(self, series_ids: Iterable[str]) -> List[Dict[str, Any]]:
+        """Fetches active books belonging to the given series IDs in chunked queries."""
+        clean_ids = [str(sid) for sid in series_ids if sid]
+        if not clean_ids:
+            return []
+        results: List[Dict[str, Any]] = []
+        async with self.get_db() as db:
+            db.row_factory = aiosqlite.Row
+            for i in range(0, len(clean_ids), 500):
+                chunk = clean_ids[i:i + 500]
+                placeholders = ", ".join("?" for _ in chunk)
+                cur = await db.execute(
+                    f"""
+                    SELECT id, series_id, library_id, raw_json, age_rating
+                    FROM books
+                    WHERE deleted = 0 AND series_id IN ({placeholders})
+                    ORDER BY series_id ASC, number ASC, id ASC
+                    """,
+                    chunk,
+                )
+                results.extend(dict(r) for r in await cur.fetchall())
+        return results
 
     async def reorder_metadata_rules(self, rule_ids: List[int]) -> List[Dict[str, Any]]:
         async def _op(db):

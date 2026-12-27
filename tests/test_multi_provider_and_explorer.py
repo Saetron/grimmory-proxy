@@ -1492,12 +1492,11 @@ async def test_service_and_api_per_field_provider_precedence_and_badge_order(tmp
             srch_res2 = await client.get("/admin/api/series/search")
             assert [mp["provider"] for mp in srch_res2.json()["series"][0]["mapped_providers"]] == ["bookwalker", "mangabaka"]
 
-            # Both admin pages render the new precedence UI controls
+            # /mapping links to canonical Settings precedence controls without duplicating them
             map_html = await client.get("/mapping")
             assert map_html.status_code == 200
-            assert "Provider Precedence (When Multiple Are Mapped)" in map_html.text
-            assert "pref-field-provider-priority-table" in map_html.text
-            assert "pref-provider-priority-list" in map_html.text
+            assert "/settings#mapping-providers-settings" in map_html.text
+            assert "pref-provider-priority-list" not in map_html.text
 
             set_html = await client.get("/admin/settings")
             assert set_html.status_code == 200

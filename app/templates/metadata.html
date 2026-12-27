@@ -3,20 +3,23 @@
 {% block title %}Taxonomy & Metadata Rules - Grimmory Proxy Admin{% endblock %}
 
 {% block content %}
-<div style="max-width: 1280px; margin: 0 auto;">
+<div class="page-shell">
   <!-- Header -->
-  <div style="margin-bottom: 1.5rem; display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 1rem;">
-    <div>
-      <h1 style="font-size: 1.5rem; font-weight: 800; color: var(--color-text-strong); display: flex; align-items: center; gap: 0.6rem;">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <div class="page-header">
+    <div class="page-header-main">
+      <h1 class="page-title">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"></path>
           <line x1="7" y1="7" x2="7.01" y2="7"></line>
         </svg>
         <span>Taxonomy &amp; Metadata Rules</span>
       </h1>
-      <p style="color: var(--color-text-muted); font-size: 0.875rem; margin-top: 0.25rem;">
+      <p class="page-subtitle">
         Browse tags, genres, moods, authors, publishers, and languages, set up cleanup and rating rules, and preview or apply changes.
       </p>
+    </div>
+    <div class="page-actions">
+      <a href="/settings#metadata-rules-settings" class="btn btn-secondary btn-sm">Rules Settings</a>
     </div>
   </div>
 
@@ -76,7 +79,6 @@
         <span>Rule Execution &amp; Live Status</span>
       </div>
       <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
-        <a href="/settings#metadata-rules-settings" class="btn btn-ghost btn-sm">Configure in Settings</a>
         <span id="meta-job-badge" class="status-badge {{ 'status-running' if job_status.is_running else 'status-idle' }}">
           {{ 'RUNNING' if job_status.is_running else 'IDLE' }}
         </span>
@@ -95,6 +97,12 @@
     </div>
 
     <div class="action-buttons" style="margin-top: 0.5rem;">
+      <select id="meta-apply-library" class="form-control form-control-sm" style="width: auto; min-width: 170px;" aria-label="Library scope for rule apply">
+        <option value="">All Libraries</option>
+        {% for lib in libraries %}
+          <option value="{{ lib.id }}">{{ lib.name }}</option>
+        {% endfor %}
+      </select>
       <button type="button" id="btn-preview-rules" class="btn btn-ghost">Preview Changes</button>
       <button type="button" id="btn-apply-local" class="btn btn-primary">Apply (Proxy Only)</button>
       <button type="button" id="btn-apply-writeback" class="btn btn-danger-ghost">Apply &amp; Write Back to Grimmory</button>
@@ -116,65 +124,31 @@
     </div>
   </div>
 
-  <!-- Taxonomy Casing, Case-Duplicate Normalization & ISBN-10 Cleanup -->
-  {% set case_modes = meta_config.metadata_taxonomy_case_modes or {} %}
-  <details class="panel-card" style="margin-bottom: 1.5rem;">
-    <summary style="cursor: pointer; font-weight: 700; font-size: 0.92rem; color: var(--color-text-strong); list-style: none; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;">
-      <span>Automatic Capitalization, Duplicate Merging &amp; ISBN-10 Cleanup</span>
-      <span class="chip-pill">Casing, Duplicates &amp; ISBN-10</span>
+  <!-- One-Shot ISBN-10 Cleanup -->
+  <details class="panel-card disclosure-card" style="margin-bottom: 1.5rem;">
+    <summary>
+      <span class="disclosure-summary-title">
+        <svg class="disclosure-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="9 18 15 12 9 6"></polyline>
+        </svg>
+        <span>One-Shot ISBN-10 Cleanup</span>
+      </span>
+      <span id="meta-isbn10-count" class="chip-pill">{{ "{:,}".format(summary.isbn10_books_count | default(0)) }} books with ISBN-10</span>
     </summary>
-    <div style="margin-top: 0.9rem; padding-top: 0.9rem; border-top: 1px solid var(--color-border);">
-      <div style="display: flex; flex-direction: column; gap: 0.45rem; margin-bottom: 0.9rem;">
-        <label style="display: inline-flex; align-items: center; gap: 0.45rem; cursor: pointer; font-size: 0.85rem;">
-          <input type="checkbox" id="meta-merge-case-dups" {% if meta_config.metadata_merge_case_duplicates %}checked{% endif %}>
-          <span>Automatically merge identical tags, genres, moods, publishers, languages &amp; authors differing only by capitalization</span>
-        </label>
-        <label style="display: inline-flex; align-items: center; gap: 0.45rem; cursor: pointer; font-size: 0.85rem;">
-          <input type="checkbox" id="meta-clear-isbn10" {% if meta_config.metadata_clear_isbn10 %}checked{% endif %}>
-          <span>Clear ISBN-10 from books during rule runs (removes <code>isbn10</code> locally and clears it in Grimmory on writeback; keeps ISBN-13)</span>
-        </label>
+    <div class="disclosure-body">
+      <div class="filter-bar filter-bar-inline" style="margin-bottom: 0.45rem;">
+        <select id="meta-clear-isbn10-lib" class="form-control form-control-sm" style="width: auto; min-width: 185px;" aria-label="Library scope for ISBN-10 cleanup">
+          <option value="">All Libraries</option>
+          {% for lib in libraries %}
+            <option value="{{ lib.id }}">{{ lib.name }}</option>
+          {% endfor %}
+        </select>
+        <button type="button" id="btn-clear-isbn10-local" class="btn btn-secondary btn-sm">Clear ISBN-10 (Proxy Only)</button>
+        <button type="button" id="btn-clear-isbn10-grimmory" class="btn btn-danger-ghost btn-sm">Clear ISBN-10 in Grimmory</button>
       </div>
-
-      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 0.7rem; margin-bottom: 0.9rem;">
-        {% for fkey, flabel in [('tag', 'Tags'), ('genre', 'Genres'), ('mood', 'Moods'), ('publisher', 'Publishers'), ('language', 'Languages'), ('author', 'Authors')] %}
-          {% set cur_cm = case_modes.get(fkey, 'none') %}
-          <div class="form-group" style="margin-bottom: 0;">
-            <label for="meta-case-{{ fkey }}" style="font-size: 0.76rem; color: var(--color-text-muted);">{{ flabel }}</label>
-            <select id="meta-case-{{ fkey }}" class="form-control meta-case-mode-select" data-field="{{ fkey }}" style="font-size: 0.8rem; padding: 0.35rem 0.5rem;">
-              <option value="none" {% if cur_cm == 'none' %}selected{% endif %}>Keep As-Is</option>
-              <option value="lowercase" {% if cur_cm == 'lowercase' %}selected{% endif %}>lowercase</option>
-              <option value="capitalize" {% if cur_cm == 'capitalize' %}selected{% endif %}>Capitalize first letter</option>
-              <option value="title" {% if cur_cm == 'title' %}selected{% endif %}>Title Case</option>
-              <option value="uppercase" {% if cur_cm == 'uppercase' %}selected{% endif %}>UPPERCASE</option>
-            </select>
-          </div>
-        {% endfor %}
-      </div>
-
-      <div style="display: flex; align-items: center; gap: 0.65rem; flex-wrap: wrap;">
-        <button type="button" id="btn-save-normalization" class="btn btn-primary btn-sm">Save Normalization Settings</button>
-        <span style="font-size: 0.78rem; color: var(--color-text-muted);">Applied automatically after your custom rules.</span>
-      </div>
-
-      <div style="margin-top: 1rem; padding-top: 0.9rem; border-top: 1px solid var(--color-border);">
-        <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem;">
-          <div style="font-size: 0.85rem; font-weight: 700; color: var(--color-text-strong);">ISBN-10 Cleanup</div>
-          <span id="meta-isbn10-count" class="chip-pill">{{ "{:,}".format(summary.isbn10_books_count | default(0)) }} books with ISBN-10</span>
-        </div>
-        <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
-          <select id="meta-clear-isbn10-lib" class="form-control" style="width: auto; min-width: 170px; font-size: 0.8rem; padding: 0.35rem 0.5rem;" aria-label="Library scope for ISBN-10 cleanup">
-            <option value="">All Libraries</option>
-            {% for lib in libraries %}
-              <option value="{{ lib.id }}">{{ lib.name }}</option>
-            {% endfor %}
-          </select>
-          <button type="button" id="btn-clear-isbn10-local" class="btn btn-secondary btn-sm">Clear ISBN-10 (Proxy Only)</button>
-          <button type="button" id="btn-clear-isbn10-grimmory" class="btn btn-danger-ghost btn-sm">Clear ISBN-10 in Grimmory</button>
-        </div>
-        <p style="font-size: 0.76rem; color: var(--color-text-muted); margin-top: 0.4rem;">
-          Removes only <code>isbn10</code> (via Grimmory <code>clearFlags.isbn10</code>) while leaving ISBN-13 and all other metadata untouched.
-        </p>
-      </div>
+      <p style="font-size: 0.78rem; color: var(--color-text-muted);">
+        Removes only <code>isbn10</code> (via Grimmory <code>clearFlags.isbn10</code>) while leaving ISBN-13 and all other metadata untouched. Persistent casing and auto-clear settings are in <a href="/settings#metadata-rules-settings" style="color: var(--color-primary);">Rules Settings</a>.
+      </p>
     </div>
   </details>
 
@@ -183,214 +157,133 @@
     <button type="button" class="tab-btn active" data-tab="rules">Rules &amp; Evaluation Order</button>
     <button type="button" class="tab-btn" data-tab="taxonomy">Taxonomy Browser</button>
     <button type="button" class="tab-btn" data-tab="duplicates">Duplicate Finder</button>
+    <button type="button" class="tab-btn" data-tab="inspector">Book Inspector</button>
   </div>
 
   <!-- Tab 1: Rules & Evaluation Order -->
   <div id="tab-panel-rules">
-    <div class="meta-rules-grid">
-      <!-- Ordered Rules Table -->
-      <div class="panel-card">
-        <div class="panel-header" style="flex-wrap: wrap; gap: 0.65rem;">
-          <div>
-            <div class="panel-title">Ordered Rule Pipeline</div>
-            <p style="font-size: 0.78rem; color: var(--color-text-muted); margin-top: 0.2rem;">
-              Rules evaluate strictly top-to-bottom. Drag rows, use arrows, or Auto-Sort to adjust execution order.
-            </p>
-          </div>
-          <div style="display: flex; gap: 0.45rem; flex-wrap: wrap; align-items: center;">
-            <div class="rule-toolbar-group">
-              <select id="rule-autosort-strategy" class="form-control" style="width: auto; padding: 0.3rem 0.5rem; font-size: 0.78rem;" aria-label="Auto-sort strategy">
-                <option value="cleanup_first">Remove → Alias → Move → Add → Ratings</option>
-                <option value="enrich_first">Alias → Move → Add → Ratings → Remove</option>
-              </select>
-              <button type="button" id="btn-autosort-rules" class="btn btn-sm btn-ghost" title="Automatically sort rules by action priority">Auto-Sort</button>
-            </div>
-            <button type="button" id="btn-export-rules" class="btn btn-sm btn-ghost" title="Export rules as JSON">Export JSON</button>
-            <button type="button" id="btn-import-rules" class="btn btn-sm btn-ghost" title="Import rules from JSON">Import JSON</button>
-            <input type="file" id="import-rules-file" accept=".json,application/json" style="display: none;">
-            <button type="button" id="btn-quick-remove-author-tags" class="btn btn-sm btn-ghost" title="Pre-fill rule to strip author names from tags">Strip Author Tags</button>
-            <button type="button" id="btn-new-rule" class="btn btn-sm btn-secondary">+ New Rule</button>
-          </div>
+    <div class="panel-card">
+      <div class="panel-header" style="flex-wrap: wrap; gap: 0.65rem;">
+        <div>
+          <div class="panel-title">Ordered Rule Pipeline</div>
+          <p style="font-size: 0.78rem; color: var(--color-text-muted); margin-top: 0.2rem;">
+            Rules evaluate top-to-bottom. Drag rows, click an order number to jump, or use Auto-Sort.
+          </p>
         </div>
-
-        <div class="table-responsive" tabindex="0" role="region" aria-label="Ordered metadata rules">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th class="col-tight">Order</th>
-                <th>Rule</th>
-                <th>Match</th>
-                <th>Action</th>
-                <th class="col-tight col-center">On</th>
-                <th class="col-tight">Controls</th>
-              </tr>
-            </thead>
-            <tbody id="rules-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <!-- Create / Edit Rule Form -->
-      <div class="panel-card">
-        <div class="panel-header">
-          <div class="panel-title" id="rule-form-title">Create Metadata Rule</div>
-          <button type="button" id="btn-reset-rule-form" class="btn btn-sm btn-ghost" style="display: none;">Cancel Edit</button>
-        </div>
-        <form id="rule-form">
-          <input type="hidden" id="rule-id" value="">
-
-          <div class="form-group">
-            <label for="rule-name">Rule Name (optional)</label>
-            <input type="text" id="rule-name" class="form-control" placeholder="e.g. Mark 18+ from NSFW tag">
-          </div>
-
-          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem;">
-            <div class="form-group">
-              <label for="rule-source-field">Source Field</label>
-              <select id="rule-source-field" class="form-control">
-                <option value="tag">Tag</option>
-                <option value="genre">Genre</option>
-                <option value="mood">Mood</option>
-                <option value="publisher">Publisher</option>
-                <option value="language">Language</option>
-                <option value="author">Author</option>
-                <option value="description">Description (Lines)</option>
-              </select>
-            </div>
-            <div class="form-group">
-              <label for="rule-match-type">Match Type</label>
-              <select id="rule-match-type" class="form-control">
-                <option value="case_insensitive">Exact (ignore case)</option>
-                <option value="exact">Exact (case-sensitive)</option>
-                <option value="contains">Contains</option>
-                <option value="regex">Regex</option>
-                <option value="not_exists">Missing / Does not exist</option>
-                <option value="matches_book_authors">Matches book's authors</option>
-                <option value="matches_any_author">Matches any author</option>
-              </select>
-            </div>
-          </div>
-
-          <div id="group-match-pattern" class="form-group">
-            <label for="rule-match-pattern">Match Pattern</label>
-            <input type="text" id="rule-match-pattern" class="form-control" required placeholder="e.g. nsfw or ^Sci[- ]?Fi$">
-            <span id="hint-match-pattern" style="font-size: 0.74rem; color: var(--color-text-muted);"></span>
-          </div>
-
-          <div id="group-dynamic-author-hint" class="form-group" style="display: none; padding: 0.65rem 0.8rem; border-radius: var(--radius-sm); background: rgba(249, 115, 22, 0.08); border: 1px solid rgba(249, 115, 22, 0.25);">
-            <span id="dynamic-author-hint-text" style="font-size: 0.78rem; color: var(--color-text-secondary);"></span>
-          </div>
-
-          <div class="form-group rule-conditions-box">
-            <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.4rem;">
-              <label style="margin-bottom: 0;">Additional Conditions (AND)</label>
-              <button type="button" id="btn-add-condition" class="btn btn-sm btn-ghost">+ Add Condition</button>
-            </div>
-            <div id="rule-conditions-list" class="rule-conditions-list"></div>
-            <div id="rule-conditions-empty-hint" class="rule-conditions-hint">
-              Optional: require extra fields/tags to also match (e.g. tag 'vanilla' AND tag 'comedy' → mood 'wholesome').
-            </div>
-          </div>
-
-          <div class="form-group">
-            <label for="rule-action">Action</label>
-            <select id="rule-action" class="form-control">
-              <option value="alias">Alias / Rewrite</option>
-              <option value="remove">Remove Matched Value</option>
-              <option value="add_to">If Matched → Add Value(s) to Field</option>
-              <option value="remove_from">If Matched → Remove Value(s) from Field</option>
-              <option value="move_to">Move to Another Field</option>
-              <option value="copy_to">Copy to Another Field</option>
-              <option value="set_age_rating">Set Age / Content Rating</option>
+        <div style="display: flex; gap: 0.45rem; flex-wrap: wrap; align-items: center;">
+          <div class="rule-toolbar-group">
+            <select id="rule-autosort-strategy" class="form-control form-control-sm" style="width: auto;" aria-label="Auto-sort strategy">
+              <option value="cleanup_first">Remove → Alias → Move → Add → Ratings</option>
+              <option value="enrich_first">Alias → Move → Add → Ratings → Remove</option>
             </select>
+            <button type="button" id="btn-autosort-rules" class="btn btn-sm btn-ghost" title="Automatically sort rules by action priority">Auto-Sort</button>
           </div>
-
-          <div id="group-target-field" class="form-group" style="display: none;">
-            <label for="rule-target-field">Target Field</label>
-            <select id="rule-target-field" class="form-control">
-              <option value="genre">Genre</option>
-              <option value="tag">Tag</option>
-              <option value="mood">Mood</option>
-              <option value="publisher">Publisher</option>
-              <option value="language">Language</option>
-              <option value="author">Author</option>
-            </select>
-          </div>
-
-          <div id="group-target-value" class="form-group">
-            <label for="rule-target-value" id="label-target-value">Replacement Value</label>
-            <input type="text" id="rule-target-value" class="form-control" placeholder="e.g. Science Fiction">
-            <span id="hint-target-value" style="font-size: 0.74rem; color: var(--color-text-muted);"></span>
-          </div>
-
-          <div id="group-age-rating" style="display: none;">
-            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem;">
-              <div class="form-group">
-                <label for="rule-age-rating">Age Rating (0+)</label>
-                <input type="number" id="rule-age-rating" class="form-control" min="0" placeholder="e.g. 18">
-              </div>
-              <div class="form-group">
-                <label for="rule-content-rating">Content Rating (Grimmory)</label>
-                <select id="rule-content-rating" class="form-control">
-                  <option value="">(Unchanged)</option>
-                  <option value="EVERYONE">Everyone</option>
-                  <option value="TEEN">Teen</option>
-                  <option value="MATURE">Mature</option>
-                  <option value="ADULT">Adult</option>
-                  <option value="EXPLICIT">Explicit</option>
-                </select>
-              </div>
-            </div>
-            <div class="form-group" style="margin-bottom: 0.75rem;">
-              <label for="rule-age-mode">Rating Mode</label>
-              <select id="rule-age-mode" class="form-control">
-                <option value="max">Keep Highest (max)</option>
-                <option value="overwrite">Overwrite</option>
-              </select>
-            </div>
-            <p style="font-size: 0.74rem; color: var(--color-text-muted); margin-bottom: 0.9rem;">
-              Set Age Rating (Komga + Grimmory), Content Rating (Grimmory), or both.
-            </p>
-          </div>
-
-          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem;">
-            <div class="form-group">
-              <label for="rule-library-id">Library Scope</label>
-              <select id="rule-library-id" class="form-control">
-                <option value="">All Libraries</option>
-                {% for lib in libraries %}
-                  <option value="{{ lib.id }}">{{ lib.name }}</option>
-                {% endfor %}
-              </select>
-            </div>
-            <div class="form-group">
-              <label for="rule-stop-on-match">Stop After Match</label>
-              <select id="rule-stop-on-match" class="form-control">
-                <option value="false">Continue Evaluating</option>
-                <option value="true">Stop Further Rules</option>
-              </select>
-            </div>
-          </div>
-
-          <div class="form-group">
-            <label style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer;">
-              <input type="checkbox" id="rule-enabled" checked>
-              <span>Rule Enabled</span>
-            </label>
-          </div>
-
-          <button type="submit" id="btn-save-rule" class="btn btn-primary" style="width: 100%;">Save Rule</button>
-        </form>
+          <button type="button" id="btn-merge-rules" class="btn btn-sm btn-ghost" title="Merge duplicate and same-outcome rules">
+            Merge Rules
+            <span id="merge-rules-badge" class="chip-pill chip-pill-primary" style="display: none; margin-left: 0.3rem;"></span>
+          </button>
+          <button type="button" id="btn-rule-diagnostics" class="btn btn-sm btn-ghost" title="Scan rules for conflicts, shadowing, and 0-match rules">Health Check</button>
+          <button type="button" id="btn-rule-history" class="btn btn-sm btn-ghost" title="View automatic rule snapshots and restore previous states">History</button>
+          <select id="rule-template-select" class="form-control form-control-sm" style="width: auto;" aria-label="Insert starter rule template">
+            <option value="">Templates…</option>
+            <option value="nsfw_rating">NSFW / 18+ → Age Rating</option>
+            <option value="move_tag_genre">Move Tag → Genre</option>
+            <option value="strip_desc_line">Strip Description Line</option>
+            <option value="fill_missing_lang">Fill Missing Language</option>
+            <option value="multi_regex_alias">Multi-Term Regex Alias</option>
+          </select>
+          <button type="button" id="btn-quick-remove-author-tags" class="btn btn-sm btn-ghost" title="Pre-fill rule to strip author names from tags">Strip Author Tags</button>
+          <button type="button" id="btn-export-rules" class="btn btn-sm btn-ghost" title="Export rules as JSON">Export JSON</button>
+          <button type="button" id="btn-import-rules" class="btn btn-sm btn-ghost" title="Import rules from JSON">Import JSON</button>
+          <input type="file" id="import-rules-file" accept=".json,application/json" style="display: none;">
+          <button type="button" id="btn-new-rule" class="btn btn-sm btn-primary">+ New Rule</button>
+        </div>
       </div>
-    </div>
 
-    <!-- Dry-Run Preview Results -->
-    <div id="preview-panel" class="panel-card" style="margin-top: 1.25rem; display: none;">
-      <div class="panel-header">
-        <div class="panel-title">Dry-Run Preview</div>
-        <div id="preview-summary-text" style="font-size: 0.82rem; color: var(--color-text-muted);"></div>
+      <!-- Rules Search & Filter Toolbar -->
+      <search class="filter-bar filter-bar-inline" style="margin-bottom: 0.85rem;">
+        <div class="search-input-wrap" style="min-width: 210px;">
+          <span class="search-input-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+          </span>
+          <input type="search" id="rules-search-input" class="form-control form-control-sm search-input" placeholder="Search name, pattern, or target..." aria-label="Search metadata rules">
+        </div>
+        <select id="rules-filter-source" class="form-control form-control-sm" style="width: auto;" aria-label="Filter by source field">
+          <option value="">All Fields</option>
+          <option value="tag">Tag</option>
+          <option value="genre">Genre</option>
+          <option value="mood">Mood</option>
+          <option value="publisher">Publisher</option>
+          <option value="language">Language</option>
+          <option value="author">Author</option>
+          <option value="description">Description</option>
+        </select>
+        <select id="rules-filter-action" class="form-control form-control-sm" style="width: auto;" aria-label="Filter by action">
+          <option value="">All Actions</option>
+          <option value="alias">Alias / Rewrite</option>
+          <option value="remove">Remove</option>
+          <option value="add_to">Add To</option>
+          <option value="remove_from">Remove From</option>
+          <option value="move_to">Move To</option>
+          <option value="copy_to">Copy To</option>
+          <option value="set_age_rating">Set Rating</option>
+        </select>
+        <select id="rules-filter-library" class="form-control form-control-sm" style="width: auto;" aria-label="Filter by library scope">
+          <option value="">All Scopes</option>
+          <option value="__global__">Global Only</option>
+          {% for lib in libraries %}
+            <option value="{{ lib.id }}">{{ lib.name }}</option>
+          {% endfor %}
+        </select>
+        <select id="rules-filter-status" class="form-control form-control-sm" style="width: auto;" aria-label="Filter by status">
+          <option value="">All Status</option>
+          <option value="enabled">Enabled</option>
+          <option value="disabled">Disabled</option>
+        </select>
+        <button type="button" id="btn-rules-clear-filters" class="btn btn-sm btn-ghost">Clear</button>
+        <span id="rules-visible-count" class="chip-pill" style="margin-inline-start: auto;">0 rules</span>
+      </search>
+
+      <!-- Bulk Selection Action Bar -->
+      <div id="rules-bulk-bar" class="rules-bulk-bar" style="display: none;">
+        <strong id="rules-bulk-count" style="color: var(--color-text-strong);">0 selected</strong>
+        <button type="button" id="btn-rules-bulk-enable" class="btn btn-sm btn-secondary">Enable</button>
+        <button type="button" id="btn-rules-bulk-disable" class="btn btn-sm btn-secondary">Disable</button>
+        <button type="button" id="btn-rules-bulk-merge" class="btn btn-sm btn-secondary">Merge Selected</button>
+        <div class="rule-toolbar-group">
+          <select id="rules-bulk-library" class="form-control form-control-sm" style="width: auto;" aria-label="Library scope for selected rules">
+            <option value="">All Libraries (Global)</option>
+            {% for lib in libraries %}
+              <option value="{{ lib.id }}">{{ lib.name }}</option>
+            {% endfor %}
+          </select>
+          <button type="button" id="btn-rules-bulk-set-library" class="btn btn-sm btn-secondary">Set Library</button>
+        </div>
+        <button type="button" id="btn-rules-bulk-delete" class="btn btn-sm btn-danger-ghost">Delete Selected</button>
+        <button type="button" id="btn-rules-bulk-clear" class="btn btn-sm btn-ghost" style="margin-inline-start: auto;">Clear</button>
       </div>
-      <div id="preview-diffs-list" style="display: flex; flex-direction: column; gap: 0.75rem;"></div>
+
+      <div class="table-responsive" tabindex="0" role="region" aria-label="Ordered metadata rules">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th class="col-tight col-center">
+                <input type="checkbox" id="rules-select-all" aria-label="Select all visible rules">
+              </th>
+              <th class="col-tight">Order</th>
+              <th>Rule</th>
+              <th>Match</th>
+              <th>Action</th>
+              <th class="col-tight col-center">On</th>
+              <th class="col-tight">Controls</th>
+            </tr>
+          </thead>
+          <tbody id="rules-tbody"></tbody>
+        </table>
+      </div>
     </div>
   </div>
 
@@ -398,7 +291,7 @@
   <div id="tab-panel-taxonomy" style="display: none;">
     <div class="panel-card">
       <div class="panel-header" style="flex-wrap: wrap; gap: 0.75rem;">
-        <div style="display: flex; gap: 0.4rem; flex-wrap: wrap;" id="tax-kind-pills">
+        <div id="tax-kind-pills" class="tab-bar" style="margin-bottom: 0; border-bottom: 0;">
           <button type="button" class="tab-btn active" data-kind="tag">Tags</button>
           <button type="button" class="tab-btn" data-kind="genre">Genres</button>
           <button type="button" class="tab-btn" data-kind="mood">Moods</button>
@@ -407,25 +300,37 @@
           <button type="button" class="tab-btn" data-kind="author">Authors</button>
         </div>
 
-        <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;">
-          <select id="tax-library-filter" class="form-control" style="width: auto; min-width: 150px;">
+        <div class="filter-bar filter-bar-inline" style="margin-bottom: 0;">
+          <select id="tax-library-filter" class="form-control form-control-sm" style="width: auto; min-width: 155px;">
             <option value="">All Libraries</option>
             {% for lib in libraries %}
               <option value="{{ lib.id }}">{{ lib.name }}</option>
             {% endfor %}
           </select>
-          <select id="tax-sort" class="form-control" style="width: auto;">
+          <select id="tax-sort" class="form-control form-control-sm" style="width: auto;">
             <option value="count_desc">Most Used First</option>
             <option value="name_asc">Name (A-Z)</option>
           </select>
-          <input type="search" id="tax-search" class="form-control" style="width: 210px;" placeholder="Filter taxonomy...">
+          <input type="search" id="tax-search" class="form-control form-control-sm" style="width: 210px;" placeholder="Filter taxonomy...">
         </div>
+      </div>
+
+      <div id="tax-bulk-bar" class="rules-bulk-bar" style="display: none;">
+        <strong id="tax-bulk-count" style="color: var(--color-text-strong);">0 selected</strong>
+        <button type="button" id="btn-tax-bulk-alias" class="btn btn-sm btn-secondary">Alias Selected…</button>
+        <button type="button" id="btn-tax-bulk-remove" class="btn btn-sm btn-danger-ghost">Remove Selected</button>
+        <button type="button" id="btn-tax-bulk-move" class="btn btn-sm btn-secondary">Move Selected…</button>
+        <button type="button" id="btn-tax-bulk-rating" class="btn btn-sm btn-secondary">Set Rating…</button>
+        <button type="button" id="btn-tax-bulk-clear" class="btn btn-sm btn-ghost" style="margin-inline-start: auto;">Clear</button>
       </div>
 
       <div class="table-responsive" tabindex="0" role="region" aria-label="Taxonomy browser">
         <table class="data-table">
           <thead>
             <tr>
+              <th class="col-tight col-center">
+                <input type="checkbox" id="tax-select-all" aria-label="Select all visible taxonomy terms">
+              </th>
               <th>Name</th>
               <th id="tax-role-col" style="display: none;">Role</th>
               <th class="col-tight">Books</th>
@@ -450,7 +355,7 @@
   <div id="tab-panel-duplicates" style="display: none;">
     <div class="panel-card">
       <div class="panel-header" style="flex-wrap: wrap; gap: 0.75rem;">
-        <div style="display: flex; gap: 0.4rem; flex-wrap: wrap;" id="dup-kind-pills">
+        <div id="dup-kind-pills" class="tab-bar" style="margin-bottom: 0; border-bottom: 0;">
           <button type="button" class="tab-btn active" data-kind="tag">Tags</button>
           <button type="button" class="tab-btn" data-kind="genre">Genres</button>
           <button type="button" class="tab-btn" data-kind="mood">Moods</button>
@@ -459,8 +364,8 @@
           <button type="button" class="tab-btn" data-kind="author">Authors</button>
         </div>
 
-        <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;">
-          <select id="dup-library-filter" class="form-control" style="width: auto; min-width: 150px;">
+        <div class="filter-bar filter-bar-inline" style="margin-bottom: 0;">
+          <select id="dup-library-filter" class="form-control form-control-sm" style="width: auto; min-width: 155px;">
             <option value="">All Libraries</option>
             {% for lib in libraries %}
               <option value="{{ lib.id }}">{{ lib.name }}</option>
@@ -477,12 +382,387 @@
       <div id="dup-groups-list" style="display: flex; flex-direction: column; gap: 0.85rem;"></div>
     </div>
   </div>
+
+  <!-- Tab 4: Book Metadata Inspector -->
+  <div id="tab-panel-inspector" style="display: none;">
+    <div class="panel-card">
+      <div class="panel-header" style="flex-wrap: wrap; gap: 0.75rem;">
+        <div>
+          <div class="panel-title">Book Metadata Inspector</div>
+          <p style="font-size: 0.78rem; color: var(--color-text-muted); margin-top: 0.2rem;">
+            See upstream Grimmory metadata vs. proxy-transformed output, which rules fired in order, and linked external providers.
+          </p>
+        </div>
+      </div>
+
+      <div class="filter-bar filter-bar-inline" style="margin-bottom: 1rem;">
+        <input type="search" id="inspector-book-search" class="form-control form-control-sm" style="flex: 1; min-width: 240px;" placeholder="Search book title, series name, or numeric book ID...">
+        <button type="button" id="btn-inspector-search" class="btn btn-sm btn-primary">Search</button>
+      </div>
+
+      <div id="inspector-search-results" style="display: flex; flex-direction: column; gap: 0.4rem; margin-bottom: 1rem;"></div>
+
+      <div id="inspector-detail-card" style="display: none;">
+        <div id="inspector-book-header" style="margin-bottom: 1rem; padding-bottom: 0.75rem; border-bottom: 1px solid var(--color-border);"></div>
+
+        <div style="margin-bottom: 1.25rem;">
+          <h3 style="font-size: 0.9rem; font-weight: 700; color: var(--color-text-strong); margin-bottom: 0.5rem;">External Provider Links</h3>
+          <div id="inspector-links" style="display: flex; flex-wrap: wrap; gap: 0.45rem;"></div>
+        </div>
+
+        <div style="margin-bottom: 1.25rem;">
+          <h3 style="font-size: 0.9rem; font-weight: 700; color: var(--color-text-strong); margin-bottom: 0.5rem;">Ordered Rule Execution Trace</h3>
+          <div id="inspector-trace" style="display: flex; flex-direction: column; gap: 0.55rem;"></div>
+        </div>
+
+        <div>
+          <h3 style="font-size: 0.9rem; font-weight: 700; color: var(--color-text-strong); margin-bottom: 0.5rem;">Upstream vs. Proxy Metadata</h3>
+          <div class="table-responsive">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th style="width: 140px;">Field</th>
+                  <th>Upstream (Grimmory)</th>
+                  <th>Proxy Output</th>
+                </tr>
+              </thead>
+              <tbody id="inspector-diff-table"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Autocomplete Datalists -->
+<datalist id="meta-source-datalist"></datalist>
+<datalist id="meta-target-datalist"></datalist>
+<datalist id="meta-cond-datalist"></datalist>
+
+<!-- Rule Create / Edit Modal -->
+<div id="rule-editor-modal" class="ui-modal-backdrop" style="display: none;">
+  <div class="panel-card ui-modal-card" style="width: min(740px, 100%);">
+    <div class="ui-modal-header">
+      <div>
+        <h2 class="panel-title" id="rule-form-title" style="margin: 0;">Create Metadata Rule</h2>
+        <p style="font-size: 0.78rem; color: var(--color-text-muted); margin-top: 0.2rem;">
+          Test your draft rule against the catalog before saving.
+        </p>
+      </div>
+      <button type="button" id="btn-rule-modal-close" class="btn btn-sm btn-ghost">Close</button>
+    </div>
+
+    <div class="ui-modal-body">
+      <form id="rule-form">
+        <input type="hidden" id="rule-id" value="">
+
+        <div class="form-group">
+          <label for="rule-name">Rule Name (optional)</label>
+          <input type="text" id="rule-name" class="form-control" placeholder="e.g. Mark 18+ from NSFW tag">
+        </div>
+
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0.75rem;">
+          <div class="form-group">
+            <label for="rule-source-field">Source Field</label>
+            <select id="rule-source-field" class="form-control">
+              <option value="tag">Tag</option>
+              <option value="genre">Genre</option>
+              <option value="mood">Mood</option>
+              <option value="publisher">Publisher</option>
+              <option value="language">Language</option>
+              <option value="author">Author</option>
+              <option value="description">Description (Lines)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="rule-match-type">Match Type</label>
+            <select id="rule-match-type" class="form-control">
+              <option value="case_insensitive">Exact (ignore case)</option>
+              <option value="exact">Exact (case-sensitive)</option>
+              <option value="contains">Contains</option>
+              <option value="regex">Regex</option>
+              <option value="not_exists">Missing / Does not exist</option>
+              <option value="matches_book_authors">Matches book's authors</option>
+              <option value="matches_any_author">Matches any author</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="group-match-pattern" class="form-group">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.35rem; flex-wrap: wrap;">
+            <label for="rule-match-pattern" style="margin-bottom: 0;">Match Pattern</label>
+            <div style="display: flex; gap: 0.35rem; align-items: center;">
+              <button type="button" id="btn-copy-pattern" class="btn btn-sm btn-ghost">Copy</button>
+              <button type="button" id="btn-toggle-multi-builder" class="btn btn-sm btn-ghost">Multi-term regex builder</button>
+            </div>
+          </div>
+          <input type="text" id="rule-match-pattern" class="form-control" list="meta-source-datalist" required placeholder="e.g. nsfw or ^Sci[- ]?Fi$">
+          <div id="rule-regex-status" aria-live="polite" style="font-size: 0.75rem; margin-top: 0.3rem; display: none;"></div>
+          <span id="hint-match-pattern" style="font-size: 0.74rem; color: var(--color-text-muted); display: block; margin-top: 0.25rem;"></span>
+
+          <div id="regex-chips-editor" class="regex-chips-box" style="display: none;">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.4rem; flex-wrap: wrap;">
+              <span style="font-size: 0.76rem; color: var(--color-text-secondary); font-weight: 600;">Regex Terms (click × to remove)</span>
+              <button type="button" id="btn-split-rule" class="btn btn-sm btn-ghost" style="display: none;">Split into Separate Rules</button>
+            </div>
+            <div id="regex-chips-list" class="regex-chips-list"></div>
+            <div style="display: flex; gap: 0.4rem; margin-top: 0.5rem;">
+              <input type="text" id="regex-chip-add-input" class="form-control form-control-sm" placeholder="Add term(s), comma separated...">
+              <button type="button" id="btn-regex-chip-add" class="btn btn-sm btn-secondary">Add</button>
+            </div>
+          </div>
+
+          <div id="multi-term-builder-box" class="multi-term-box" style="display: none;">
+            <label for="multi-term-input" style="font-size: 0.78rem; color: var(--color-text-secondary); margin-bottom: 0.3rem; display: block;">
+              Enter multiple terms (comma or newline separated) to generate a regex:
+            </label>
+            <textarea id="multi-term-input" class="form-control form-control-sm" rows="3" placeholder="ecchi, hentai, nsfw&#10;adult only"></textarea>
+            <div style="display: flex; gap: 0.45rem; flex-wrap: wrap; margin-top: 0.5rem;">
+              <button type="button" id="btn-build-exact-regex" class="btn btn-sm btn-secondary">Build Exact Regex</button>
+              <button type="button" id="btn-build-contains-regex" class="btn btn-sm btn-ghost">Build Contains Regex</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="group-dynamic-author-hint" class="form-group" style="display: none; padding: 0.65rem 0.8rem; border-radius: var(--radius-sm); background: rgba(249, 115, 22, 0.08); border: 1px solid rgba(249, 115, 22, 0.25);">
+          <span id="dynamic-author-hint-text" style="font-size: 0.78rem; color: var(--color-text-secondary);"></span>
+        </div>
+
+        <div class="form-group rule-conditions-box">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.4rem;">
+            <label style="margin-bottom: 0;">Additional Conditions (AND)</label>
+            <button type="button" id="btn-add-condition" class="btn btn-sm btn-ghost">+ Add Condition</button>
+          </div>
+          <div id="rule-conditions-list" class="rule-conditions-list"></div>
+          <div id="rule-conditions-empty-hint" class="rule-conditions-hint">
+            Optional: require extra fields/tags to also match (e.g. tag 'vanilla' AND tag 'comedy' → mood 'wholesome').
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="rule-action">Action</label>
+          <select id="rule-action" class="form-control">
+            <option value="alias">Alias / Rewrite</option>
+            <option value="remove">Remove Matched Value</option>
+            <option value="add_to">If Matched → Add Value(s) to Field</option>
+            <option value="remove_from">If Matched → Remove Value(s) from Field</option>
+            <option value="move_to">Move to Another Field</option>
+            <option value="copy_to">Copy to Another Field</option>
+            <option value="set_age_rating">Set Age / Content Rating</option>
+          </select>
+        </div>
+
+        <div id="group-target-field" class="form-group" style="display: none;">
+          <label for="rule-target-field">Target Field</label>
+          <select id="rule-target-field" class="form-control">
+            <option value="genre">Genre</option>
+            <option value="tag">Tag</option>
+            <option value="mood">Mood</option>
+            <option value="publisher">Publisher</option>
+            <option value="language">Language</option>
+            <option value="author">Author</option>
+          </select>
+        </div>
+
+        <div id="group-target-value" class="form-group">
+          <label for="rule-target-value" id="label-target-value">Replacement Value</label>
+          <input type="text" id="rule-target-value" class="form-control" list="meta-target-datalist" placeholder="e.g. Science Fiction">
+          <span id="hint-target-value" style="font-size: 0.74rem; color: var(--color-text-muted);"></span>
+        </div>
+
+        <div id="group-age-rating" style="display: none;">
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.75rem;">
+            <div class="form-group">
+              <label for="rule-age-rating">Age Rating (0+)</label>
+              <input type="number" id="rule-age-rating" class="form-control" min="0" placeholder="e.g. 18">
+            </div>
+            <div class="form-group">
+              <label for="rule-content-rating">Content Rating (Grimmory)</label>
+              <select id="rule-content-rating" class="form-control">
+                <option value="">(Unchanged)</option>
+                <option value="EVERYONE">Everyone</option>
+                <option value="TEEN">Teen</option>
+                <option value="MATURE">Mature</option>
+                <option value="ADULT">Adult</option>
+                <option value="EXPLICIT">Explicit</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-group" style="margin-bottom: 0.75rem;">
+            <label for="rule-age-mode">Rating Mode</label>
+            <select id="rule-age-mode" class="form-control">
+              <option value="max">Keep Highest (max)</option>
+              <option value="overwrite">Overwrite</option>
+            </select>
+          </div>
+          <p style="font-size: 0.74rem; color: var(--color-text-muted); margin-bottom: 0.9rem;">
+            Set Age Rating (Komga + Grimmory), Content Rating (Grimmory), or both.
+          </p>
+        </div>
+
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.75rem;">
+          <div class="form-group">
+            <label for="rule-library-id">Library Scope</label>
+            <select id="rule-library-id" class="form-control">
+              <option value="">All Libraries</option>
+              {% for lib in libraries %}
+                <option value="{{ lib.id }}">{{ lib.name }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="rule-stop-on-match">Stop After Match</label>
+            <select id="rule-stop-on-match" class="form-control">
+              <option value="false">Continue Evaluating</option>
+              <option value="true">Stop Further Rules</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-group" style="margin-bottom: 0.75rem;">
+          <label class="checkbox-inline">
+            <input type="checkbox" id="rule-enabled" checked>
+            <span>Rule Enabled</span>
+          </label>
+        </div>
+
+        <div id="group-rule-auto-merge" class="form-group" style="margin-bottom: 0.75rem;">
+          <label class="checkbox-inline">
+            <input type="checkbox" id="rule-auto-merge" checked>
+            <span>Auto-merge into existing rule if duplicate or same outcome</span>
+          </label>
+        </div>
+
+        <!-- Inline Single-Rule Dry-Run Results -->
+        <div id="rule-test-results" class="rule-test-results" style="display: none;">
+          <div id="rule-test-summary" style="font-size: 0.82rem; font-weight: 600; color: var(--color-text-strong); margin-bottom: 0.5rem;"></div>
+          <div id="rule-test-diffs" style="display: flex; flex-direction: column; gap: 0.55rem;"></div>
+        </div>
+
+        <div class="ui-modal-footer">
+          <button type="button" id="btn-test-single-rule" class="btn btn-secondary btn-sm">Test This Rule</button>
+          <div style="display: flex; gap: 0.5rem; align-items: center;">
+            <button type="button" id="btn-reset-rule-form" class="btn btn-ghost btn-sm">Cancel</button>
+            <button type="submit" id="btn-save-rule" class="btn btn-primary btn-sm">Save Rule</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- Dry-Run Preview Modal -->
+<div id="preview-modal" class="ui-modal-backdrop" style="display: none;">
+  <div id="preview-panel" class="panel-card ui-modal-card ui-modal-card-lg">
+    <div class="ui-modal-header">
+      <div>
+        <h2 class="panel-title" style="margin: 0;">Dry-Run Preview</h2>
+        <div id="preview-summary-text" style="font-size: 0.82rem; color: var(--color-text-muted); margin-top: 0.25rem;"></div>
+      </div>
+      <button type="button" id="btn-preview-modal-close" class="btn btn-sm btn-ghost">Close</button>
+    </div>
+
+    <div class="filter-bar filter-bar-inline" style="margin-bottom: 0.85rem; flex-shrink: 0;">
+      <select id="preview-filter-rule" class="form-control form-control-sm" style="width: auto; max-width: 340px;" aria-label="Filter preview by rule">
+        <option value="">All Enabled Rules</option>
+        <option value="0">Normalization Only</option>
+      </select>
+      <input type="search" id="preview-filter-search" class="form-control form-control-sm" style="flex: 1; min-width: 200px;" placeholder="Filter by book title or ID..." aria-label="Filter preview books">
+      <button type="button" id="btn-preview-apply-filter" class="btn btn-sm btn-secondary">Filter</button>
+    </div>
+
+    <div class="ui-modal-body">
+      <div id="preview-diffs-list" style="display: flex; flex-direction: column; gap: 0.75rem;"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Rule Merge Preview Modal -->
+<div id="rule-merge-modal" class="ui-modal-backdrop" style="display: none;">
+  <div class="panel-card ui-modal-card ui-modal-card-lg">
+    <div class="ui-modal-header">
+      <div>
+        <h2 class="panel-title" style="margin: 0;">Merge Duplicate &amp; Same-Outcome Rules</h2>
+        <div id="merge-preview-summary" style="font-size: 0.82rem; color: var(--color-text-muted); margin-top: 0.25rem;"></div>
+      </div>
+      <button type="button" id="btn-merge-modal-close" class="btn btn-sm btn-ghost">Close</button>
+    </div>
+
+    <div class="filter-bar filter-bar-inline" style="margin-bottom: 0.85rem; flex-shrink: 0; justify-content: space-between;">
+      <label class="checkbox-inline" style="font-size: 0.82rem;">
+        <input type="checkbox" id="merge-include-same-outcome" checked>
+        <span>Combine rules with the same outcome into regex patterns</span>
+      </label>
+      <span id="merge-scope-pill" class="chip-pill">All rules</span>
+    </div>
+
+    <div class="ui-modal-body">
+      <div id="merge-preview-groups" style="display: flex; flex-direction: column; gap: 0.75rem;"></div>
+    </div>
+
+    <div class="ui-modal-footer">
+      <span style="font-size: 0.76rem; color: var(--color-text-muted);">Surviving rule IDs and order safety are preserved automatically.</span>
+      <div style="display: flex; gap: 0.5rem; align-items: center;">
+        <button type="button" id="btn-merge-modal-cancel" class="btn btn-ghost btn-sm">Cancel</button>
+        <button type="button" id="btn-merge-modal-apply" class="btn btn-primary btn-sm">Apply Merge</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Rule Health Diagnostics Modal -->
+<div id="rule-diagnostics-modal" class="ui-modal-backdrop" style="display: none;">
+  <div class="panel-card ui-modal-card ui-modal-card-lg">
+    <div class="ui-modal-header">
+      <div>
+        <h2 class="panel-title" style="margin: 0;">Rule Health &amp; Diagnostics</h2>
+        <div id="diag-summary" style="font-size: 0.82rem; color: var(--color-text-muted); margin-top: 0.25rem;"></div>
+      </div>
+      <button type="button" id="btn-diag-modal-close" class="btn btn-sm btn-ghost">Close</button>
+    </div>
+
+    <div class="filter-bar filter-bar-inline" style="margin-bottom: 0.85rem; flex-shrink: 0; justify-content: space-between;">
+      <label class="checkbox-inline" style="font-size: 0.82rem;">
+        <input type="checkbox" id="diag-include-catalog" checked>
+        <span>Scan catalog for 0-match (dead) rules</span>
+      </label>
+      <div style="display: flex; gap: 0.45rem; align-items: center;">
+        <button type="button" id="btn-diag-disable-dead" class="btn btn-sm btn-danger-ghost" style="display: none;">Disable 0-Match Rules</button>
+        <button type="button" id="btn-diag-rescan" class="btn btn-sm btn-secondary">Rescan</button>
+      </div>
+    </div>
+
+    <div class="ui-modal-body">
+      <div id="diag-issues-list" style="display: flex; flex-direction: column; gap: 0.65rem;"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Rule History / Undo Modal -->
+<div id="rule-history-modal" class="ui-modal-backdrop" style="display: none;">
+  <div class="panel-card ui-modal-card">
+    <div class="ui-modal-header">
+      <div>
+        <h2 class="panel-title" style="margin: 0;">Rule History &amp; Snapshots</h2>
+        <div style="font-size: 0.8rem; color: var(--color-text-muted); margin-top: 0.2rem;">
+          Automatic snapshots saved before deletes, bulk actions, merges, splits, auto-sorts, and imports.
+        </div>
+      </div>
+      <button type="button" id="btn-history-modal-close" class="btn btn-sm btn-ghost">Close</button>
+    </div>
+
+    <div class="ui-modal-body">
+      <div id="history-snapshots-list" style="display: flex; flex-direction: column; gap: 0.55rem;"></div>
+    </div>
+  </div>
 </div>
 {% endblock %}
 
 {% block scripts %}
 <script>
 window.INITIAL_RULES = {{ rules | tojson }};
+window.INITIAL_LIBRARIES = {{ libraries | tojson }};
 window.INITIAL_JOB_STATUS = {{ job_status | tojson }};
 window.INITIAL_META_CONFIG = {{ meta_config | tojson }};
 </script>

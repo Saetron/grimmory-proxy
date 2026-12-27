@@ -11,14 +11,30 @@ from app.routers.admin_webui import require_admin_session, templates
 from app.services.auth import AuthService
 from app.services.metadata_rules import (
     MetadataRuleService,
+    diagnose_metadata_rules,
     export_portable_rules,
+    find_auto_merge_target,
     find_taxonomy_duplicates,
+    inspect_book_rules_trace,
+    merge_metadata_rules,
     save_rules_file,
     sort_rules_by_strategy,
+    split_merged_rule,
     validate_rule_payload,
 )
 
 logger = logging.getLogger("grimmory_proxy.admin_metadata")
+
+
+async def _record_snapshot(db: Database, reason: str, force: bool = False) -> None:
+    """Best-effort snapshot creation before destructive or bulk metadata rule changes."""
+    try:
+        current = await db.get_metadata_rules(enabled_only=False)
+        if not current and not force:
+            return
+        await db.create_metadata_rule_snapshot(reason=reason, rules=current, max_keep=20)
+    except Exception as exc:
+        logger.warning(f"Failed to record metadata rule snapshot ({reason}): {exc}")
 
 
 class MetadataConfigRequest(BaseModel):
@@ -44,16 +60,38 @@ class MetadataRuleApplyRequest(BaseModel):
     writeback: bool = False
     confirm_writeback: bool = False
     sync: bool = False
+    library_id: Optional[int] = None
+    rule_id: Optional[int] = None
+
+
+class MetadataRuleDiagnosticsRequest(BaseModel):
+    include_catalog_scan: bool = True
 
 
 class MetadataRulePreviewRequest(BaseModel):
     limit: int = 50
     rules: Optional[List[Dict[str, Any]]] = None
+    include_normalization: bool = True
+    rule_id: Optional[int] = None
+    search: Optional[str] = None
+
+
+class MetadataRuleBulkRequest(BaseModel):
+    action: Literal["enable", "disable", "delete", "set_library"]
+    rule_ids: List[int]
+    library_id: Optional[int] = None
 
 
 class MetadataRuleImportRequest(BaseModel):
     rules: List[Dict[str, Any]]
     mode: Literal["append", "replace"] = "append"
+    auto_merge: bool = False
+
+
+class MetadataRuleMergeRequest(BaseModel):
+    dry_run: bool = False
+    merge_same_outcome: bool = True
+    rule_ids: Optional[List[int]] = None
 
 
 class MetadataRuleAutoSortRequest(BaseModel):
@@ -277,13 +315,56 @@ def get_admin_metadata_router(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        auto_merge = bool(body.get("auto_merge", False))
+        if auto_merge:
+            existing_rules = await db.get_metadata_rules(enabled_only=False)
+            match = find_auto_merge_target(existing_rules, cleaned)
+            if match is not None:
+                target_id = int(match["target_rule_id"])
+                if match["kind"] == "duplicate":
+                    existing_target = await db.get_metadata_rule(target_id)
+                    if existing_target is not None:
+                        return {
+                            "rule": existing_target,
+                            "merged": True,
+                            "merge_kind": "duplicate",
+                            "merged_into_rule_id": target_id,
+                            "reason": match["reason"],
+                        }
+                else:
+                    mr = match["merged_rule"]
+                    updated = await db.update_metadata_rule(
+                        target_id,
+                        {
+                            "name": mr["name"],
+                            "match_type": mr["match_type"],
+                            "match_pattern": mr["match_pattern"],
+                        },
+                    )
+                    if updated is not None:
+                        try:
+                            await save_rules_file(db)
+                        except Exception as exc:
+                            logger.warning(f"Failed to auto-save metadata_rules.json after auto-merge create: {exc}")
+                        logger.info(
+                            f"Admin '{user.username}' auto-merged new metadata rule into #{target_id} "
+                            f"({updated['match_pattern']})"
+                        )
+                        return {
+                            "rule": updated,
+                            "merged": True,
+                            "merge_kind": "same_outcome",
+                            "merged_into_rule_id": target_id,
+                            "reason": match["reason"],
+                        }
+
         rule = await db.create_metadata_rule(cleaned)
         try:
             await save_rules_file(db)
         except Exception as exc:
             logger.warning(f"Failed to auto-save metadata_rules.json after create: {exc}")
         logger.info(f"Admin '{user.username}' created metadata rule #{rule['id']} ({rule['action']})")
-        return {"rule": rule}
+        return {"rule": rule, "merged": False}
 
     @router.get("/admin/api/metadata/rules/export")
     async def export_metadata_rules(request: Request) -> Dict[str, Any]:
@@ -310,19 +391,63 @@ def get_admin_metadata_router(
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=f"Rule {idx + 1}: {exc}") from exc
 
+        await _record_snapshot(db, f"Before importing {len(validated_rules)} rules ({payload.mode})", force=True)
         all_rules = await db.replace_or_append_metadata_rules(validated_rules, mode=payload.mode)
+        merged_groups_count = 0
+        removed_count = 0
+        if payload.auto_merge:
+            merge_res = merge_metadata_rules(all_rules, merge_same_outcome=True)
+            if merge_res["merged_groups"]:
+                all_rules = await db.apply_merged_metadata_rules(merge_res["merged_groups"])
+                merged_groups_count = len(merge_res["merged_groups"])
+                removed_count = int(merge_res["removed_count"])
         try:
             await save_rules_file(db)
         except Exception as exc:
             logger.warning(f"Failed to auto-save metadata_rules.json after import: {exc}")
         logger.info(
-            f"Admin '{user.username}' imported {len(validated_rules)} metadata rule(s) (mode={payload.mode})"
+            f"Admin '{user.username}' imported {len(validated_rules)} metadata rule(s) "
+            f"(mode={payload.mode}, auto_merge={payload.auto_merge}, merged_removed={removed_count})"
         )
         return {
             "imported_count": len(validated_rules),
             "mode": payload.mode,
+            "merged_groups_count": merged_groups_count,
+            "removed_count": removed_count,
             "rules": all_rules,
         }
+
+    @router.post("/admin/api/metadata/rules/merge")
+    async def merge_metadata_rules_endpoint(
+        request: Request,
+        payload: Optional[MetadataRuleMergeRequest] = None,
+    ) -> Dict[str, Any]:
+        user = await require_admin_session(request)
+        req = payload or MetadataRuleMergeRequest()
+        rules = await db.get_metadata_rules(enabled_only=False)
+        target_ids = {int(rid) for rid in req.rule_ids} if req.rule_ids else None
+        result = merge_metadata_rules(
+            rules,
+            merge_same_outcome=bool(req.merge_same_outcome),
+            target_rule_ids=target_ids,
+        )
+        if req.dry_run:
+            return {**result, "dry_run": True}
+
+        updated_rules = rules
+        if result["merged_groups"]:
+            await _record_snapshot(db, "Before merging rules")
+            updated_rules = await db.apply_merged_metadata_rules(result["merged_groups"])
+            try:
+                await save_rules_file(db)
+            except Exception as exc:
+                logger.warning(f"Failed to auto-save metadata_rules.json after merge: {exc}")
+            logger.info(
+                f"Admin '{user.username}' merged metadata rules "
+                f"(groups={len(result['merged_groups'])}, removed={result['removed_count']}, "
+                f"duplicates={result['duplicates_removed']}, same_outcome={result['same_outcome_merged']})"
+            )
+        return {**result, "dry_run": False, "rules": updated_rules}
 
     @router.post("/admin/api/metadata/rules/auto-sort")
     async def auto_sort_metadata_rules(
@@ -331,6 +456,7 @@ def get_admin_metadata_router(
     ) -> Dict[str, Any]:
         user = await require_admin_session(request)
         rules = await db.get_metadata_rules(enabled_only=False)
+        await _record_snapshot(db, f"Before auto-sort ({payload.strategy})")
         sorted_rules = sort_rules_by_strategy(rules, strategy=payload.strategy)
         updated_rules = await db.reorder_metadata_rules([int(r["id"]) for r in sorted_rules])
         try:
@@ -341,6 +467,132 @@ def get_admin_metadata_router(
         return {
             "strategy": payload.strategy,
             "rules": updated_rules,
+        }
+
+    @router.get("/admin/api/metadata/rules/history")
+    async def list_metadata_rule_history(request: Request) -> Dict[str, Any]:
+        await require_admin_session(request)
+        return {"snapshots": await db.list_metadata_rule_snapshots(limit=20)}
+
+    @router.post("/admin/api/metadata/rules/history/{snapshot_id}/restore")
+    async def restore_metadata_rule_history(snapshot_id: int, request: Request) -> Dict[str, Any]:
+        user = await require_admin_session(request)
+        snap = await db.get_metadata_rule_snapshot(snapshot_id)
+        if not snap:
+            raise HTTPException(status_code=404, detail=f"Snapshot {snapshot_id} not found")
+        validated: List[Dict[str, Any]] = []
+        for idx, raw_rule in enumerate(snap.get("rules") or []):
+            if not isinstance(raw_rule, dict):
+                continue
+            try:
+                validated.append(validate_rule_payload(raw_rule, partial=False))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"Snapshot rule {idx + 1}: {exc}") from exc
+        await _record_snapshot(db, f"Before restoring snapshot #{snapshot_id}", force=True)
+        restored = await db.replace_or_append_metadata_rules(validated, mode="replace")
+        try:
+            await save_rules_file(db)
+        except Exception as exc:
+            logger.warning(f"Failed to auto-save metadata_rules.json after snapshot restore: {exc}")
+        logger.info(f"Admin '{user.username}' restored metadata rules snapshot #{snapshot_id} ({len(restored)} rules)")
+        return {
+            "success": True,
+            "snapshot_id": snapshot_id,
+            "restored_count": len(restored),
+            "rules": restored,
+        }
+
+    @router.post("/admin/api/metadata/rules/diagnostics")
+    async def diagnostics_metadata_rules(
+        request: Request,
+        payload: Optional[MetadataRuleDiagnosticsRequest] = None,
+    ) -> Dict[str, Any]:
+        await require_admin_session(request)
+        req = payload or MetadataRuleDiagnosticsRequest()
+        rules = await db.get_metadata_rules(enabled_only=False)
+        match_counts = await metadata_rule_service.count_rule_matches() if req.include_catalog_scan else None
+        return diagnose_metadata_rules(rules, match_counts_by_rule=match_counts)
+
+    @router.post("/admin/api/metadata/rules/{rule_id}/split")
+    async def split_metadata_rule_endpoint(rule_id: int, request: Request) -> Dict[str, Any]:
+        user = await require_admin_session(request)
+        existing = await db.get_metadata_rule(rule_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail=f"Rule {rule_id} not found")
+        split_rules = split_merged_rule(existing)
+        if not split_rules:
+            raise HTTPException(
+                status_code=400,
+                detail="Rule is not a splittable multi-branch regex rule.",
+            )
+        await _record_snapshot(db, f"Before splitting rule #{rule_id}")
+        updated_rules = await db.replace_metadata_rule_with_many(rule_id, split_rules)
+        if updated_rules is None:
+            raise HTTPException(status_code=404, detail=f"Rule {rule_id} not found")
+        try:
+            await save_rules_file(db)
+        except Exception as exc:
+            logger.warning(f"Failed to auto-save metadata_rules.json after split: {exc}")
+        logger.info(f"Admin '{user.username}' split rule #{rule_id} into {len(split_rules)} rules")
+        return {
+            "success": True,
+            "split_count": len(split_rules),
+            "rules": updated_rules,
+        }
+
+    @router.get("/admin/api/metadata/inspect/{book_id}")
+    async def inspect_book_metadata(book_id: int, request: Request) -> Dict[str, Any]:
+        await require_admin_session(request)
+        from app.services.mapper import parse_raw_json
+        from app.services.metadata_rules import extract_authors_data, _normalize_author_variants, rules_need_catalog_authors, compile_rules
+
+        book = await db.get_book_for_inspection(book_id)
+        if not book:
+            raise HTTPException(status_code=404, detail=f"Book {book_id} not found")
+        rules = await db.get_metadata_rules(enabled_only=True)
+        compiled = compile_rules(rules)
+        catalog_authors_by_lib = None
+        if rules_need_catalog_authors(compiled):
+            catalog_authors_by_lib = {None: set()}
+            async for row in db.iter_active_books_for_rules(batch_size=500):
+                row_lib = int(row.get("library_id") or 1)
+                up_d = parse_raw_json(row.get("upstream_raw_json") or row.get("raw_json") or "{}")
+                lib_s = catalog_authors_by_lib.setdefault(row_lib, set())
+                for auth in extract_authors_data(up_d):
+                    v = _normalize_author_variants(auth["name"])
+                    lib_s.update(v)
+                    catalog_authors_by_lib[None].update(v)
+
+        up_dict = parse_raw_json(book.get("upstream_raw_json") or book.get("raw_json") or "{}")
+        cur_dict = parse_raw_json(book.get("raw_json") or "{}")
+        lib_id = int(book.get("library_id") or 1)
+        trace = inspect_book_rules_trace(
+            up_dict,
+            lib_id,
+            rules,
+            catalog_authors_by_lib=catalog_authors_by_lib,
+        )
+        book_links = await db.get_target_provider_links("book", str(book_id))
+        series_links = await db.get_target_provider_links("series", str(book.get("series_id") or ""))
+        return {
+            "book": {
+                "id": book["id"],
+                "name": book.get("name") or f"Book {book['id']}",
+                "series_id": book.get("series_id"),
+                "series_name": book.get("series_name") or "",
+                "library_id": lib_id,
+                "library_name": book.get("library_name") or f"Library #{lib_id}",
+                "number": book.get("number"),
+                "book_type": book.get("book_type") or "",
+                "page_count": book.get("page_count") or 0,
+            },
+            "upstream": up_dict,
+            "current": cur_dict,
+            "trace": trace,
+            "provider_links": {
+                "book": book_links,
+                "series": series_links,
+            },
         }
 
     @router.put("/admin/api/metadata/rules/{rule_id}")
@@ -374,6 +626,10 @@ def get_admin_metadata_router(
     @router.delete("/admin/api/metadata/rules/{rule_id}")
     async def delete_metadata_rule(rule_id: int, request: Request) -> Dict[str, Any]:
         user = await require_admin_session(request)
+        existing = await db.get_metadata_rule(rule_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail=f"Rule {rule_id} not found")
+        await _record_snapshot(db, f"Before deleting rule #{rule_id}")
         deleted = await db.delete_metadata_rule(rule_id)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Rule {rule_id} not found")
@@ -398,6 +654,33 @@ def get_admin_metadata_router(
         logger.info(f"Admin '{user.username}' reordered metadata rules: {payload.rule_ids}")
         return {"rules": rules}
 
+    @router.post("/admin/api/metadata/rules/bulk")
+    async def bulk_metadata_rules(
+        request: Request,
+        payload: MetadataRuleBulkRequest,
+    ) -> Dict[str, Any]:
+        user = await require_admin_session(request)
+        await _record_snapshot(db, f"Before bulk {payload.action} ({len(payload.rule_ids)} rules)")
+        affected, updated_rules = await db.bulk_update_metadata_rules(
+            payload.rule_ids,
+            payload.action,
+            library_id=payload.library_id,
+        )
+        try:
+            await save_rules_file(db)
+        except Exception as exc:
+            logger.warning(f"Failed to auto-save metadata_rules.json after bulk {payload.action}: {exc}")
+        logger.info(
+            f"Admin '{user.username}' ran bulk metadata rule action '{payload.action}' "
+            f"on {len(payload.rule_ids)} ID(s) (affected={affected})"
+        )
+        return {
+            "success": True,
+            "action": payload.action,
+            "affected": affected,
+            "rules": updated_rules,
+        }
+
     @router.post("/admin/api/metadata/rules/preview")
     async def preview_metadata_rules(
         request: Request,
@@ -420,6 +703,9 @@ def get_admin_metadata_router(
         return await metadata_rule_service.preview_rules(
             rules_override=rules_override,
             limit_samples=limit,
+            include_normalization=bool(payload.include_normalization) if payload else True,
+            rule_id_filter=payload.rule_id if payload else None,
+            search=payload.search if payload else None,
         )
 
     @router.post("/admin/api/metadata/rules/apply")
@@ -431,6 +717,13 @@ def get_admin_metadata_router(
         writeback = bool(payload.writeback) if payload else False
         confirm_writeback = bool(payload.confirm_writeback) if payload else False
         run_sync = bool(payload.sync) if payload else False
+        library_id = payload.library_id if payload else None
+        rule_id = payload.rule_id if payload else None
+
+        if rule_id is not None:
+            existing_rule = await db.get_metadata_rule(int(rule_id))
+            if not existing_rule:
+                raise HTTPException(status_code=404, detail=f"Rule {rule_id} not found")
 
         if writeback and not settings.metadata_rules_writeback_enabled and not confirm_writeback:
             raise HTTPException(
@@ -445,8 +738,18 @@ def get_admin_metadata_router(
                 token = None
 
         if run_sync:
-            return await metadata_rule_service.apply_all_rules(writeback=writeback, token=token)
-        return metadata_rule_service.start_apply_job(writeback=writeback, token=token)
+            return await metadata_rule_service.apply_all_rules(
+                writeback=writeback,
+                token=token,
+                library_id=library_id,
+                rule_id=rule_id,
+            )
+        return metadata_rule_service.start_apply_job(
+            writeback=writeback,
+            token=token,
+            library_id=library_id,
+            rule_id=rule_id,
+        )
 
     @router.get("/admin/api/metadata/status")
     async def get_metadata_job_status(request: Request) -> Dict[str, Any]:

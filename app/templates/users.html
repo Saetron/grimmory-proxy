@@ -3,11 +3,11 @@
 {% block title %}Connected Users & Readers - Grimmory Proxy Admin{% endblock %}
 
 {% block content %}
-<div style="max-width: 1200px; margin: 0 auto;">
-  <div style="margin-bottom: 1.5rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem;">
-    <div>
-      <h1 style="font-size: 1.5rem; font-weight: 800; color: var(--color-text-strong); display: flex; align-items: center; gap: 0.6rem;">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+<div class="page-shell">
+  <div class="page-header">
+    <div class="page-header-main">
+      <h1 class="page-title">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
           <circle cx="9" cy="7" r="4"></circle>
           <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
@@ -18,13 +18,13 @@
           {{ users|length if users else 0 }} User{% if not users or users|length != 1 %}s{% endif %}
         </span>
       </h1>
-      <p style="color: var(--color-text-muted); font-size: 0.875rem; margin-top: 0.25rem;">
+      <p class="page-subtitle">
         Authenticated readers (Komic, Panels, Mihon, Tachiyomi, Kuro Reader, KOReader) currently connecting through the bridge.
       </p>
     </div>
-    <div style="display: flex; gap: 0.5rem; align-items: center;">
-      <button onclick="refreshUsers()" class="btn btn-ghost" style="padding: 0.4rem 0.85rem; font-size: 0.85rem;" title="Refresh connected users">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <div class="page-actions">
+      <button type="button" onclick="refreshUsers()" class="btn btn-secondary btn-sm" title="Refresh connected users">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/>
         </svg>
         <span>Refresh Users</span>
@@ -32,9 +32,9 @@
     </div>
   </div>
 
-  <div class="panel-card" style="margin-bottom: 2rem;">
-    <div class="table-container" style="overflow-x: auto;">
-      <table style="width: 100%; border-collapse: collapse; min-width: 680px;" id="users-table">
+  <div class="panel-card">
+    <div class="table-responsive">
+      <table class="data-table" style="min-width: 680px;" id="users-table">
         <thead>
           <tr>
             <th style="text-align: left; padding: 0.75rem;">User</th>

@@ -227,14 +227,173 @@ async def test_favicon_and_responsive_header():
         assert resp_admin.status_code == 200
         assert "/static/favicon.svg" in resp_admin.text
         assert 'aria-current="page"' in resp_admin.text
-        assert 'id="header-nav-menu"' in resp_admin.text
-        assert 'class="header-actions"' in resp_admin.text
+        assert 'id="app-sidebar"' in resp_admin.text
+        assert 'id="sidebar-nav-menu"' in resp_admin.text
+        assert 'id="sidebar-collapse-btn"' in resp_admin.text
+        assert 'id="sidebar-mobile-open"' in resp_admin.text
+        assert 'class="sidebar-footer"' in resp_admin.text
 
     async with AsyncClient(transport=transport, base_url="http://test") as anon_client:
         resp_login = await anon_client.get("/admin/login")
         assert resp_login.status_code == 200
         assert "/static/favicon.svg" in resp_login.text
-        assert 'id="header-nav-menu"' not in resp_login.text
-        assert 'class="header-actions"' not in resp_login.text
+        assert 'id="app-sidebar"' not in resp_login.text
+        assert 'id="sidebar-nav-menu"' not in resp_login.text
+        assert 'class="sidebar-footer"' not in resp_login.text
+
+
+@pytest.mark.asyncio
+async def test_unified_gui_structure_and_deduplication():
+    """Verify unified dark color-scheme meta, tabbed pages, and removed duplicate controls."""
+    await db.connect()
+    user = UserSession(
+        user_id=903,
+        username="gui_unified_admin",
+        token="tok_gui_unified",
+        is_admin=True,
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+    AuthService.cache_session(user)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test", cookies={"admin_session": "tok_gui_unified"}) as client:
+        resp_admin = await client.get("/admin")
+        assert resp_admin.status_code == 200
+        assert '<meta name="color-scheme" content="dark">' in resp_admin.text
+        assert 'class="page-header"' in resp_admin.text
+        assert 'class="filter-bar filter-bar-inline"' in resp_admin.text
+        assert "Open Mapping" not in resp_admin.text
+
+        resp_stats = await client.get("/stats")
+        assert resp_stats.status_code == 200
+        assert 'id="stats-section-tabs"' in resp_stats.text
+        assert 'id="stats-panel-catalog"' in resp_stats.text
+        assert 'id="stats-panel-reading"' in resp_stats.text
+        assert 'id="stats-panel-system"' in resp_stats.text
+        assert "Reader Image Cache:" not in resp_stats.text
+
+        resp_pages = await client.get("/pages")
+        assert resp_pages.status_code == 200
+        assert "btn-calc-retry-failed" not in resp_pages.text
+        assert "btn-retry-failed-top" in resp_pages.text
+
+        resp_settings = await client.get("/settings")
+        assert resp_settings.status_code == 200
+        assert 'id="settings-section-tabs"' in resp_settings.text
+        assert 'data-settings-panel="general"' in resp_settings.text
+        assert 'data-settings-panel="metadata"' in resp_settings.text
+        assert 'data-settings-panel="mapping"' in resp_settings.text
+        assert 'class="sticky-save-bar"' in resp_settings.text
+        assert 'id="metadata-rules-settings"' in resp_settings.text
+        assert 'id="mapping-providers-settings"' in resp_settings.text
+
+        resp_mapping = await client.get("/mapping")
+        assert resp_mapping.status_code == 200
+        assert 'class="policy-strip"' in resp_mapping.text
+        assert "btn-save-mapping-prefs" not in resp_mapping.text
+        assert "btn-mb-save-interval" not in resp_mapping.text
+        assert "btn-bw-save-interval" not in resp_mapping.text
+        assert "btn-ms-modal-cancel" not in resp_mapping.text
+
+        resp_meta = await client.get("/metadata")
+        assert resp_meta.status_code == 200
+        assert "btn-save-normalization" not in resp_meta.text
+        assert "meta-merge-case-dups" not in resp_meta.text
+        assert "btn-clear-isbn10-grimmory" in resp_meta.text
+
+
+@pytest.mark.asyncio
+async def test_url_state_persistence_hooks_and_routes():
+    """Verify shared UrlState helper and query-parameter deep links across Admin WebUI pages."""
+    await db.connect()
+    user = UserSession(
+        user_id=904,
+        username="url_state_admin",
+        token="tok_url_state",
+        is_admin=True,
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+    AuthService.cache_session(user)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test", cookies={"admin_session": "tok_url_state"}) as client:
+        for url, expected in [
+            ("/admin?q=Berserk&sort=name_asc&page=2", "syncDashboardUrl"),
+            ("/stats?tab=system&tax=tags", "hydrateStatsFromUrl"),
+            ("/logs?tab=proxy", "VALID_LOG_TABS"),
+            ("/settings?tab=mapping", "hydrateSettingsFromUrl"),
+            ("/metadata?tab=taxonomy&kind=genre&q=sci", "window.UrlState"),
+            ("/mapping?mode=manual&type=book&q=test", "window.UrlState"),
+        ]:
+            resp = await client.get(url)
+            assert resp.status_code == 200, url
+            assert "window.UrlState" in resp.text, url
+            assert expected in resp.text, url
+
+    from pathlib import Path
+    meta_js = Path("app/static/metadata.js").read_text(encoding="utf-8")
+    map_js = Path("app/static/mapping.js").read_text(encoding="utf-8")
+    assert "syncMetadataUrl" in meta_js and "hydrateMetadataFromUrl" in meta_js
+    assert "syncMappingUrl" in map_js and "hydrateMappingFromUrl" in map_js
+    assert "onclick=" not in meta_js.lower()
+    assert "onclick=" not in map_js.lower()
+
+
+@pytest.mark.asyncio
+async def test_global_qol_activity_command_palette_toasts_and_mapping_triage():
+    """Verify /admin/api/activity, command palette, activity pill, toasts, copy buttons, and mapping triage UI."""
+    await db.connect()
+    user = UserSession(
+        user_id=905,
+        username="qol_tester_admin",
+        token="tok_qol_tester",
+        is_admin=True,
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+    AuthService.cache_session(user)
+    headers = {"Authorization": "Bearer tok_qol_tester"}
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as anon_client:
+        unauth = await anon_client.get("/admin/api/activity")
+        assert unauth.status_code == 401
+        login = await anon_client.get("/admin/login")
+        assert login.status_code == 200
+        assert 'id="cmd-palette-modal"' not in login.text
+        assert 'id="sidebar-activity-pill"' not in login.text
+
+    async with AsyncClient(transport=transport, base_url="http://test", cookies={"admin_session": "tok_qol_tester"}) as client:
+        act = await client.get("/admin/api/activity", headers=headers)
+        assert act.status_code == 200
+        act_data = act.json()
+        assert "any_running" in act_data
+        assert "active_jobs" in act_data
+        assert set(act_data["jobs"].keys()) == {
+            "catalog_sync",
+            "read_sync",
+            "page_calc",
+            "metadata_rules",
+            "mapping_worker",
+            "mapping_apply",
+        }
+
+        dash = await client.get("/admin")
+        assert dash.status_code == 200
+        for marker in ("btn-cmd-palette", "cmd-palette-modal", "sidebar-activity-pill", "toast-container"):
+            assert marker in dash.text, marker
+
+        logs_page = await client.get("/logs")
+        assert logs_page.status_code == 200
+        assert 'id="btn-copy-logs"' in logs_page.text
+
+        settings_page = await client.get("/settings")
+        assert settings_page.status_code == 200
+        assert 'id="btn-copy-raw-json"' in settings_page.text
+
+        mapping_page = await client.get("/mapping")
+        assert mapping_page.status_code == 200
+        assert 'id="mapping-shortcuts-hint"' in mapping_page.text
+        assert 'id="insp-diff-changed-only"' in mapping_page.text
+        assert "onclick=" not in mapping_page.text.lower()
 
 

@@ -87,6 +87,970 @@ def sort_rules_by_strategy(rules: List[Dict[str, Any]], strategy: str = "cleanup
     return [pair[1] for pair in indexed]
 
 
+_REGEX_META_RE = re.compile(r"([.*+?^${}()|\[\]\\])")
+_REGEX_UNESCAPE_RE = re.compile(r"\\([.*+?^${}()|\[\]\\])")
+_NO_SUB_TARGET_ACTIONS = frozenset({"remove", "add_to", "remove_from", "set_age_rating"})
+_DESC_NON_SUB_ACTIONS = frozenset({"remove", "add_to", "remove_from", "set_age_rating"})
+_DESC_LINE_ACTIONS = frozenset({"remove", "alias", "add_to", "remove_from", "set_age_rating"})
+
+
+def _escape_regex_literal(text: str) -> str:
+    """Escapes regex metacharacters while keeping spaces and regular text readable."""
+    return _REGEX_META_RE.sub(r"\\\1", str(text))
+
+
+def _unescape_regex_literal(branch: str) -> str:
+    """Converts an escaped literal regex branch back into readable text."""
+    return _REGEX_UNESCAPE_RE.sub(r"\1", str(branch))
+
+
+def _has_unescaped_suffix_dollar(pattern: str) -> bool:
+    if not pattern.endswith("$"):
+        return False
+    backslashes = 0
+    idx = len(pattern) - 2
+    while idx >= 0 and pattern[idx] == "\\":
+        backslashes += 1
+        idx -= 1
+    return (backslashes % 2) == 0
+
+
+def _has_unsafe_regex_constructs(pattern: str) -> bool:
+    """Returns True if pattern contains backreferences or inline flag modifiers."""
+    i = 0
+    n = len(pattern)
+    in_class = False
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 < n and not in_class:
+                nxt = pattern[i + 1]
+                if ("1" <= nxt <= "9") or (nxt == "g" and i + 2 < n and pattern[i + 2] == "<"):
+                    return True
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            i += 1
+            continue
+        if ch == "(" and i + 1 < n and pattern[i + 1] == "?":
+            j = i + 2
+            while j < n and pattern[j] in "aiLmsux-":
+                j += 1
+            if j > i + 2 and j < n and pattern[j] in "):":
+                return True
+        i += 1
+    return False
+
+
+def _split_top_level_alternation(inner: str) -> List[str]:
+    """Splits a regex string on top-level unescaped `|` outside character classes."""
+    parts: List[str] = []
+    buf: List[str] = []
+    depth = 0
+    in_class = False
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "\\":
+            if i + 1 < n:
+                buf.append(inner[i:i + 2])
+                i += 2
+            else:
+                buf.append(ch)
+                i += 1
+            continue
+        if in_class:
+            buf.append(ch)
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            buf.append(ch)
+        elif ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            if depth > 0:
+                depth -= 1
+            buf.append(ch)
+        elif ch == "|" and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    return parts
+
+
+def _unwrap_outer_non_capturing_group(inner: str) -> Optional[str]:
+    """Returns inner content if the entire string is wrapped in a single `(?:...)` group."""
+    if not inner.startswith("(?:") or not inner.endswith(")"):
+        return None
+    depth = 0
+    in_class = False
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return inner[3:-1] if i == n - 1 else None
+        i += 1
+    return None
+
+
+def _extract_anchored_branches(rule: Dict[str, Any]) -> Optional[Tuple[str, List[Tuple[str, bool]]]]:
+    """
+    Extracts `(merge_family, [(branch_regex, is_literal), ...])` for rules that can
+    be safely combined into a single regex rule without changing semantics.
+    """
+    source_field = str(rule.get("source_field") or "").strip().lower()
+    match_type = str(rule.get("match_type") or "case_insensitive").strip().lower()
+    pattern = str(rule.get("match_pattern") or "").strip()
+    action = str(rule.get("action") or "").strip().lower()
+    target_value = str(rule.get("target_value") or "").strip()
+
+    if not pattern or match_type in ("exact", "not_exists", *DYNAMIC_AUTHOR_MATCH_TYPES):
+        return None
+
+    # Guard against re.sub backreferences when converting/merging substituting rules.
+    if action in ("alias", "copy_to", "move_to") and "\\" in target_value:
+        return None
+
+    if source_field != "description":
+        if match_type == "case_insensitive":
+            return ("ci_exact", [(_escape_regex_literal(pattern), True)])
+        if match_type == "contains":
+            is_sub = action in ("alias", "copy_to", "move_to") and bool(target_value)
+            family = "contains_full" if (action == "alias" or is_sub) else "contains_sub"
+            if action in _NO_SUB_TARGET_ACTIONS:
+                family = "contains_sub"
+            return (family, [(_escape_regex_literal(pattern), True)])
+        if match_type == "regex":
+            if _has_unsafe_regex_constructs(pattern):
+                return None
+            if pattern.startswith("^") and _has_unescaped_suffix_dollar(pattern):
+                inner = pattern[1:-1]
+                if not inner:
+                    return None
+                if inner.startswith(".*") and inner.endswith(".*") and len(inner) > 4:
+                    mid = inner[2:-2]
+                    unwrapped_full = _unwrap_outer_non_capturing_group(mid)
+                    if unwrapped_full is not None:
+                        parts = [p for p in _split_top_level_alternation(unwrapped_full) if p]
+                        if parts and (action == "alias" or (action in ("copy_to", "move_to") and bool(target_value))):
+                            return ("contains_full", [(p, False) for p in parts])
+                unwrapped = _unwrap_outer_non_capturing_group(inner)
+                if unwrapped is not None:
+                    parts = [p for p in _split_top_level_alternation(unwrapped) if p]
+                    if parts:
+                        return ("ci_exact", [(p, False) for p in parts])
+                elif len(_split_top_level_alternation(inner)) == 1:
+                    return ("ci_exact", [(inner, False)])
+                return None
+            if (
+                not pattern.startswith("^")
+                and not _has_unescaped_suffix_dollar(pattern)
+                and (action in _NO_SUB_TARGET_ACTIONS or (action in ("copy_to", "move_to") and not target_value))
+            ):
+                unwrapped = _unwrap_outer_non_capturing_group(pattern)
+                if unwrapped is not None:
+                    parts = [p for p in _split_top_level_alternation(unwrapped) if p]
+                    if parts:
+                        return ("contains_sub", [(p, False) for p in parts])
+        return None
+
+    # source_field == "description"
+    if match_type == "case_insensitive" and action in _DESC_LINE_ACTIONS:
+        return ("desc_ci_line", [(_escape_regex_literal(pattern), True)])
+    if match_type == "contains" and action in _DESC_NON_SUB_ACTIONS:
+        return ("desc_contains", [(_escape_regex_literal(pattern), True)])
+    if match_type == "regex" and not _has_unsafe_regex_constructs(pattern):
+        if action in _DESC_LINE_ACTIONS and pattern.startswith(r"^\s*") and pattern.endswith(r"\s*$"):
+            mid = pattern[4:-4]
+            unwrapped = _unwrap_outer_non_capturing_group(mid)
+            if unwrapped is not None:
+                parts = [p for p in _split_top_level_alternation(unwrapped) if p]
+                if parts:
+                    return ("desc_ci_line", [(p, False) for p in parts])
+            elif mid and len(_split_top_level_alternation(mid)) == 1:
+                return ("desc_ci_line", [(mid, False)])
+        if action in _DESC_NON_SUB_ACTIONS and not pattern.startswith("^") and not _has_unescaped_suffix_dollar(pattern):
+            unwrapped = _unwrap_outer_non_capturing_group(pattern)
+            if unwrapped is not None:
+                parts = [p for p in _split_top_level_alternation(unwrapped) if p]
+                if parts:
+                    return ("desc_contains", [(p, False) for p in parts])
+    return None
+
+
+def _normalize_match_pattern_key(match_type: str, pattern: str) -> str:
+    mt = str(match_type or "case_insensitive").strip().lower()
+    mp = str(pattern or "").strip()
+    if mt in DYNAMIC_AUTHOR_MATCH_TYPES:
+        return "*"
+    if mt == "not_exists":
+        return "*" if mp in ("", "*") else mp.lower()
+    if mt in ("case_insensitive", "contains"):
+        return mp.lower()
+    return mp
+
+
+def _canonical_conditions_key(conditions: Any) -> Tuple[Tuple[str, str, str], ...]:
+    if not isinstance(conditions, list) or not conditions:
+        return ()
+    items = set()
+    for cond in conditions:
+        if not isinstance(cond, dict):
+            continue
+        c_sf = str(cond.get("source_field") or "").strip().lower()
+        c_mt = str(cond.get("match_type") or "case_insensitive").strip().lower()
+        c_mp = _normalize_match_pattern_key(c_mt, str(cond.get("match_pattern") or ""))
+        items.add((c_sf, c_mt, c_mp))
+    return tuple(sorted(items))
+
+
+def _canonical_outcome_key(rule: Dict[str, Any]) -> Tuple[Any, ...]:
+    enabled = bool(rule.get("enabled", True))
+    source_field = str(rule.get("source_field") or "").strip().lower()
+    action = str(rule.get("action") or "").strip().lower()
+    target_field_raw = rule.get("target_field")
+    target_field = str(target_field_raw).strip().lower() if target_field_raw else None
+    target_value_raw = rule.get("target_value")
+    target_value = str(target_value_raw).strip() if target_value_raw is not None else ""
+
+    eff_target_field: Optional[str] = None
+    eff_target_value_key: Any = None
+    eff_age_rating: Optional[int] = None
+    eff_content_rating: Optional[str] = None
+    eff_age_mode = "max"
+
+    if action == "alias":
+        eff_target_value_key = target_value or None
+    elif action in ("copy_to", "move_to"):
+        eff_target_field = target_field
+        eff_target_value_key = target_value or None
+    elif action == "add_to":
+        eff_target_field = target_field
+        vals = _split_target_values(target_value)
+        if eff_target_field in ("publisher", "language"):
+            eff_target_value_key = (vals[0],) if vals else ()
+        else:
+            eff_target_value_key = tuple(sorted(vals))
+    elif action == "remove_from":
+        eff_target_field = target_field
+        vals = _split_target_values(target_value)
+        eff_target_value_key = tuple(sorted(v.lower() for v in vals))
+    elif action == "set_age_rating":
+        ar_raw = rule.get("age_rating")
+        if ar_raw is not None and ar_raw != "" and not isinstance(ar_raw, bool):
+            try:
+                eff_age_rating = int(ar_raw)
+            except (TypeError, ValueError):
+                eff_age_rating = None
+        cr_raw = rule.get("content_rating")
+        eff_content_rating = str(cr_raw).strip().upper() if isinstance(cr_raw, str) and cr_raw.strip() else None
+        eff_age_mode = str(rule.get("age_rating_mode") or "max").strip().lower()
+
+    lib_raw = rule.get("library_id")
+    eff_lib_id = int(lib_raw) if lib_raw is not None and lib_raw != "" else None
+    stop_on_match = bool(rule.get("stop_on_match", False))
+    conditions_key = _canonical_conditions_key(rule.get("conditions"))
+
+    return (
+        enabled,
+        source_field,
+        action,
+        eff_target_field,
+        eff_target_value_key,
+        eff_age_rating,
+        eff_content_rating,
+        eff_age_mode,
+        eff_lib_id,
+        stop_on_match,
+        conditions_key,
+    )
+
+
+def _canonical_exact_rule_key(rule: Dict[str, Any]) -> Tuple[Any, ...]:
+    mt = str(rule.get("match_type") or "case_insensitive").strip().lower()
+    mp = _normalize_match_pattern_key(mt, str(rule.get("match_pattern") or ""))
+    return (_canonical_outcome_key(rule), mt, mp)
+
+
+def _rule_output_values(rule: Dict[str, Any]) -> Tuple[Optional[str], List[str]]:
+    """Returns `(written_field, concrete_written_values)` produced by a rule when it fires."""
+    action = str(rule.get("action") or "").strip().lower()
+    source_field = str(rule.get("source_field") or "").strip().lower()
+    target_field = str(rule.get("target_field") or "").strip().lower() or None
+    target_value = str(rule.get("target_value") or "").strip()
+
+    if action == "alias":
+        return (source_field, [target_value]) if target_value else (source_field, [])
+    if action == "add_to":
+        return (target_field, _split_target_values(target_value)) if target_field else (None, [])
+    if action in ("copy_to", "move_to"):
+        return (target_field, [target_value]) if (target_field and target_value) else (target_field, [])
+    return (None, [])
+
+
+def _rule_pattern_matches_value(rule: Dict[str, Any], value: str) -> bool:
+    mt = str(rule.get("match_type") or "case_insensitive").strip().lower()
+    mp = str(rule.get("match_pattern") or "")
+    if mt in DYNAMIC_AUTHOR_MATCH_TYPES:
+        return True
+    if mt == "not_exists":
+        return True
+    if mt == "exact":
+        return value == mp
+    if mt == "contains":
+        return mp.lower() in value.lower()
+    if mt == "regex":
+        comp = _compile_rule_regex(rule)
+        return bool(comp and comp.search(value))
+    return value.lower() == mp.lower()
+
+
+def _rules_have_intervening_conflict(
+    first_rule: Dict[str, Any],
+    cand_rule: Dict[str, Any],
+    intervening_rules: List[Dict[str, Any]],
+) -> bool:
+    """
+    Returns True if moving `cand_rule` earlier to merge with `first_rule` could
+    change evaluation order relative to any intervening active rule.
+    """
+    if not first_rule.get("enabled", True):
+        return False
+
+    first_lib_raw = first_rule.get("library_id")
+    first_lib = int(first_lib_raw) if first_lib_raw is not None and first_lib_raw != "" else None
+    first_out_field, first_out_vals = _rule_output_values(first_rule)
+    cand_sf = str(cand_rule.get("source_field") or "").strip().lower()
+    cand_cond_fields = {
+        str(c.get("source_field") or "").strip().lower()
+        for c in (cand_rule.get("conditions") or [])
+        if isinstance(c, dict)
+    }
+
+    for mid in intervening_rules:
+        if not mid.get("enabled", True):
+            continue
+        mid_lib_raw = mid.get("library_id")
+        mid_lib = int(mid_lib_raw) if mid_lib_raw is not None and mid_lib_raw != "" else None
+        if first_lib is not None and mid_lib is not None and first_lib != mid_lib:
+            continue
+        if mid.get("stop_on_match"):
+            return True
+
+        mid_sf = str(mid.get("source_field") or "").strip().lower()
+        mid_action = str(mid.get("action") or "").strip().lower()
+        mid_tf = str(mid.get("target_field") or "").strip().lower() or None
+        mid_conds = [c for c in (mid.get("conditions") or []) if isinstance(c, dict)]
+
+        if first_out_field and first_out_vals:
+            if mid_sf == first_out_field and any(_rule_pattern_matches_value(mid, v) for v in first_out_vals):
+                return True
+            if mid_action == "remove_from" and mid_tf == first_out_field:
+                rm_set = {x.lower() for x in _split_target_values(mid.get("target_value"))}
+                if any(v.lower() in rm_set for v in first_out_vals):
+                    return True
+            for cond in mid_conds:
+                if str(cond.get("source_field") or "").strip().lower() == first_out_field:
+                    if any(_rule_pattern_matches_value(cond, v) for v in first_out_vals):
+                        return True
+
+        mid_out_field, mid_out_vals = _rule_output_values(mid)
+        if mid_out_field == cand_sf:
+            if not mid_out_vals:
+                return True
+            if any(_rule_pattern_matches_value(cand_rule, v) for v in mid_out_vals):
+                return True
+
+        if cand_cond_fields:
+            mutated_fields: Set[str] = set()
+            if mid_action in ("alias", "remove", "move_to"):
+                mutated_fields.add(mid_sf)
+            if mid_action in ("add_to", "remove_from", "copy_to", "move_to") and mid_tf:
+                mutated_fields.add(mid_tf)
+            if mutated_fields & cand_cond_fields:
+                return True
+
+    return False
+
+
+def _dedupe_merge_branches(branches: List[Tuple[str, bool]]) -> List[Tuple[str, bool]]:
+    """Deduplicates regex branches preserving order (case-insensitive for literal-equivalent terms)."""
+    result: List[Tuple[str, bool]] = []
+    seen_exact: Set[str] = set()
+    seen_lower: Set[str] = set()
+    for branch, is_lit in branches:
+        if not branch:
+            continue
+        low = branch.lower()
+        if branch in seen_exact:
+            continue
+        if is_lit and low in seen_lower:
+            continue
+        if not is_lit and _unescape_regex_literal(branch) != branch and low in seen_lower:
+            continue
+        seen_exact.add(branch)
+        seen_lower.add(low)
+        result.append((branch, is_lit))
+    return result
+
+
+def _build_merged_pattern(family: str, branches: List[Tuple[str, bool]]) -> str:
+    deduped = _dedupe_merge_branches(branches)
+    joined = "|".join(b for b, _ in deduped)
+    if family == "ci_exact":
+        pattern = f"^(?:{joined})$"
+    elif family == "contains_sub":
+        pattern = f"(?:{joined})"
+    elif family == "contains_full":
+        pattern = f"^.*(?:{joined}).*$"
+    elif family == "desc_ci_line":
+        pattern = f"^\\s*(?:{joined})\\s*$"
+    elif family == "desc_contains":
+        pattern = f"(?:{joined})"
+    else:
+        raise ValueError(f"Unsupported merge family: {family}")
+    re.compile(pattern, re.IGNORECASE)
+    return pattern
+
+
+def _build_merged_rule_name(surviving_rule: Dict[str, Any], branches: List[Tuple[str, bool]]) -> str:
+    deduped = _dedupe_merge_branches(branches)
+    display_terms = [_unescape_regex_literal(b) for b, _ in deduped]
+    if len(display_terms) <= 3:
+        terms_label = " / ".join(display_terms)
+    else:
+        terms_label = " / ".join(display_terms[:3]) + f" +{len(display_terms) - 3} more"
+
+    action = str(surviving_rule.get("action") or "").strip().lower()
+    target_field = str(surviving_rule.get("target_field") or "").strip().lower()
+    target_value = str(surviving_rule.get("target_value") or "").strip()
+
+    if action == "alias" and target_value:
+        name = f"{terms_label} → {target_value}"
+    elif action == "remove":
+        name = f"Remove {surviving_rule.get('source_field', '')}: {terms_label}".strip()
+    elif action in ("copy_to", "move_to"):
+        verb = "Copy" if action == "copy_to" else "Move"
+        suffix = f" ({target_value})" if target_value else ""
+        name = f"{verb} {terms_label} → {target_field}{suffix}"
+    elif action in ("add_to", "remove_from"):
+        verb = "Add" if action == "add_to" else "Remove from"
+        name = f"{verb} {target_field}: {target_value} (if {terms_label})"
+    elif action == "set_age_rating":
+        parts = []
+        if surviving_rule.get("age_rating") is not None:
+            parts.append(f"Age {surviving_rule['age_rating']}+")
+        if surviving_rule.get("content_rating"):
+            parts.append(str(surviving_rule["content_rating"]).upper())
+        rating_label = " · ".join(parts) if parts else "Rating"
+        name = f"{terms_label} → {rating_label}"
+    else:
+        name = str(surviving_rule.get("name") or terms_label)
+
+    if len(name) > 120:
+        name = name[:117] + "..."
+    return name
+
+
+def merge_metadata_rules(
+    rules: List[Dict[str, Any]],
+    merge_same_outcome: bool = True,
+    target_rule_ids: Optional[Set[int]] = None,
+) -> Dict[str, Any]:
+    """
+    Merges exact duplicate rules and (when `merge_same_outcome=True`) compatible rules
+    with identical outcomes into combined regex rules, preserving evaluation semantics.
+    """
+    def _is_eligible(rule: Dict[str, Any]) -> bool:
+        if target_rule_ids is None:
+            return True
+        rid = rule.get("id")
+        return rid is not None and int(rid) in target_rule_ids
+
+    working: List[Dict[str, Any]] = []
+    groups_by_idx: Dict[int, Dict[str, Any]] = {}
+    exact_seen: Dict[Tuple[Any, ...], int] = {}
+
+    # Phase 1: Exact duplicate deduplication.
+    for rule in rules:
+        if not _is_eligible(rule):
+            working.append({"rule": dict(rule), "orig_idx": len(working)})
+            continue
+        exact_key = _canonical_exact_rule_key(rule)
+        if exact_key in exact_seen:
+            surv_pos = exact_seen[exact_key]
+            surv_rule = working[surv_pos]["rule"]
+            intervening = [w["rule"] for w in working[surv_pos + 1:]]
+            if not _rules_have_intervening_conflict(surv_rule, rule, intervening):
+                grp = groups_by_idx.setdefault(
+                    surv_pos,
+                    {
+                        "kind": "duplicate",
+                        "surviving_rule_id": surv_rule.get("id"),
+                        "absorbed_rule_ids": [],
+                        "source_rules": [dict(surv_rule)],
+                        "merged_rule": dict(surv_rule),
+                        "branches": None,
+                        "family": None,
+                        "reason": "Exact duplicate rule",
+                    },
+                )
+                grp["absorbed_rule_ids"].append(rule.get("id"))
+                grp["source_rules"].append(dict(rule))
+                continue
+        pos = len(working)
+        exact_seen[exact_key] = pos
+        working.append({"rule": dict(rule), "orig_idx": pos})
+
+    # Phase 2: Same-outcome merging into combined regex rules.
+    if merge_same_outcome:
+        absorbed_positions: Set[int] = set()
+        for cand_pos in range(len(working)):
+            cand_rule = working[cand_pos]["rule"]
+            if not _is_eligible(cand_rule):
+                continue
+            cand_extracted = _extract_anchored_branches(cand_rule)
+            if cand_extracted is None:
+                continue
+            cand_family, cand_branches = cand_extracted
+            cand_outcome = _canonical_outcome_key(cand_rule)
+
+            merged_into_pos: Optional[int] = None
+            for surv_pos in range(cand_pos):
+                if surv_pos in absorbed_positions:
+                    continue
+                surv_rule = working[surv_pos]["rule"]
+                if not _is_eligible(surv_rule):
+                    continue
+                if _canonical_outcome_key(surv_rule) != cand_outcome:
+                    continue
+                surv_extracted = _extract_anchored_branches(surv_rule)
+                if surv_extracted is None:
+                    continue
+                surv_family, surv_branches = surv_extracted
+                if surv_family != cand_family:
+                    continue
+                intervening = [
+                    working[k]["rule"]
+                    for k in range(surv_pos + 1, cand_pos)
+                    if k not in absorbed_positions
+                ]
+                if _rules_have_intervening_conflict(surv_rule, cand_rule, intervening):
+                    continue
+
+                prev_deduped = _dedupe_merge_branches(surv_branches)
+                combined_branches = _dedupe_merge_branches(surv_branches + cand_branches)
+                is_redundant = len(combined_branches) == len(prev_deduped)
+
+                grp = groups_by_idx.setdefault(
+                    surv_pos,
+                    {
+                        "kind": "duplicate" if is_redundant else "same_outcome",
+                        "surviving_rule_id": surv_rule.get("id"),
+                        "absorbed_rule_ids": [],
+                        "source_rules": [dict(surv_rule)],
+                        "merged_rule": dict(surv_rule),
+                        "branches": prev_deduped,
+                        "family": surv_family,
+                        "reason": (
+                            "Already covered by existing regex pattern"
+                            if is_redundant
+                            else "Combined rules with identical outcome"
+                        ),
+                    },
+                )
+                grp["absorbed_rule_ids"].append(cand_rule.get("id"))
+                grp["source_rules"].append(dict(cand_rule))
+
+                if not is_redundant:
+                    new_pattern = _build_merged_pattern(surv_family, combined_branches)
+                    merged_rule = dict(surv_rule)
+                    merged_rule["match_type"] = "regex"
+                    merged_rule["match_pattern"] = new_pattern
+                    merged_rule["name"] = _build_merged_rule_name(surv_rule, combined_branches)
+                    working[surv_pos]["rule"] = merged_rule
+                    grp["kind"] = "same_outcome"
+                    grp["merged_rule"] = dict(merged_rule)
+                    grp["branches"] = combined_branches
+                    grp["family"] = surv_family
+                    grp["reason"] = "Combined rules with identical outcome"
+
+                merged_into_pos = surv_pos
+                break
+
+            if merged_into_pos is not None:
+                absorbed_positions.add(cand_pos)
+
+        merged_rules = [w["rule"] for idx, w in enumerate(working) if idx not in absorbed_positions]
+    else:
+        merged_rules = [w["rule"] for w in working]
+
+    merged_groups: List[Dict[str, Any]] = []
+    duplicates_removed = 0
+    same_outcome_merged = 0
+    for surv_pos in sorted(groups_by_idx.keys()):
+        grp = groups_by_idx[surv_pos]
+        if not grp["absorbed_rule_ids"]:
+            continue
+        if grp["kind"] == "duplicate":
+            duplicates_removed += len(grp["absorbed_rule_ids"])
+        else:
+            same_outcome_merged += len(grp["absorbed_rule_ids"])
+        merged_groups.append({
+            "kind": grp["kind"],
+            "surviving_rule_id": grp["surviving_rule_id"],
+            "absorbed_rule_ids": grp["absorbed_rule_ids"],
+            "source_rules": grp["source_rules"],
+            "merged_rule": grp["merged_rule"],
+            "reason": grp["reason"],
+        })
+
+    return {
+        "rules": merged_rules,
+        "merged_groups": merged_groups,
+        "original_count": len(rules),
+        "merged_count": len(merged_rules),
+        "removed_count": len(rules) - len(merged_rules),
+        "duplicates_removed": duplicates_removed,
+        "same_outcome_merged": same_outcome_merged,
+    }
+
+
+def find_auto_merge_target(
+    existing_rules: List[Dict[str, Any]],
+    new_rule: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """
+    Checks whether `new_rule` (appended after `existing_rules`) is an exact duplicate
+    of or safely mergeable into a single existing rule without mutating other rules.
+    """
+    new_exact = _canonical_exact_rule_key(new_rule)
+    for idx, existing in enumerate(existing_rules):
+        if _canonical_exact_rule_key(existing) == new_exact:
+            if not _rules_have_intervening_conflict(existing, new_rule, existing_rules[idx + 1:]):
+                return {
+                    "kind": "duplicate",
+                    "target_rule_id": int(existing["id"]),
+                    "merged_rule": dict(existing),
+                    "reason": "Identical rule already exists",
+                }
+
+    new_extracted = _extract_anchored_branches(new_rule)
+    if new_extracted is None:
+        return None
+    new_family, new_branches = new_extracted
+    new_outcome = _canonical_outcome_key(new_rule)
+
+    for idx, existing in enumerate(existing_rules):
+        if _canonical_outcome_key(existing) != new_outcome:
+            continue
+        existing_extracted = _extract_anchored_branches(existing)
+        if existing_extracted is None:
+            continue
+        existing_family, existing_branches = existing_extracted
+        if existing_family != new_family:
+            continue
+        if _rules_have_intervening_conflict(existing, new_rule, existing_rules[idx + 1:]):
+            continue
+
+        prev_deduped = _dedupe_merge_branches(existing_branches)
+        combined = _dedupe_merge_branches(existing_branches + new_branches)
+        if len(combined) == len(prev_deduped):
+            return {
+                "kind": "duplicate",
+                "target_rule_id": int(existing["id"]),
+                "merged_rule": dict(existing),
+                "reason": "Already covered by existing regex pattern",
+            }
+        merged_rule = dict(existing)
+        merged_rule["match_type"] = "regex"
+        merged_rule["match_pattern"] = _build_merged_pattern(existing_family, combined)
+        merged_rule["name"] = _build_merged_rule_name(existing, combined)
+        return {
+            "kind": "same_outcome",
+            "target_rule_id": int(existing["id"]),
+            "merged_rule": merged_rule,
+            "reason": "Combined with existing rule sharing the same outcome",
+        }
+    return None
+
+
+def _wrap_single_branch_pattern(family: str, branch: str) -> str:
+    if family == "ci_exact":
+        return f"^{branch}$"
+    if family == "contains_sub":
+        return branch
+    if family == "contains_full":
+        return f"^.*(?:{branch}).*$"
+    if family == "desc_ci_line":
+        return f"^\\s*{branch}\\s*$"
+    if family == "desc_contains":
+        return branch
+    return branch
+
+
+def split_merged_rule(rule: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+    """
+    Splits a multi-branch merged regex rule back into individual standalone rules.
+    Returns `None` if the rule is not a splittable multi-branch regex rule.
+    """
+    if str(rule.get("match_type") or "").strip().lower() != "regex":
+        return None
+    extracted = _extract_anchored_branches(rule)
+    if extracted is None:
+        return None
+    family, branches = extracted
+    deduped = _dedupe_merge_branches(branches)
+    if len(deduped) < 2:
+        return None
+
+    mapped_mt = "case_insensitive" if family in ("ci_exact", "desc_ci_line") else "contains"
+    out_rules: List[Dict[str, Any]] = []
+    for branch, _is_lit in deduped:
+        unescaped = _unescape_regex_literal(branch)
+        is_plain_literal = _escape_regex_literal(unescaped) == branch
+        item = {
+            "name": "",
+            "enabled": bool(rule.get("enabled", True)),
+            "source_field": rule.get("source_field"),
+            "match_type": mapped_mt if is_plain_literal else "regex",
+            "match_pattern": unescaped if is_plain_literal else _wrap_single_branch_pattern(family, branch),
+            "action": rule.get("action"),
+            "target_field": rule.get("target_field"),
+            "target_value": rule.get("target_value"),
+            "age_rating": rule.get("age_rating"),
+            "content_rating": rule.get("content_rating"),
+            "age_rating_mode": rule.get("age_rating_mode", "max"),
+            "library_id": rule.get("library_id"),
+            "stop_on_match": bool(rule.get("stop_on_match", False)),
+            "conditions": list(rule.get("conditions") or []),
+        }
+        item["name"] = _build_merged_rule_name(item, [(branch, is_plain_literal)])
+        out_rules.append(item)
+    return out_rules
+
+
+def _libraries_overlap(lib_a: Any, lib_b: Any) -> bool:
+    if lib_a is None or lib_b is None or lib_a == "" or lib_b == "":
+        return True
+    try:
+        return int(lib_a) == int(lib_b)
+    except (TypeError, ValueError):
+        return True
+
+
+def _conditions_cover(earlier_conds: Any, later_conds: Any) -> bool:
+    """Returns True if `earlier_conds` is a subset of (no stricter than) `later_conds`."""
+    ek = set(_canonical_conditions_key(earlier_conds))
+    if not ek:
+        return True
+    lk = set(_canonical_conditions_key(later_conds))
+    return ek.issubset(lk)
+
+
+def _pattern_shadows_pattern(earlier: Dict[str, Any], later: Dict[str, Any]) -> bool:
+    e_mt = str(earlier.get("match_type") or "case_insensitive").strip().lower()
+    l_mt = str(later.get("match_type") or "case_insensitive").strip().lower()
+    e_mp = str(earlier.get("match_pattern") or "").strip()
+    l_mp = str(later.get("match_pattern") or "").strip()
+
+    if e_mt == "not_exists":
+        return l_mt == "not_exists" and (e_mp in ("", "*") or e_mp.lower() == l_mp.lower())
+    if e_mt in DYNAMIC_AUTHOR_MATCH_TYPES:
+        return e_mt == l_mt
+    if l_mt in ("not_exists", *DYNAMIC_AUTHOR_MATCH_TYPES):
+        return False
+    if e_mt == "exact":
+        return l_mt == "exact" and e_mp == l_mp
+    if e_mt == "case_insensitive":
+        return l_mt in ("case_insensitive", "exact") and e_mp.lower() == l_mp.lower()
+    if e_mt == "contains":
+        return l_mt in ("case_insensitive", "exact", "contains") and e_mp.lower() in l_mp.lower()
+    if e_mt == "regex":
+        if l_mt == "regex":
+            return e_mp == l_mp
+        comp = _compile_rule_regex(earlier)
+        return bool(comp and l_mp and comp.search(l_mp))
+    return False
+
+
+def diagnose_metadata_rules(
+    rules: List[Dict[str, Any]],
+    match_counts_by_rule: Optional[Dict[int, int]] = None,
+) -> Dict[str, Any]:
+    """
+    Scans metadata rules for circular/chained aliases, rules shadowed by earlier
+    `stop_on_match` rules, mergeable duplicate/same-outcome rules, and (when
+    `match_counts_by_rule` is provided) enabled rules matching 0 books.
+    """
+    issues: List[Dict[str, Any]] = []
+    enabled_rules = [r for r in rules if r.get("enabled", True)]
+    disabled_count = len(rules) - len(enabled_rules)
+
+    # 1. Self-aliases, circular aliases, and chained aliases
+    alias_rules = [
+        r for r in enabled_rules
+        if str(r.get("action") or "").lower() == "alias" and str(r.get("target_value") or "").strip()
+    ]
+    reported_cycles: Set[Tuple[int, int]] = set()
+    for idx_a, ra in enumerate(alias_rules):
+        aid = int(ra.get("id") or 0)
+        a_sf = str(ra.get("source_field") or "").lower()
+        a_mt = str(ra.get("match_type") or "case_insensitive").lower()
+        a_pat = str(ra.get("match_pattern") or "").strip()
+        a_tgt = str(ra.get("target_value") or "").strip()
+
+        # Self-alias check (only when literal rewrite won't change anything)
+        if a_mt == "case_insensitive" and a_pat.lower() == a_tgt.lower():
+            issues.append({
+                "severity": "error",
+                "kind": "circular_alias",
+                "rule_ids": [aid],
+                "message": f"Rule #{aid} aliases '{a_pat}' to itself (no-op).",
+            })
+        elif a_mt == "exact" and a_pat == a_tgt:
+            issues.append({
+                "severity": "error",
+                "kind": "circular_alias",
+                "rule_ids": [aid],
+                "message": f"Rule #{aid} aliases '{a_pat}' to itself (exact no-op).",
+            })
+
+        for idx_b in range(idx_a + 1, len(alias_rules)):
+            rb = alias_rules[idx_b]
+            bid = int(rb.get("id") or 0)
+            if str(rb.get("source_field") or "").lower() != a_sf:
+                continue
+            if not _libraries_overlap(ra.get("library_id"), rb.get("library_id")):
+                continue
+            b_tgt = str(rb.get("target_value") or "").strip()
+            a_hits_b = _rule_pattern_matches_value(ra, b_tgt)
+            b_hits_a = _rule_pattern_matches_value(rb, a_tgt)
+
+            if a_hits_b and b_hits_a:
+                key = (min(aid, bid), max(aid, bid))
+                if key not in reported_cycles:
+                    reported_cycles.add(key)
+                    issues.append({
+                        "severity": "error",
+                        "kind": "circular_alias",
+                        "rule_ids": [aid, bid],
+                        "message": f"Circular alias between rule #{aid} (→ '{a_tgt}') and rule #{bid} (→ '{b_tgt}').",
+                    })
+            elif b_hits_a:
+                issues.append({
+                    "severity": "warning",
+                    "kind": "chained_alias",
+                    "rule_ids": [aid, bid],
+                    "message": f"Chained alias: rule #{aid} outputs '{a_tgt}', which rule #{bid} rewrites to '{b_tgt}'.",
+                })
+            elif a_hits_b:
+                issues.append({
+                    "severity": "warning",
+                    "kind": "chained_alias",
+                    "rule_ids": [aid, bid],
+                    "message": f"Out-of-order alias chain: rule #{bid} outputs '{b_tgt}', which earlier rule #{aid} rewrites to '{a_tgt}'.",
+                })
+
+    # 2. Rules shadowed by an earlier stop_on_match rule
+    for i, earlier in enumerate(enabled_rules):
+        if not earlier.get("stop_on_match"):
+            continue
+        eid = int(earlier.get("id") or 0)
+        e_sf = str(earlier.get("source_field") or "").lower()
+        for later in enabled_rules[i + 1:]:
+            if str(later.get("source_field") or "").lower() != e_sf:
+                continue
+            if not _libraries_overlap(earlier.get("library_id"), later.get("library_id")):
+                continue
+            if not _conditions_cover(earlier.get("conditions"), later.get("conditions")):
+                continue
+            if _pattern_shadows_pattern(earlier, later):
+                lid = int(later.get("id") or 0)
+                issues.append({
+                    "severity": "warning",
+                    "kind": "shadowed_rule",
+                    "rule_ids": [eid, lid],
+                    "message": f"Rule #{lid} may be shadowed by earlier stop-on-match rule #{eid}.",
+                })
+
+    # 3. Mergeable duplicate & same-outcome rules
+    merge_res = merge_metadata_rules(rules, merge_same_outcome=True)
+    for grp in merge_res.get("merged_groups") or []:
+        surv_id = grp.get("surviving_rule_id")
+        abs_ids = grp.get("absorbed_rule_ids") or []
+        all_ids = [int(x) for x in [surv_id, *abs_ids] if x is not None]
+        label = "duplicate" if grp.get("kind") == "duplicate" else "same-outcome"
+        issues.append({
+            "severity": "info",
+            "kind": "mergeable_rules",
+            "rule_ids": all_ids,
+            "message": f"Rules {', '.join(f'#{i}' for i in all_ids)} can be merged ({label}).",
+        })
+
+    # 4. Zero-match (dead) rules
+    zero_match_rule_ids: List[int] = []
+    if match_counts_by_rule is not None:
+        for r in enabled_rules:
+            rid = r.get("id")
+            if rid is None:
+                continue
+            rid_int = int(rid)
+            if int(match_counts_by_rule.get(rid_int, 0)) == 0:
+                zero_match_rule_ids.append(rid_int)
+                issues.append({
+                    "severity": "info",
+                    "kind": "zero_matches",
+                    "rule_ids": [rid_int],
+                    "message": f"Rule #{rid_int} ({r.get('name') or r.get('match_pattern')}) matches 0 books in the catalog.",
+                })
+
+    errors = sum(1 for it in issues if it["severity"] == "error")
+    warnings = sum(1 for it in issues if it["severity"] == "warning")
+    info = sum(1 for it in issues if it["severity"] == "info")
+    return {
+        "issues": issues,
+        "summary": {
+            "total": len(issues),
+            "errors": errors,
+            "warnings": warnings,
+            "info": info,
+            "zero_match_rule_ids": zero_match_rule_ids,
+            "mergeable_removed_count": int(merge_res.get("removed_count", 0)),
+            "disabled_count": disabled_count,
+        },
+    }
+
+
 def _singularize_ascii_key(norm_alnum: str) -> Optional[str]:
     """Conservative English singular stem for detecting plural/singular duplicates."""
     if len(norm_alnum) < 4 or not norm_alnum.isascii():
@@ -1460,6 +2424,28 @@ def _canonicalize_book_raw(
     return transformed
 
 
+def _snapshot_rule_state(state: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "authors": [dict(a) for a in state["author"]],
+        "tags": list(state["tag"]),
+        "genres": list(state["genre"]),
+        "moods": list(state["mood"]),
+        "publisher": state["publisher"],
+        "language": state["language"],
+        "description": state["description"],
+        "age_rating": state["age_rating"],
+        "content_rating": state["content_rating"],
+    }
+
+
+def _diff_rule_snapshots(snap_before: Dict[str, Any], snap_after: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    diffs: Dict[str, Dict[str, Any]] = {}
+    for key in snap_before:
+        if snap_before[key] != snap_after.get(key):
+            diffs[key] = {"before": snap_before[key], "after": snap_after.get(key)}
+    return diffs
+
+
 def evaluate_book_rules(
     raw_book: Dict[str, Any],
     library_id: int,
@@ -1471,6 +2457,7 @@ def evaluate_book_rules(
     case_canonical_map: Optional[Dict[str, Dict[str, str]]] = None,
     merge_case_duplicates: Optional[bool] = None,
     clear_isbn10: Optional[bool] = None,
+    record_steps: bool = False,
 ) -> Dict[str, Any]:
     """
     Evaluates ordered metadata rules against a single book's raw metadata dictionary.
@@ -1499,8 +2486,14 @@ def evaluate_book_rules(
         "content_rating": before_content,
     }
     matched_rule_ids: List[int] = []
+    steps: List[Dict[str, Any]] = []
     lib_id_int = int(library_id)
     active_rules = compiled_rules if compiled_rules is not None else compile_rules(rules)
+    rule_names_by_id: Dict[int, str] = {}
+    if record_steps:
+        for r in rules:
+            if r.get("id") is not None:
+                rule_names_by_id[int(r["id"])] = str(r.get("name") or "")
 
     for crule in active_rules:
         if crule.library_id is not None and crule.library_id != lib_id_int:
@@ -1528,6 +2521,7 @@ def evaluate_book_rules(
             catalog_authors_by_lib,
         )
 
+        step_before = _snapshot_rule_state(state) if record_steps else None
         matched_this_rule = False
         sf = crule.source_field
         mt = crule.match_type
@@ -1664,9 +2658,24 @@ def evaluate_book_rules(
                 _apply_conditional_action(state, crule)
             if crule.rule_id is not None:
                 matched_rule_ids.append(crule.rule_id)
+            if record_steps and step_before is not None:
+                step_after = _snapshot_rule_state(state)
+                steps.append({
+                    "rule_id": crule.rule_id,
+                    "rule_name": rule_names_by_id.get(crule.rule_id, "") if crule.rule_id is not None else "",
+                    "action": crule.action,
+                    "source_field": crule.source_field,
+                    "match_type": crule.match_type,
+                    "match_pattern": crule.pattern,
+                    "target_field": crule.target_field,
+                    "target_value": crule.target_value,
+                    "stop_on_match": crule.stop_on_match,
+                    "field_diffs": _diff_rule_snapshots(step_before, step_after),
+                })
             if crule.stop_on_match:
                 break
 
+    pre_norm_snap = _snapshot_rule_state(state) if record_steps else None
     eff_case_modes = normalize_taxonomy_case_modes(
         settings.metadata_taxonomy_case_modes if case_modes is None else case_modes
     )
@@ -1683,6 +2692,25 @@ def evaluate_book_rules(
         else bool(clear_isbn10)
     )
     after_isbn10 = "" if eff_clear_isbn10 else before_isbn10
+
+    if record_steps and pre_norm_snap is not None:
+        post_norm_snap = _snapshot_rule_state(state)
+        norm_diffs = _diff_rule_snapshots(pre_norm_snap, post_norm_snap)
+        if before_isbn10 != after_isbn10:
+            norm_diffs["isbn10"] = {"before": before_isbn10, "after": after_isbn10}
+        if norm_diffs:
+            steps.append({
+                "rule_id": 0,
+                "rule_name": "Global Normalization / ISBN-10 Cleanup",
+                "action": "normalize",
+                "source_field": "all",
+                "match_type": "system",
+                "match_pattern": "",
+                "target_field": None,
+                "target_value": None,
+                "stop_on_match": False,
+                "field_diffs": norm_diffs,
+            })
 
     before = {
         "authors": before_authors,
@@ -1722,7 +2750,7 @@ def evaluate_book_rules(
         raw_book, before, after, force_fields=raw_dup_fields
     )
 
-    return {
+    result_payload: Dict[str, Any] = {
         "before": before,
         "after": after,
         "transformed_raw": transformed,
@@ -1731,6 +2759,43 @@ def evaluate_book_rules(
         "writeback_metadata": writeback_meta,
         "writeback_clear_flags": writeback_clear_flags,
         "raw_dup_fields": raw_dup_fields,
+    }
+    if record_steps:
+        result_payload["steps"] = steps
+    return result_payload
+
+
+def inspect_book_rules_trace(
+    raw_book: Dict[str, Any],
+    library_id: int,
+    rules: List[Dict[str, Any]],
+    catalog_authors_by_lib: Optional[Dict[Optional[int], Set[str]]] = None,
+    case_modes: Optional[Dict[str, str]] = None,
+    case_canonical_map: Optional[Dict[str, Dict[str, str]]] = None,
+    merge_case_duplicates: Optional[bool] = None,
+    clear_isbn10: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Returns full rule-by-rule evaluation trace for inspecting why a book has its metadata."""
+    res = evaluate_book_rules(
+        raw_book,
+        library_id,
+        rules,
+        catalog_authors_by_lib=catalog_authors_by_lib,
+        case_modes=case_modes,
+        case_canonical_map=case_canonical_map,
+        merge_case_duplicates=merge_case_duplicates,
+        clear_isbn10=clear_isbn10,
+        record_steps=True,
+    )
+    return {
+        "before": res["before"],
+        "after": res["after"],
+        "changed": res["changed"],
+        "matched_rule_ids": res["matched_rule_ids"],
+        "steps": res.get("steps", []),
+        "writeback_fields": sorted(
+            set(res["writeback_metadata"].keys()) | set(res["writeback_clear_flags"].keys())
+        ),
     }
 
 
@@ -2157,14 +3222,23 @@ class MetadataRuleService:
         self,
         rules_override: Optional[List[Dict[str, Any]]] = None,
         limit_samples: int = 50,
+        include_normalization: bool = True,
+        rule_id_filter: Optional[int] = None,
+        search: Optional[str] = None,
     ) -> Dict[str, Any]:
         from app.services.memory import release_memory
 
         rules = rules_override if rules_override is not None else await self.db.get_metadata_rules(enabled_only=True)
         compiled = compile_rules(rules)
         needs_catalog_authors = rules_need_catalog_authors(compiled)
-        case_modes = normalize_taxonomy_case_modes(settings.metadata_taxonomy_case_modes)
-        merge_case_dups = bool(settings.metadata_merge_case_duplicates)
+        if include_normalization:
+            case_modes = normalize_taxonomy_case_modes(settings.metadata_taxonomy_case_modes)
+            merge_case_dups = bool(settings.metadata_merge_case_duplicates)
+            clear_isbn10_opt: Optional[bool] = None
+        else:
+            case_modes = {}
+            merge_case_dups = False
+            clear_isbn10_opt = False
 
         catalog_authors_by_lib: Optional[Dict[Optional[int], Set[str]]] = None
         if needs_catalog_authors:
@@ -2201,6 +3275,7 @@ class MetadataRuleService:
                     compiled_rules=compiled,
                     case_modes=case_modes,
                     merge_case_duplicates=True,
+                    clear_isbn10=clear_isbn10_opt,
                 )
                 accumulate_case_counts(counts, res["after"], case_modes)
                 if idx % 200 == 0:
@@ -2210,10 +3285,12 @@ class MetadataRuleService:
 
         total_books = 0
         affected_books = 0
+        filtered_affected_books = 0
         writeback_eligible = 0
         changes_by_rule: Dict[int, int] = {}
         sample_diffs: List[Dict[str, Any]] = []
         max_samples = max(1, limit_samples)
+        search_lc = (search or "").strip().lower()
 
         async for row in self.db.iter_active_books_for_rules(batch_size=500):
             total_books += 1
@@ -2228,6 +3305,7 @@ class MetadataRuleService:
                 case_modes=case_modes,
                 case_canonical_map=case_cmap,
                 merge_case_duplicates=merge_case_dups,
+                clear_isbn10=clear_isbn10_opt,
             )
             for rid in res["matched_rule_ids"]:
                 changes_by_rule[rid] = changes_by_rule.get(rid, 0) + 1
@@ -2236,22 +3314,34 @@ class MetadataRuleService:
                 affected_books += 1
                 if res["writeback_metadata"] or res["writeback_clear_flags"]:
                     writeback_eligible += 1
-                if len(sample_diffs) < max_samples:
-                    wb_fields = sorted(set(res["writeback_metadata"].keys()) | set(res["writeback_clear_flags"].keys()))
-                    after_preview = (
-                        {**res["after"], "description": res["writeback_metadata"]["description"]}
-                        if "description" in res["writeback_metadata"]
-                        else res["after"]
-                    )
-                    sample_diffs.append({
-                        "book_id": row["id"],
-                        "book_name": row.get("name") or f"Book {row['id']}",
-                        "library_id": lib_id,
-                        "matched_rule_ids": res["matched_rule_ids"],
-                        "before": res["before"],
-                        "after": after_preview,
-                        "writeback_fields": wb_fields,
-                    })
+                book_name = row.get("name") or f"Book {row['id']}"
+                passes_rule_filter = True
+                if rule_id_filter is not None:
+                    if rule_id_filter == 0:
+                        passes_rule_filter = not res["matched_rule_ids"]
+                    else:
+                        passes_rule_filter = rule_id_filter in res["matched_rule_ids"]
+                passes_search = True
+                if search_lc:
+                    passes_search = (search_lc in book_name.lower()) or (search_lc in str(row["id"]))
+                if passes_rule_filter and passes_search:
+                    filtered_affected_books += 1
+                    if len(sample_diffs) < max_samples:
+                        wb_fields = sorted(set(res["writeback_metadata"].keys()) | set(res["writeback_clear_flags"].keys()))
+                        after_preview = (
+                            {**res["after"], "description": res["writeback_metadata"]["description"]}
+                            if "description" in res["writeback_metadata"]
+                            else res["after"]
+                        )
+                        sample_diffs.append({
+                            "book_id": row["id"],
+                            "book_name": book_name,
+                            "library_id": lib_id,
+                            "matched_rule_ids": res["matched_rule_ids"],
+                            "before": res["before"],
+                            "after": after_preview,
+                            "writeback_fields": wb_fields,
+                        })
             if total_books % 200 == 0:
                 await asyncio.sleep(0)
 
@@ -2259,6 +3349,7 @@ class MetadataRuleService:
         return {
             "total_books": total_books,
             "affected_books": affected_books,
+            "filtered_affected_books": filtered_affected_books,
             "writeback_eligible_books": writeback_eligible,
             "changes_by_rule": {str(k): v for k, v in changes_by_rule.items()},
             "sample_diffs": sample_diffs,
@@ -2531,7 +3622,60 @@ class MetadataRuleService:
 
         return written, errors
 
-    async def apply_all_rules(self, writeback: bool = False, token: Optional[str] = None) -> Dict[str, Any]:
+    async def count_rule_matches(self) -> Dict[int, int]:
+        """Counts how many active books each enabled rule matches across the catalog."""
+        rules = await self.db.get_metadata_rules(enabled_only=True)
+        compiled = compile_rules(rules)
+        if not compiled:
+            return {}
+        needs_catalog_authors = rules_need_catalog_authors(compiled)
+        catalog_authors_by_lib: Optional[Dict[Optional[int], Set[str]]] = None
+        if needs_catalog_authors:
+            catalog_authors_by_lib = {}
+            global_set: Set[str] = set()
+            idx = 0
+            async for row in self.db.iter_active_books_for_rules(batch_size=500):
+                idx += 1
+                lib_id = int(row.get("library_id") or 1)
+                up_dict = parse_raw_json(row.get("upstream_raw_json") or row.get("raw_json") or "{}")
+                lib_set = catalog_authors_by_lib.setdefault(lib_id, set())
+                for auth in extract_authors_data(up_dict):
+                    variants = _normalize_author_variants(auth["name"])
+                    lib_set.update(variants)
+                    global_set.update(variants)
+                if idx % 200 == 0:
+                    await asyncio.sleep(0)
+            catalog_authors_by_lib[None] = global_set
+
+        counts: Dict[int, int] = {cr.rule_id: 0 for cr in compiled if cr.rule_id is not None}
+        total = 0
+        async for row in self.db.iter_active_books_for_rules(batch_size=500):
+            total += 1
+            lib_id = int(row.get("library_id") or 1)
+            src = parse_raw_json(row.get("upstream_raw_json")) or parse_raw_json(row.get("raw_json"))
+            res = evaluate_book_rules(
+                src,
+                lib_id,
+                rules,
+                catalog_authors_by_lib=catalog_authors_by_lib,
+                compiled_rules=compiled,
+                case_modes={},
+                merge_case_duplicates=False,
+                clear_isbn10=False,
+            )
+            for rid in res["matched_rule_ids"]:
+                counts[rid] = counts.get(rid, 0) + 1
+            if total % 200 == 0:
+                await asyncio.sleep(0)
+        return counts
+
+    async def apply_all_rules(
+        self,
+        writeback: bool = False,
+        token: Optional[str] = None,
+        library_id: Optional[int] = None,
+        rule_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
         async with self._lock:
             self.status.update({
                 "is_running": True,
@@ -2544,16 +3688,36 @@ class MetadataRuleService:
                 "current_book": "Loading rules & catalog...",
                 "error_message": None,
             })
+            scope_parts: List[str] = []
+            if rule_id is not None:
+                scope_parts.append(f"rule #{rule_id}")
+            if library_id is not None:
+                scope_parts.append(f"library #{library_id}")
+            scope_desc = f", scope={', '.join(scope_parts)}" if scope_parts else ""
             self._log(
-                f"Starting metadata rule application (mode={'Grimmory writeback' if writeback else 'proxy-side only'})..."
+                f"Starting metadata rule application (mode={'Grimmory writeback' if writeback else 'proxy-side only'}{scope_desc})..."
             )
 
             try:
                 from app.services.memory import release_memory
 
+                effective_library_id = int(library_id) if library_id is not None else None
+                target_compiled: Optional[List[CompiledRule]] = None
+                target_rule_obj: Optional[Dict[str, Any]] = None
+                if rule_id is not None:
+                    target_rule_obj = await self.db.get_metadata_rule(int(rule_id))
+                    if not target_rule_obj:
+                        raise ValueError(f"Rule {rule_id} not found")
+                    target_compiled = compile_rules([{**target_rule_obj, "enabled": True}])
+                    if effective_library_id is None and target_rule_obj.get("library_id") is not None:
+                        effective_library_id = int(target_rule_obj["library_id"])
+                is_scoped = (effective_library_id is not None) or (rule_id is not None)
+
                 rules = await self.db.get_metadata_rules(enabled_only=True)
                 compiled = compile_rules(rules)
-                needs_catalog_authors = rules_need_catalog_authors(compiled)
+                needs_catalog_authors = rules_need_catalog_authors(compiled) or bool(
+                    target_compiled and rules_need_catalog_authors(target_compiled)
+                )
                 case_modes = normalize_taxonomy_case_modes(settings.metadata_taxonomy_case_modes)
                 merge_case_dups = bool(settings.metadata_merge_case_duplicates)
 
@@ -2566,9 +3730,9 @@ class MetadataRuleService:
                     idx = 0
                     async for row in self.db.iter_active_books_for_rules(batch_size=500):
                         idx += 1
-                        lib_id = int(row.get("library_id") or 1)
+                        row_lib = int(row.get("library_id") or 1)
                         up_dict = parse_raw_json(row.get("upstream_raw_json") or row.get("raw_json") or "{}")
-                        lib_set = catalog_authors_by_lib.setdefault(lib_id, set())
+                        lib_set = catalog_authors_by_lib.setdefault(row_lib, set())
                         for auth in extract_authors_data(up_dict):
                             variants = _normalize_author_variants(auth["name"])
                             lib_set.update(variants)
@@ -2584,11 +3748,11 @@ class MetadataRuleService:
                     idx = 0
                     async for row in self.db.iter_active_books_for_rules(batch_size=500):
                         idx += 1
-                        lib_id = int(row.get("library_id") or 1)
+                        row_lib = int(row.get("library_id") or 1)
                         up_dict = parse_raw_json(row.get("upstream_raw_json") or row.get("raw_json") or "{}")
                         res = evaluate_book_rules(
                             up_dict,
-                            lib_id,
+                            row_lib,
                             rules,
                             catalog_authors_by_lib=catalog_authors_by_lib,
                             compiled_rules=compiled,
@@ -2602,6 +3766,8 @@ class MetadataRuleService:
                     case_cmap = built if built else None
 
                 book_updates: List[Tuple[str, str, Optional[int], int]] = []
+                updated_book_raw_by_id: Dict[int, Dict[str, Any]] = {}
+                touched_series_ids: Set[str] = set()
                 series_aggs: Dict[str, _SeriesRuleAggregator] = {}
                 writeback_queue: List[Tuple[int, Dict[str, Any], Dict[str, bool], Dict[str, Any]]] = []
                 total_books = 0
@@ -2610,13 +3776,43 @@ class MetadataRuleService:
                 flushed_book_chunks = False
 
                 async for row in self.db.iter_active_books_for_rules(batch_size=500):
-                    total_books += 1
                     bid = int(row["id"])
                     lib_id = int(row.get("library_id") or 1)
+                    if effective_library_id is not None and lib_id != effective_library_id:
+                        continue
                     sid = str(row["series_id"])
                     upstream_str = row.get("upstream_raw_json") or row.get("raw_json") or "{}"
                     upstream_dict = parse_raw_json(upstream_str)
 
+                    if target_compiled is not None:
+                        t_up = evaluate_book_rules(
+                            upstream_dict,
+                            lib_id,
+                            [target_rule_obj] if target_rule_obj else [],
+                            catalog_authors_by_lib=catalog_authors_by_lib,
+                            compiled_rules=target_compiled,
+                            case_modes={},
+                            merge_case_duplicates=False,
+                            clear_isbn10=False,
+                        )
+                        matched_target = bool(t_up["matched_rule_ids"])
+                        if not matched_target:
+                            cur_dict = parse_raw_json(row.get("raw_json") or "{}")
+                            t_cur = evaluate_book_rules(
+                                cur_dict,
+                                lib_id,
+                                [target_rule_obj] if target_rule_obj else [],
+                                catalog_authors_by_lib=catalog_authors_by_lib,
+                                compiled_rules=target_compiled,
+                                case_modes={},
+                                merge_case_duplicates=False,
+                                clear_isbn10=False,
+                            )
+                            matched_target = bool(t_cur["matched_rule_ids"])
+                        if not matched_target:
+                            continue
+
+                    total_books += 1
                     if total_books % 50 == 1:
                         self.status["processed_books"] = total_books
                         self.status["current_book"] = row.get("name") or f"Book {bid}"
@@ -2644,16 +3840,20 @@ class MetadataRuleService:
                     ):
                         book_updates.append((transformed_str, upstream_str, age_rating, bid))
                         updated_books_count += 1
+                        touched_series_ids.add(sid)
+                        if is_scoped:
+                            updated_book_raw_by_id[bid] = transformed
                         if len(book_updates) >= 500:
                             await self.db.apply_book_rule_updates_batch_no_rebuild(book_updates)
                             book_updates.clear()
                             flushed_book_chunks = True
 
-                    agg = series_aggs.get(sid)
-                    if agg is None:
-                        agg = _SeriesRuleAggregator()
-                        series_aggs[sid] = agg
-                    agg.add_snapshot(res["after"])
+                    if not is_scoped:
+                        agg = series_aggs.get(sid)
+                        if agg is None:
+                            agg = _SeriesRuleAggregator()
+                            series_aggs[sid] = agg
+                        agg.add_snapshot(res["after"])
 
                     if writeback and (res["writeback_metadata"] or res["writeback_clear_flags"]):
                         updated_up = merge_writeback_into_upstream(
@@ -2673,24 +3873,39 @@ class MetadataRuleService:
                 self.status["modified_books"] = modified_count
 
                 series_updates: List[Tuple[str, Optional[int], str]] = []
-                for sid, agg in series_aggs.items():
-                    s_raw_str, row_series_age = series_raw_map.get(sid, (None, None))
-                    new_s_raw_str, s_age = agg.build_payload(s_raw_str)
-                    if new_s_raw_str != (s_raw_str or "") or s_age != row_series_age:
-                        series_updates.append((new_s_raw_str, s_age, sid))
+                if is_scoped:
+                    if touched_series_ids:
+                        sib_books = await self.db.get_books_by_series_ids(touched_series_ids)
+                        books_by_sid: Dict[str, List[Dict[str, Any]]] = {}
+                        for sb in sib_books:
+                            sb_id = int(sb["id"])
+                            sb_sid = str(sb["series_id"])
+                            payload = updated_book_raw_by_id.get(sb_id) or parse_raw_json(sb.get("raw_json") or "{}")
+                            books_by_sid.setdefault(sb_sid, []).append(payload)
+                        for sid, payloads in books_by_sid.items():
+                            s_raw_str, row_series_age = series_raw_map.get(sid, (None, None))
+                            new_s_raw_str, s_age = _reaggregate_series_payload(s_raw_str, payloads)
+                            if new_s_raw_str != (s_raw_str or "") or s_age != row_series_age:
+                                series_updates.append((new_s_raw_str, s_age, sid))
+                else:
+                    for sid, agg in series_aggs.items():
+                        s_raw_str, row_series_age = series_raw_map.get(sid, (None, None))
+                        new_s_raw_str, s_age = agg.build_payload(s_raw_str)
+                        if new_s_raw_str != (s_raw_str or "") or s_age != row_series_age:
+                            series_updates.append((new_s_raw_str, s_age, sid))
 
                 norm_active = has_active_taxonomy_normalization(case_modes, merge_case_dups)
                 if flushed_book_chunks or book_updates or series_updates:
                     self.status["current_book"] = "Saving updated metadata & rebuilding taxonomy tables..."
                     await self.db.apply_book_rule_updates(book_updates, series_updates)
                     self._log(
-                        f"Applied rules locally across {total_books} books "
+                        f"Applied rules locally across {total_books} books{scope_desc} "
                         f"({modified_count} rule-modified, {updated_books_count} book rows & {len(series_updates)} series rows updated)"
                     )
                 else:
-                    if norm_active:
+                    if norm_active and not is_scoped:
                         await self.db.rebuild_taxonomy_tables(from_books_raw=True)
-                    self._log(f"Catalog already up to date across {total_books} books (0 local DB updates needed)")
+                    self._log(f"Catalog already up to date across {total_books} books{scope_desc} (0 local DB updates needed)")
 
                 written = 0
                 errors = 0
@@ -2703,7 +3918,7 @@ class MetadataRuleService:
                 elif writeback:
                     self._log("No books required upstream Grimmory writeback.")
 
-                if writeback and norm_active:
+                if writeback and norm_active and not is_scoped:
                     self.status["current_book"] = "Reconciling live Grimmory taxonomy casing..."
                     cons_ok, cons_errs = await self._reconcile_grimmory_facet_casing(
                         case_modes=case_modes,
@@ -2719,6 +3934,7 @@ class MetadataRuleService:
                         )
 
                 writeback_queue.clear()
+                updated_book_raw_by_id.clear()
                 series_aggs.clear()
                 series_raw_map.clear()
                 release_memory(clear_caches=False)
@@ -2734,6 +3950,8 @@ class MetadataRuleService:
                     "modified_books": modified_count,
                     "written_back_books": written,
                     "error_count": errors,
+                    "library_id": effective_library_id,
+                    "rule_id": rule_id,
                 }
             except Exception as exc:
                 self.status["is_running"] = False
@@ -2743,13 +3961,24 @@ class MetadataRuleService:
                 logger.error(f"Metadata rule application failed: {exc}", exc_info=True)
                 raise
 
-    def start_apply_job(self, writeback: bool = False, token: Optional[str] = None) -> Dict[str, Any]:
+    def start_apply_job(
+        self,
+        writeback: bool = False,
+        token: Optional[str] = None,
+        library_id: Optional[int] = None,
+        rule_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
         if self.is_running or self.status.get("is_running"):
             return {"status": "already_running", "message": "Metadata rule job is already running."}
 
         async def _runner():
             try:
-                await self.apply_all_rules(writeback=writeback, token=token)
+                await self.apply_all_rules(
+                    writeback=writeback,
+                    token=token,
+                    library_id=library_id,
+                    rule_id=rule_id,
+                )
             except Exception:
                 pass
 
@@ -2757,6 +3986,8 @@ class MetadataRuleService:
         return {
             "status": "started",
             "mode": "writeback" if writeback else "local",
+            "library_id": library_id,
+            "rule_id": rule_id,
             "message": "Metadata rule job started.",
         }
 

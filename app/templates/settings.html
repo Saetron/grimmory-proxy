@@ -3,34 +3,44 @@
 {% block title %}Settings - Grimmory Proxy Admin{% endblock %}
 
 {% block content %}
-<div style="max-width: 960px; margin: 0 auto;">
+<div class="page-shell">
   <!-- Settings Header -->
-  <div style="margin-bottom: 1.5rem; display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 1rem;">
-    <div>
-      <h1 style="font-size: 1.5rem; font-weight: 800; color: var(--color-text-strong); display: flex; align-items: center; gap: 0.6rem;">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <div class="page-header">
+    <div class="page-header-main">
+      <h1 class="page-title">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="12" cy="12" r="3"></circle>
           <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
         </svg>
         <span>Configuration & Bridge Settings</span>
       </h1>
-      <p style="color: var(--color-text-muted); font-size: 0.875rem; margin-top: 0.25rem;">
+      <p class="page-subtitle">
         Settings saved here are stored in your configuration file and override environment variables.
       </p>
     </div>
-    <div style="display: flex; align-items: center; gap: 0.5rem;">
-      <span class="brand-badge" style="font-size: 0.72rem; padding: 0.25rem 0.65rem;">
-        File: <code id="active-config-path" style="font-size: 0.72rem;">{{ config_path }}</code>
+    <div class="page-actions">
+      <span class="chip-pill">
+        File: <code id="active-config-path" style="font-size: 0.72rem; background: none; padding: 0;">{{ config_path }}</code>
       </span>
     </div>
   </div>
 
   <!-- Feedback Banner -->
-  <div id="settings-banner" style="display: none; margin-bottom: 1.5rem; padding: 0.85rem 1.15rem; border-radius: var(--radius-md); font-size: 0.875rem; font-weight: 500;"></div>
+  <div id="settings-banner" class="alert" style="display: none; margin-bottom: 1.25rem;"></div>
+
+  <!-- Settings Section Tabs -->
+  <div class="tab-bar" id="settings-section-tabs" role="tablist" aria-label="Settings sections">
+    <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-settings-tab="general">Connection &amp; Sync</button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-settings-tab="images">Image &amp; Cache</button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-settings-tab="metadata">Metadata Rules</button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-settings-tab="mapping">Mapping &amp; Providers</button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-settings-tab="notifications">Notifications</button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-settings-tab="backup">Backup &amp; Raw JSON</button>
+  </div>
 
   <form id="settings-form" onsubmit="event.preventDefault(); saveSettings();">
     <!-- Section 1: Grimmory Upstream -->
-    <div class="panel-card" style="margin-bottom: 1.5rem;">
+    <div class="panel-card" data-settings-panel="general" style="margin-bottom: 1.5rem;">
       <div class="panel-header" style="flex-wrap: wrap; gap: 0.75rem;">
         <div class="panel-title">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -72,7 +82,7 @@
     </div>
 
     <!-- Section 2: Reader Image Compression -->
-    <div class="panel-card" style="margin-bottom: 1.5rem;">
+    <div class="panel-card" data-settings-panel="images" hidden style="margin-bottom: 1.5rem;">
       <div class="panel-header">
         <div class="panel-title">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -147,7 +157,7 @@
     </div>
 
     <!-- Section 3: Background Synchronization -->
-    <div class="panel-card" style="margin-bottom: 1.5rem;">
+    <div class="panel-card" data-settings-panel="general" style="margin-bottom: 1.5rem;">
       <div class="panel-header">
         <div class="panel-title">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -215,16 +225,15 @@
     </div>
 
     <!-- Section 4: Metadata Rules, Writeback & Schedule -->
-    <div id="metadata-rules-settings" class="panel-card" style="margin-bottom: 1.5rem;">
+    <div id="metadata-rules-settings" class="panel-card" data-settings-panel="metadata" hidden style="margin-bottom: 1.5rem;">
       <div class="panel-header">
         <div class="panel-title">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"></path>
             <line x1="7" y1="7" x2="7.01" y2="7"></line>
           </svg>
           <span>Metadata Rules &amp; Normalization</span>
         </div>
-        <a href="/metadata" class="btn btn-ghost btn-sm">Open Metadata Rules</a>
       </div>
 
       <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem;">
@@ -307,16 +316,15 @@
     </div>
 
     <!-- Section 5: External Metadata Mapping Providers -->
-    <div id="mapping-providers-settings" class="panel-card" style="margin-bottom: 1.5rem;">
+    <div id="mapping-providers-settings" class="panel-card" data-settings-panel="mapping" hidden style="margin-bottom: 1.5rem;">
       <div class="panel-header">
         <div class="panel-title">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="11" cy="11" r="8"></circle>
             <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
           </svg>
           <span>Metadata Providers &amp; Mapping</span>
         </div>
-        <a href="/mapping" class="btn btn-ghost btn-sm">Open Metadata Mapping</a>
       </div>
 
       <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem;">
@@ -626,7 +634,7 @@
     </div>
 
     <!-- Section 4: Performance, Storage & Logs -->
-    <div class="panel-card" style="margin-bottom: 1.5rem;">
+    <div class="panel-card" data-settings-panel="images" hidden style="margin-bottom: 1.5rem;">
       <div class="panel-header">
         <div class="panel-title">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -681,7 +689,7 @@
     </div>
 
     <!-- Section: Notifications -->
-    <div id="notifications-settings" class="panel-card" style="margin-bottom: 1.5rem;">
+    <div id="notifications-settings" class="panel-card" data-settings-panel="notifications" hidden style="margin-bottom: 1.5rem;">
       <div class="panel-header">
         <div class="panel-title">
           <span>Notifications (Webhook / Discord / ntfy / Pushover)</span>
@@ -742,7 +750,7 @@
     </div>
 
     <!-- Section: Backup & Restore -->
-    <div id="backup-restore-settings" class="panel-card" style="margin-bottom: 1.5rem;">
+    <div id="backup-restore-settings" class="panel-card" data-settings-panel="backup" hidden style="margin-bottom: 1.5rem;">
       <div class="panel-header">
         <div class="panel-title">
           <span>Full Backup &amp; Restore</span>
@@ -785,7 +793,7 @@
     </div>
 
     <!-- Section 5: Raw JSON Editor (Collapsible) -->
-    <div class="panel-card" style="margin-bottom: 1.5rem;">
+    <div class="panel-card" data-settings-panel="backup" hidden style="margin-bottom: 1.5rem;">
       <div class="panel-header" style="cursor: pointer;" onclick="toggleRawJson()">
         <div class="panel-title">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -794,7 +802,10 @@
           </svg>
           <span>Raw Configuration (<code style="font-size: 0.8rem;">config.json</code>)</span>
         </div>
-        <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-raw-json">Show Raw JSON</button>
+        <div style="display: flex; gap: 0.45rem; align-items: center;">
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-copy-raw-json">Copy JSON</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-raw-json">Show Raw JSON</button>
+        </div>
       </div>
 
       <div id="raw-json-panel" style="display: none; margin-top: 1rem;">
@@ -809,11 +820,13 @@
       </div>
     </div>
 
-    <!-- Floating / Sticky Action Bar -->
-    <div style="display: flex; gap: 1rem; justify-content: flex-end; align-items: center; margin-bottom: 3rem;">
-      <a href="/admin" class="btn btn-ghost">Cancel</a>
-      <button id="btn-save-settings" type="submit" class="btn btn-primary" style="padding: 0.7rem 1.75rem; font-size: 0.95rem;">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Sticky Save Bar -->
+    <div class="sticky-save-bar">
+      <span style="font-size: 0.78rem; color: var(--color-text-muted);">
+        Changes apply live and persist to <code>{{ config_path }}</code>
+      </span>
+      <button id="btn-save-settings" type="submit" class="btn btn-primary" style="padding: 0.55rem 1.4rem;">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
           <polyline points="17 21 17 13 7 13 7 21"></polyline>
           <polyline points="7 3 7 8 15 8"></polyline>
@@ -843,6 +856,13 @@ function showSettingsBanner(msg, type = "success") {
   banner.innerText = msg;
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
+
+document.getElementById("btn-copy-raw-json")?.addEventListener("click", () => {
+  const ta = document.getElementById("raw_json_textarea");
+  if (ta && window.copyToClipboard) {
+    window.copyToClipboard(ta.value, "Raw config.json copied");
+  }
+});
 
 function toggleRawJson() {
   const panel = document.getElementById("raw-json-panel");
@@ -1093,6 +1113,65 @@ async function testGrimmoryConnection() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  const settingsTabBtns = Array.from(document.querySelectorAll("#settings-section-tabs .tab-btn"));
+  const settingsPanels = Array.from(document.querySelectorAll("[data-settings-panel]"));
+
+  const selectSettingsTab = (tabName, { syncUrl = true, push = false, preserveHash = false } = {}) => {
+    const valid = settingsTabBtns.some((b) => b.dataset.settingsTab === tabName);
+    const activeTab = valid ? tabName : "general";
+    settingsTabBtns.forEach((btn) => {
+      const isActive = btn.dataset.settingsTab === activeTab;
+      btn.classList.toggle("active", isActive);
+      btn.setAttribute("aria-selected", isActive ? "true" : "false");
+    });
+    settingsPanels.forEach((panel) => {
+      panel.hidden = panel.dataset.settingsPanel !== activeTab;
+    });
+    if (syncUrl && window.UrlState) {
+      window.UrlState.write(
+        { tab: activeTab !== "general" ? activeTab : null },
+        { replace: !push, preserveHash, keepOnly: [] }
+      );
+    }
+  };
+
+  const activateTabForHash = ({ syncUrl = true } = {}) => {
+    const rawHash = (window.location.hash || "").replace(/^#/, "").trim();
+    if (!rawHash) return false;
+    const target = document.getElementById(rawHash);
+    if (!target) return false;
+    const owner = target.closest("[data-settings-panel]");
+    if (owner && owner.dataset.settingsPanel) {
+      selectSettingsTab(owner.dataset.settingsPanel, { syncUrl, push: false, preserveHash: true });
+      requestAnimationFrame(() => target.scrollIntoView({ behavior: "smooth", block: "start" }));
+      return true;
+    }
+    return false;
+  };
+
+  const hydrateSettingsFromUrl = () => {
+    if (activateTabForHash({ syncUrl: true })) return;
+    const params = window.UrlState ? window.UrlState.read() : new URLSearchParams(window.location.search);
+    selectSettingsTab(params.get("tab") || "general", { syncUrl: false });
+  };
+
+  settingsTabBtns.forEach((btn) => {
+    btn.addEventListener("click", () => selectSettingsTab(btn.dataset.settingsTab, { syncUrl: true, push: true, preserveHash: false }));
+  });
+  window.addEventListener("hashchange", () => activateTabForHash({ syncUrl: true }));
+  window.addEventListener("popstate", hydrateSettingsFromUrl);
+  hydrateSettingsFromUrl();
+
+  const settingsForm = document.getElementById("settings-form");
+  if (settingsForm) {
+    settingsForm.addEventListener("invalid", (ev) => {
+      const owner = ev.target && ev.target.closest ? ev.target.closest("[data-settings-panel]") : null;
+      if (owner && owner.hidden && owner.dataset.settingsPanel) {
+        selectSettingsTab(owner.dataset.settingsPanel);
+      }
+    }, true);
+  }
+
   const settingsAllProviders = {{ all_providers | tojson }};
   const settingsProvLabels = {{ (provider_labels or {}) | tojson }};
   const settingsFieldPrioState = Object.assign(

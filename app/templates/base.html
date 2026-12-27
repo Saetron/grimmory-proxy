@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
   <title>{% block title %}Grimmory Proxy Admin{% endblock %}</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v={{ app_version }}">
   <link rel="shortcut icon" href="/favicon.ico?v={{ app_version }}">
@@ -10,246 +11,847 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/static/style.css?v={{ app_version }}">
-</head>
-<body>
-  <header class="app-header">
-    <div class="header-container">
-      <a href="/admin" class="header-brand">
-        <!-- Official Grimmory Logo with Bookmark Ribbon -->
-        <span class="brand-icon-wrap" aria-hidden="true">
-          <svg class="brand-logo" viewBox="0 0 100 126" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <path d="M25.8062 106.614V113.077V119.537V126L32.2559 119.537L38.7093 126V119.537V113.077V106.614H25.8062Z" fill="#FF2126"/>
-            <path d="M38.7093 29.0758H96.7715C98.5535 29.0758 99.9964 27.6307 99.9964 25.846V3.22984C99.9964 1.44512 98.5535 0 96.7715 0H12.9031C10.5512 0 8.35077 0.63224 6.44975 1.73414C4.49102 2.86856 2.86054 4.50155 1.72787 6.4633C0.631268 8.36363 0 10.5674 0 12.923V106.614C0 113.753 5.7752 119.537 12.9031 119.537H21.1529V113.077H12.9031C9.33915 113.077 6.44975 110.183 6.44975 106.614C6.44975 103.044 9.33915 100.15 12.9031 100.15H93.5466C97.1106 100.15 100 97.2566 100 93.6871V41.9988C100 38.4293 97.1106 35.5355 93.5466 35.5355H38.7093C36.9273 35.5355 35.4845 36.9806 35.4845 38.7653V61.3815C35.4845 63.1662 36.9273 64.6113 38.7093 64.6113H67.7404C69.5224 64.6113 70.9653 66.0564 70.9653 67.8412C70.9653 69.6259 69.5224 71.071 67.7404 71.071H38.7093C33.3634 71.071 29.0311 66.732 29.0311 61.3779V38.7617C29.0311 33.4076 33.3634 29.0686 38.7093 29.0686V29.0758Z" fill="url(#grimmory-logo-grad)"/>
-            <path d="M96.7715 113.077H43.5539V119.537H96.7715C98.5535 119.537 99.9964 118.092 99.9964 116.307C99.9964 114.522 98.5535 113.077 96.7715 113.077Z" fill="url(#grimmory-logo-grad)"/>
-            <defs>
-              <linearGradient id="grimmory-logo-grad" x1="50" y1="0" x2="50" y2="120" gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stop-color="#fdba74"/>
-                <stop offset="100%" stop-color="#f97316"/>
-              </linearGradient>
-            </defs>
-          </svg>
-        </span>
-        <div class="brand-text">
-          <span class="brand-name">GRIMMORY</span>
-          <span class="brand-subtitle">KOMGA BRIDGE &middot; v{{ app_version }}</span>
-        </div>
-      </a>
-
-      {% if user %}
-        <nav class="header-nav" aria-label="Primary">
-          <button
-            class="header-menu-btn"
-            type="button"
-            popovertarget="header-nav-menu"
-            popovertargetaction="toggle"
-            aria-controls="header-nav-menu"
-          >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <line x1="3" y1="6" x2="21" y2="6"></line>
-              <line x1="3" y1="12" x2="21" y2="12"></line>
-              <line x1="3" y1="18" x2="21" y2="18"></line>
-            </svg>
-            <span>Menu</span>
-          </button>
-
-          <ul id="header-nav-menu" class="header-nav-links" popover="auto">
-            <li>
-              <a href="/admin" class="header-nav-link {% if active_page == 'dashboard' %}active{% endif %}" {% if active_page == 'dashboard' %}aria-current="page"{% endif %} title="Proxy Dashboard &amp; Book Search">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect x="3" y="3" width="7" height="7"></rect>
-                  <rect x="14" y="3" width="7" height="7"></rect>
-                  <rect x="14" y="14" width="7" height="7"></rect>
-                  <rect x="3" y="14" width="7" height="7"></rect>
-                </svg>
-                <span>Dashboard</span>
-              </a>
-            </li>
-            <li>
-              <a href="/stats" class="header-nav-link {% if active_page == 'stats' %}active{% endif %}" {% if active_page == 'stats' %}aria-current="page"{% endif %} title="Catalog &amp; Bridge Statistics">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <line x1="18" y1="20" x2="18" y2="10"></line>
-                  <line x1="12" y1="20" x2="12" y2="4"></line>
-                  <line x1="6" y1="20" x2="6" y2="14"></line>
-                </svg>
-                <span>Stats</span>
-              </a>
-            </li>
-            <li>
-              <a href="/pages" class="header-nav-link {% if active_page == 'pages' %}active{% endif %}" {% if active_page == 'pages' %}aria-current="page"{% endif %} title="Page Calculation Engine &amp; Errors">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-                  <polyline points="14 2 14 8 20 8"></polyline>
-                  <line x1="16" y1="13" x2="8" y2="13"></line>
-                  <line x1="16" y1="17" x2="8" y2="17"></line>
-                </svg>
-                <span>Pages</span>
-              </a>
-            </li>
-            <li>
-              <a href="/metadata" class="header-nav-link {% if active_page == 'metadata' %}active{% endif %}" {% if active_page == 'metadata' %}aria-current="page"{% endif %} title="Taxonomy Browser &amp; Metadata Rules">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"></path>
-                  <line x1="7" y1="7" x2="7.01" y2="7"></line>
-                </svg>
-                <span>Metadata</span>
-              </a>
-            </li>
-            <li>
-              <a href="/mapping" class="header-nav-link {% if active_page == 'mapping' %}active{% endif %}" {% if active_page == 'mapping' %}aria-current="page"{% endif %} title="External Metadata Mapping &amp; Approval Queue">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <circle cx="11" cy="11" r="8"></circle>
-                  <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
-                  <path d="M11 8v6"></path>
-                  <path d="M8 11h6"></path>
-                </svg>
-                <span>Mapping</span>
-              </a>
-            </li>
-            <li>
-              <a href="/users" class="header-nav-link {% if active_page == 'users' %}active{% endif %}" {% if active_page == 'users' %}aria-current="page"{% endif %} title="Connected Users & Readers">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
-                  <circle cx="9" cy="7" r="4"></circle>
-                  <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
-                  <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
-                </svg>
-                <span>Users</span>
-              </a>
-            </li>
-            <li>
-              <a href="/logs" class="header-nav-link {% if active_page == 'logs' %}active{% endif %}" {% if active_page == 'logs' %}aria-current="page"{% endif %} title="System &amp; Sync Logs">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <polyline points="4 17 10 11 4 5"></polyline>
-                  <line x1="12" y1="19" x2="20" y2="19"></line>
-                </svg>
-                <span>Logs</span>
-              </a>
-            </li>
-            <li>
-              <a href="/settings" class="header-nav-link {% if active_page == 'settings' %}active{% endif %}" {% if active_page == 'settings' %}aria-current="page"{% endif %} title="Configuration Settings">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <circle cx="12" cy="12" r="3"></circle>
-                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
-                </svg>
-                <span>Settings</span>
-              </a>
-            </li>
-          </ul>
-        </nav>
-
-        <div class="header-actions">
-          {% if grimmory_public_url or grimmory_url %}
-            <a href="{{ grimmory_public_url or grimmory_url }}" target="_blank" rel="noopener" class="header-link-grimmory" title="Open upstream Grimmory instance">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
-                <polyline points="15 3 21 3 21 9"></polyline>
-                <line x1="10" y1="14" x2="21" y2="3"></line>
-              </svg>
-              <span>Grimmory UI</span>
-            </a>
-          {% endif %}
-          <div class="user-pill" title="{{ user.username }}">
-            <span class="user-avatar" aria-hidden="true">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"></path>
-                <circle cx="12" cy="7" r="4"></circle>
-              </svg>
-            </span>
-            <span class="user-name">{{ user.username }}</span>
-          </div>
-          <a href="/admin/logout" class="header-logout-btn" title="Sign out of Admin session">Sign Out</a>
-        </div>
-      {% endif %}
-    </div>
-  </header>
   {% if user %}
   <script>
     (function () {
-      var header = document.querySelector(".app-header");
-      var inner = header && header.querySelector(".header-container");
-      var menu = document.getElementById("header-nav-menu");
-      var menuBtn = header && header.querySelector(".header-menu-btn");
-      if (!header || !inner || !menu || !menuBtn) return;
-
-      var hasNativePopover = Object.hasOwn(HTMLElement.prototype, "popover");
-      var lastWidth = 0;
-
-      function isMenuOpen() {
-        return hasNativePopover
-          ? menu.matches(":popover-open")
-          : menu.classList.contains(":popover-open");
-      }
-
-      function measure() {
-        var wasWide = header.classList.contains("is-wide");
-        var wasOpen = !wasWide && isMenuOpen();
-        var currentWidth = inner.clientWidth;
-
-        if (!wasWide && currentWidth > 0 && currentWidth <= lastWidth) {
-          return;
+      try {
+        if (localStorage.getItem("grimmory_sidebar_collapsed") === "1") {
+          document.documentElement.dataset.sidebarCollapsed = "true";
         }
-        lastWidth = currentWidth;
-
-        header.classList.add("is-measuring", "is-wide");
-        menu.removeAttribute("popover");
-        var fits = inner.scrollWidth <= inner.clientWidth + 1;
-
-        if (!fits) {
-          header.classList.remove("is-wide");
-          menu.setAttribute("popover", "auto");
-          if (wasOpen) {
-            if (hasNativePopover) {
-              try { menu.showPopover(); } catch (e) {}
-            } else {
-              menu.classList.add(":popover-open");
-            }
-          }
-        } else {
-          menu.classList.remove(":popover-open");
-        }
-
-        requestAnimationFrame(function () {
-          header.classList.remove("is-measuring");
-        });
-      }
-
-      if (!hasNativePopover) {
-        menuBtn.addEventListener("click", function () {
-          if (header.classList.contains("is-wide")) return;
-          menu.classList.toggle(":popover-open");
-        });
-        document.addEventListener("keydown", function (ev) {
-          if (ev.key === "Escape") menu.classList.remove(":popover-open");
-        });
-        document.addEventListener("click", function (ev) {
-          if (!header.classList.contains("is-wide") && !menu.contains(ev.target) && !menuBtn.contains(ev.target)) {
-            menu.classList.remove(":popover-open");
-          }
-        });
-      }
-
-      measure();
-      if (typeof ResizeObserver === "function") {
-        new ResizeObserver(measure).observe(inner);
-      } else {
-        window.addEventListener("resize", function () {
-          lastWidth = 0;
-          measure();
-        });
-      }
-      if (document.fonts && document.fonts.ready) {
-        document.fonts.ready.then(function () {
-          lastWidth = 0;
-          measure();
-        });
-      }
+      } catch (e) {}
     })();
   </script>
   {% endif %}
+</head>
+<body>
+{% if user %}
+  <div class="app-shell">
+    <!-- Mobile / Tablet Sticky Topbar -->
+    <header class="mobile-topbar">
+      <div class="mobile-topbar-left">
+        <button
+          id="sidebar-mobile-open"
+          class="sidebar-icon-btn"
+          type="button"
+          aria-label="Open navigation"
+          aria-controls="app-sidebar"
+          aria-expanded="false"
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="3" y1="6" x2="21" y2="6"></line>
+            <line x1="3" y1="12" x2="21" y2="12"></line>
+            <line x1="3" y1="18" x2="21" y2="18"></line>
+          </svg>
+        </button>
+        <a href="/admin" class="sidebar-brand mobile-topbar-brand">
+          <span class="brand-icon-wrap" aria-hidden="true">
+            <svg class="brand-logo" viewBox="0 0 100 126" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path d="M25.8062 106.614V113.077V119.537V126L32.2559 119.537L38.7093 126V119.537V113.077V106.614H25.8062Z" fill="#FF2126"/>
+              <path d="M38.7093 29.0758H96.7715C98.5535 29.0758 99.9964 27.6307 99.9964 25.846V3.22984C99.9964 1.44512 98.5535 0 96.7715 0H12.9031C10.5512 0 8.35077 0.63224 6.44975 1.73414C4.49102 2.86856 2.86054 4.50155 1.72787 6.4633C0.631268 8.36363 0 10.5674 0 12.923V106.614C0 113.753 5.7752 119.537 12.9031 119.537H21.1529V113.077H12.9031C9.33915 113.077 6.44975 110.183 6.44975 106.614C6.44975 103.044 9.33915 100.15 12.9031 100.15H93.5466C97.1106 100.15 100 97.2566 100 93.6871V41.9988C100 38.4293 97.1106 35.5355 93.5466 35.5355H38.7093C36.9273 35.5355 35.4845 36.9806 35.4845 38.7653V61.3815C35.4845 63.1662 36.9273 64.6113 38.7093 64.6113H67.7404C69.5224 64.6113 70.9653 66.0564 70.9653 67.8412C70.9653 69.6259 69.5224 71.071 67.7404 71.071H38.7093C33.3634 71.071 29.0311 66.732 29.0311 61.3779V38.7617C29.0311 33.4076 33.3634 29.0686 38.7093 29.0686V29.0758Z" fill="url(#mobile-grimmory-logo-grad)"/>
+              <path d="M96.7715 113.077H43.5539V119.537H96.7715C98.5535 119.537 99.9964 118.092 99.9964 116.307C99.9964 114.522 98.5535 113.077 96.7715 113.077Z" fill="url(#mobile-grimmory-logo-grad)"/>
+              <defs>
+                <linearGradient id="mobile-grimmory-logo-grad" x1="50" y1="0" x2="50" y2="120" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#fdba74"/>
+                  <stop offset="100%" stop-color="#f97316"/>
+                </linearGradient>
+              </defs>
+            </svg>
+          </span>
+          <span class="brand-name">GRIMMORY</span>
+        </a>
+      </div>
+      {% if grimmory_public_url or grimmory_url %}
+        <a href="{{ grimmory_public_url or grimmory_url }}" target="_blank" rel="noopener" class="sidebar-icon-btn" title="Open upstream Grimmory instance" aria-label="Open Grimmory UI">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+            <polyline points="15 3 21 3 21 9"></polyline>
+            <line x1="10" y1="14" x2="21" y2="3"></line>
+          </svg>
+        </a>
+      {% endif %}
+    </header>
 
-  <main class="page-container">
-    {% block content %}{% endblock %}
-  </main>
+    <!-- Collapsible Sidebar (Desktop Rail / Mobile Slide-In Drawer) -->
+    <aside id="app-sidebar" class="app-sidebar" popover="manual" role="dialog" aria-label="Navigation">
+      <div class="sidebar-scroller">
+        <div class="sidebar-sheet">
+          <div class="sidebar-header">
+            <a href="/admin" class="sidebar-brand" title="Grimmory Proxy Admin">
+              <span class="brand-icon-wrap" aria-hidden="true">
+                <svg class="brand-logo" viewBox="0 0 100 126" fill="none" xmlns="http://www.w3.org/2000/svg">
+                  <path d="M25.8062 106.614V113.077V119.537V126L32.2559 119.537L38.7093 126V119.537V113.077V106.614H25.8062Z" fill="#FF2126"/>
+                  <path d="M38.7093 29.0758H96.7715C98.5535 29.0758 99.9964 27.6307 99.9964 25.846V3.22984C99.9964 1.44512 98.5535 0 96.7715 0H12.9031C10.5512 0 8.35077 0.63224 6.44975 1.73414C4.49102 2.86856 2.86054 4.50155 1.72787 6.4633C0.631268 8.36363 0 10.5674 0 12.923V106.614C0 113.753 5.7752 119.537 12.9031 119.537H21.1529V113.077H12.9031C9.33915 113.077 6.44975 110.183 6.44975 106.614C6.44975 103.044 9.33915 100.15 12.9031 100.15H93.5466C97.1106 100.15 100 97.2566 100 93.6871V41.9988C100 38.4293 97.1106 35.5355 93.5466 35.5355H38.7093C36.9273 35.5355 35.4845 36.9806 35.4845 38.7653V61.3815C35.4845 63.1662 36.9273 64.6113 38.7093 64.6113H67.7404C69.5224 64.6113 70.9653 66.0564 70.9653 67.8412C70.9653 69.6259 69.5224 71.071 67.7404 71.071H38.7093C33.3634 71.071 29.0311 66.732 29.0311 61.3779V38.7617C29.0311 33.4076 33.3634 29.0686 38.7093 29.0686V29.0758Z" fill="url(#grimmory-logo-grad)"/>
+                  <path d="M96.7715 113.077H43.5539V119.537H96.7715C98.5535 119.537 99.9964 118.092 99.9964 116.307C99.9964 114.522 98.5535 113.077 96.7715 113.077Z" fill="url(#grimmory-logo-grad)"/>
+                  <defs>
+                    <linearGradient id="grimmory-logo-grad" x1="50" y1="0" x2="50" y2="120" gradientUnits="userSpaceOnUse">
+                      <stop offset="0%" stop-color="#fdba74"/>
+                      <stop offset="100%" stop-color="#f97316"/>
+                    </linearGradient>
+                  </defs>
+                </svg>
+              </span>
+              <div class="brand-text">
+                <span class="brand-name">GRIMMORY</span>
+                <span class="brand-subtitle">KOMGA BRIDGE &middot; v{{ app_version }}</span>
+              </div>
+            </a>
+
+            <button
+              id="sidebar-collapse-btn"
+              class="sidebar-icon-btn sidebar-collapse-btn"
+              type="button"
+              aria-label="Collapse sidebar"
+              aria-expanded="true"
+              title="Collapse sidebar"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+                <line x1="9" y1="3" x2="9" y2="21"></line>
+                <polyline points="15 9 12 12 15 15"></polyline>
+              </svg>
+            </button>
+
+            <button
+              id="sidebar-mobile-close"
+              class="sidebar-icon-btn sidebar-mobile-close"
+              type="button"
+              aria-label="Close navigation"
+              autofocus
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="18" y1="6" x2="6" y2="18"></line>
+                <line x1="6" y1="6" x2="18" y2="18"></line>
+              </svg>
+            </button>
+          </div>
+
+          <button type="button" id="btn-cmd-palette" class="sidebar-cmd-btn" title="Quick Jump &amp; Actions (Cmd/Ctrl+K)" aria-label="Open command palette">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <span class="sidebar-nav-label">Quick Jump</span>
+            <kbd class="cmd-kbd sidebar-nav-label">⌘K</kbd>
+          </button>
+
+          <nav class="sidebar-nav" aria-label="Primary">
+            <ul id="sidebar-nav-menu" class="sidebar-nav-list">
+              <li class="sidebar-nav-group" aria-hidden="true">Catalog</li>
+              <li>
+                <a href="/admin" class="sidebar-nav-link {% if active_page == 'dashboard' %}active{% endif %}" {% if active_page == 'dashboard' %}aria-current="page"{% endif %} title="Proxy Dashboard &amp; Book Search">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="3" width="7" height="7"></rect>
+                    <rect x="14" y="3" width="7" height="7"></rect>
+                    <rect x="14" y="14" width="7" height="7"></rect>
+                    <rect x="3" y="14" width="7" height="7"></rect>
+                  </svg>
+                  <span class="sidebar-nav-label">Dashboard</span>
+                </a>
+              </li>
+              <li>
+                <a href="/stats" class="sidebar-nav-link {% if active_page == 'stats' %}active{% endif %}" {% if active_page == 'stats' %}aria-current="page"{% endif %} title="Catalog &amp; Bridge Statistics">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="18" y1="20" x2="18" y2="10"></line>
+                    <line x1="12" y1="20" x2="12" y2="4"></line>
+                    <line x1="6" y1="20" x2="6" y2="14"></line>
+                  </svg>
+                  <span class="sidebar-nav-label">Stats</span>
+                </a>
+              </li>
+              <li>
+                <a href="/pages" class="sidebar-nav-link {% if active_page == 'pages' %}active{% endif %}" {% if active_page == 'pages' %}aria-current="page"{% endif %} title="Page Calculation Engine &amp; Errors">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                    <polyline points="14 2 14 8 20 8"></polyline>
+                    <line x1="16" y1="13" x2="8" y2="13"></line>
+                    <line x1="16" y1="17" x2="8" y2="17"></line>
+                  </svg>
+                  <span class="sidebar-nav-label">Pages</span>
+                </a>
+              </li>
+
+              <li class="sidebar-nav-group" aria-hidden="true">Metadata</li>
+              <li>
+                <a href="/metadata" class="sidebar-nav-link {% if active_page == 'metadata' %}active{% endif %}" {% if active_page == 'metadata' %}aria-current="page"{% endif %} title="Taxonomy Browser &amp; Metadata Rules">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"></path>
+                    <line x1="7" y1="7" x2="7.01" y2="7"></line>
+                  </svg>
+                  <span class="sidebar-nav-label">Metadata</span>
+                </a>
+              </li>
+              <li>
+                <a href="/mapping" class="sidebar-nav-link {% if active_page == 'mapping' %}active{% endif %}" {% if active_page == 'mapping' %}aria-current="page"{% endif %} title="External Metadata Mapping &amp; Approval Queue">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8"></circle>
+                    <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                    <path d="M11 8v6"></path>
+                    <path d="M8 11h6"></path>
+                  </svg>
+                  <span class="sidebar-nav-label">Mapping</span>
+                </a>
+              </li>
+
+              <li class="sidebar-nav-group" aria-hidden="true">System</li>
+              <li>
+                <a href="/users" class="sidebar-nav-link {% if active_page == 'users' %}active{% endif %}" {% if active_page == 'users' %}aria-current="page"{% endif %} title="Connected Users & Readers">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+                    <circle cx="9" cy="7" r="4"></circle>
+                    <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
+                    <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+                  </svg>
+                  <span class="sidebar-nav-label">Users</span>
+                </a>
+              </li>
+              <li>
+                <a href="/logs" class="sidebar-nav-link {% if active_page == 'logs' %}active{% endif %}" {% if active_page == 'logs' %}aria-current="page"{% endif %} title="System &amp; Sync Logs">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="4 17 10 11 4 5"></polyline>
+                    <line x1="12" y1="19" x2="20" y2="19"></line>
+                  </svg>
+                  <span class="sidebar-nav-label">Logs</span>
+                </a>
+              </li>
+              <li>
+                <a href="/settings" class="sidebar-nav-link {% if active_page == 'settings' %}active{% endif %}" {% if active_page == 'settings' %}aria-current="page"{% endif %} title="Configuration Settings">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="3"></circle>
+                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+                  </svg>
+                  <span class="sidebar-nav-label">Settings</span>
+                </a>
+              </li>
+            </ul>
+          </nav>
+
+          <div class="sidebar-footer">
+            <a id="sidebar-activity-pill" class="sidebar-activity-pill" href="/logs" style="display: none;" title="View active background task">
+              <span class="activity-dot" aria-hidden="true"></span>
+              <span class="sidebar-nav-label sidebar-activity-text">
+                <span id="sidebar-activity-label">Running</span>
+                <span id="sidebar-activity-meta" class="sidebar-activity-meta"></span>
+              </span>
+            </a>
+            {% if grimmory_public_url or grimmory_url %}
+              <a href="{{ grimmory_public_url or grimmory_url }}" target="_blank" rel="noopener" class="sidebar-ext-link" title="Open upstream Grimmory instance">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+                  <polyline points="15 3 21 3 21 9"></polyline>
+                  <line x1="10" y1="14" x2="21" y2="3"></line>
+                </svg>
+                <span class="sidebar-nav-label">Grimmory UI</span>
+              </a>
+            {% endif %}
+            <div class="sidebar-user-row">
+              <div class="sidebar-user-info" title="{{ user.username }}">
+                <span class="sidebar-user-avatar" aria-hidden="true">{{ user.username[:1] | upper }}</span>
+                <span class="sidebar-user-name">{{ user.username }}</span>
+              </div>
+              <a href="/admin/logout" class="sidebar-logout-btn" title="Sign out of Admin session" aria-label="Sign out">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+                  <polyline points="16 17 21 12 16 7"></polyline>
+                  <line x1="21" y1="12" x2="9" y2="12"></line>
+                </svg>
+                <span class="sidebar-nav-label">Sign Out</span>
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <div id="sidebar-backdrop-fallback" class="sidebar-backdrop-fallback" hidden></div>
+
+    <div id="toast-container" class="toast-container" role="status" aria-live="polite" aria-atomic="false"></div>
+
+    <div id="cmd-palette-modal" class="ui-modal-backdrop" style="display: none;" role="dialog" aria-modal="true" aria-label="Command Palette">
+      <div class="panel-card ui-modal-card cmd-palette-card">
+        <div class="cmd-palette-input-wrap">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <input type="search" id="cmd-palette-input" class="cmd-palette-input" placeholder="Jump to page, tab, action, or search books..." autocomplete="off">
+          <kbd class="cmd-kbd">Esc</kbd>
+        </div>
+        <div id="cmd-palette-list" class="cmd-palette-list"></div>
+        <div class="cmd-palette-footer">
+          <span>↑↓ Navigate</span>
+          <span>↵ Open</span>
+          <span>Esc Close</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="app-main">
+      <main class="page-container">
+{% else %}
+  <div class="login-shell">
+    <main class="page-container">
+{% endif %}
+        {% block content %}{% endblock %}
+{% if user %}
+      </main>
+    </div>
+  </div>
+{% else %}
+    </main>
+    <footer class="login-footer">
+      <span>GRIMMORY &middot; KOMGA BRIDGE &middot; v{{ app_version }}</span>
+    </footer>
+  </div>
+{% endif %}
+
+{% if user %}
+  <script>
+    (function () {
+      var STORAGE_KEY = "grimmory_sidebar_collapsed";
+      var root = document.documentElement;
+      var sidebar = document.getElementById("app-sidebar");
+      var scroller = sidebar && sidebar.querySelector(".sidebar-scroller");
+      var sheet = sidebar && sidebar.querySelector(".sidebar-sheet");
+      var collapseBtn = document.getElementById("sidebar-collapse-btn");
+      var openBtn = document.getElementById("sidebar-mobile-open");
+      var closeBtn = document.getElementById("sidebar-mobile-close");
+      var backdropFallback = document.getElementById("sidebar-backdrop-fallback");
+      var appMain = document.querySelector(".app-main");
+      var mobileTopbar = document.querySelector(".mobile-topbar");
+      if (!sidebar || !scroller || !sheet) return;
+
+      var mqMobile = window.matchMedia("(max-width: 960px)");
+      var hasPopover = typeof sidebar.showPopover === "function" && Object.hasOwn(HTMLElement.prototype, "popover");
+      var supportsScrollTimeline = typeof CSS !== "undefined" && CSS.supports && CSS.supports("animation-timeline: scroll()");
+      var supportsInitialTarget = typeof CSS !== "undefined" && CSS.supports && CSS.supports("scroll-initial-target", "nearest");
+
+      function syncCollapseBtn() {
+        if (!collapseBtn) return;
+        var collapsed = root.dataset.sidebarCollapsed === "true";
+        collapseBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+        var label = collapsed ? "Expand sidebar" : "Collapse sidebar";
+        collapseBtn.setAttribute("aria-label", label);
+        collapseBtn.setAttribute("title", label);
+      }
+
+      syncCollapseBtn();
+      requestAnimationFrame(function () {
+        root.classList.add("sidebar-ready");
+      });
+
+      if (collapseBtn) {
+        collapseBtn.addEventListener("click", function () {
+          var next = root.dataset.sidebarCollapsed !== "true";
+          if (next) root.dataset.sidebarCollapsed = "true";
+          else delete root.dataset.sidebarCollapsed;
+          try {
+            localStorage.setItem(STORAGE_KEY, next ? "1" : "0");
+          } catch (e) {}
+          syncCollapseBtn();
+        });
+      }
+
+      function setPageInert(isInert) {
+        if (appMain) appMain.inert = isInert;
+        if (mobileTopbar) mobileTopbar.inert = isInert;
+      }
+
+      function isDrawerOpen() {
+        return sidebar.hasAttribute("aria-modal");
+      }
+
+      function finalizeClose(restoreFocus) {
+        if (!isDrawerOpen()) return;
+        if (hasPopover) {
+          try { sidebar.hidePopover(); } catch (e) {}
+        } else {
+          sidebar.classList.remove("is-open");
+          if (backdropFallback) backdropFallback.hidden = true;
+        }
+        sidebar.style.setProperty("--drawer-backdrop", "0");
+        sidebar.removeAttribute("aria-modal");
+        setPageInert(false);
+        if (openBtn) {
+          openBtn.setAttribute("aria-expanded", "false");
+          if (restoreFocus && mqMobile.matches) {
+            try { openBtn.focus(); } catch (e) {}
+          }
+        }
+      }
+
+      function syncLayoutMode() {
+        if (mqMobile.matches) {
+          sidebar.setAttribute("role", "dialog");
+          if (hasPopover) sidebar.setAttribute("popover", "manual");
+          else sidebar.removeAttribute("popover");
+        } else {
+          finalizeClose(false);
+          sidebar.removeAttribute("popover");
+          sidebar.removeAttribute("role");
+          sidebar.removeAttribute("aria-modal");
+          sidebar.classList.remove("is-open");
+          if (backdropFallback) backdropFallback.hidden = true;
+          setPageInert(false);
+        }
+      }
+
+      syncLayoutMode();
+      if (typeof mqMobile.addEventListener === "function") {
+        mqMobile.addEventListener("change", syncLayoutMode);
+      } else if (typeof mqMobile.addListener === "function") {
+        mqMobile.addListener(syncLayoutMode);
+      }
+
+      async function openDrawer() {
+        if (!mqMobile.matches || isDrawerOpen()) return;
+        if (hasPopover) {
+          try { sidebar.showPopover(); } catch (e) {}
+        } else {
+          sidebar.classList.add("is-open");
+          if (backdropFallback) backdropFallback.hidden = false;
+        }
+        setPageInert(true);
+        sidebar.setAttribute("aria-modal", "true");
+        if (openBtn) openBtn.setAttribute("aria-expanded", "true");
+
+        if (!supportsInitialTarget) {
+          scroller.scrollTo({ left: scroller.offsetWidth, behavior: "instant" });
+          await new Promise(function (resolve) {
+            requestAnimationFrame(function () {
+              requestAnimationFrame(resolve);
+            });
+          });
+        }
+        scroller.scrollTo({ left: 0, behavior: "auto" });
+        if (!supportsScrollTimeline) {
+          sidebar.style.setProperty("--drawer-backdrop", "1");
+        }
+        if (!hasPopover && closeBtn) {
+          try { closeBtn.focus({ preventScroll: true }); } catch (e) {}
+        }
+      }
+
+      function closeDrawer() {
+        if (!isDrawerOpen()) return;
+        if (scroller.offsetWidth === 0 || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          finalizeClose(true);
+          return;
+        }
+        scroller.scrollTo({ left: scroller.offsetWidth, behavior: "auto" });
+      }
+
+      if (!supportsScrollTimeline) {
+        scroller.addEventListener("scroll", function () {
+          if (!mqMobile.matches || !sheet.offsetWidth) return;
+          var ratio = Math.max(0, Math.min(1, 1 - scroller.scrollLeft / sheet.offsetWidth));
+          sidebar.style.setProperty("--drawer-backdrop", String(ratio));
+        }, { passive: true });
+      }
+
+      if (typeof IntersectionObserver === "function") {
+        var visibleThreshold = 1 / Math.max(1, window.innerWidth);
+        var observer = new IntersectionObserver(
+          function (entries) {
+            if (!mqMobile.matches) return;
+            var entry = entries[entries.length - 1];
+            if (!entry) return;
+            if (entry.intersectionRatio < visibleThreshold) finalizeClose(true);
+            else if (entry.intersectionRatio >= 0.99 && isDrawerOpen() && openBtn) {
+              openBtn.setAttribute("aria-expanded", "true");
+            }
+          },
+          { root: sidebar, threshold: [visibleThreshold, 0.99] }
+        );
+        observer.observe(sheet);
+      }
+
+      if (openBtn) openBtn.addEventListener("click", openDrawer);
+      if (closeBtn) closeBtn.addEventListener("click", closeDrawer);
+      if (backdropFallback) backdropFallback.addEventListener("click", closeDrawer);
+
+      sidebar.addEventListener("click", function (ev) {
+        if (mqMobile.matches && isDrawerOpen() && !sheet.contains(ev.target)) {
+          closeDrawer();
+        }
+      });
+
+      document.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape" && mqMobile.matches && isDrawerOpen()) {
+          closeDrawer();
+        }
+      });
+
+      sidebar.querySelectorAll(".sidebar-nav-link").forEach(function (link) {
+        link.addEventListener("click", function () {
+          if (mqMobile.matches && isDrawerOpen()) {
+            finalizeClose(false);
+          }
+        });
+      });
+    })();
+
+    window.UrlState = {
+      read: function () {
+        return new URLSearchParams(window.location.search);
+      },
+      write: function (paramsObj, opts) {
+        opts = opts || {};
+        var replace = opts.replace !== false;
+        var preserveHash = Boolean(opts.preserveHash);
+        var keepOnly = Array.isArray(opts.keepOnly) ? opts.keepOnly : null;
+        var current = new URLSearchParams(window.location.search);
+        var next = new URLSearchParams();
+        if (keepOnly === null) {
+          current.forEach(function (v, k) { next.set(k, v); });
+        } else {
+          keepOnly.forEach(function (k) {
+            if (current.has(k)) next.set(k, current.get(k));
+          });
+        }
+        Object.keys(paramsObj || {}).forEach(function (k) {
+          var v = paramsObj[k];
+          if (v === null || v === undefined || v === "" || v === false) {
+            next.delete(k);
+          } else if (v === true) {
+            next.set(k, "1");
+          } else {
+            next.set(k, String(v));
+          }
+        });
+        var qs = next.toString();
+        var nextUrl = window.location.pathname + (qs ? "?" + qs : "") + (preserveHash ? window.location.hash : "");
+        var curUrl = window.location.pathname + window.location.search + window.location.hash;
+        if (nextUrl === curUrl) return;
+        if (replace) {
+          window.history.replaceState(null, "", nextUrl);
+        } else {
+          window.history.pushState(null, "", nextUrl);
+        }
+      },
+      setSelectIfValid: function (el, val) {
+        if (!el || val === null || val === undefined || val === "") return false;
+        var str = String(val);
+        var found = Array.prototype.some.call(el.options || [], function (o) {
+          return o.value === str;
+        });
+        if (found) el.value = str;
+        return found;
+      },
+    };
+
+    window.showToast = function (message, type, opts) {
+      var container = document.getElementById("toast-container");
+      if (!container || !message) return;
+      opts = opts || {};
+      var kind = type === "error" || type === "danger" ? "danger" : (type === "success" ? "success" : "info");
+      var duration = Number.isFinite(opts.duration) ? opts.duration : 4500;
+      while (container.children.length >= 4) {
+        container.removeChild(container.firstChild);
+      }
+      var toast = document.createElement("div");
+      toast.className = "toast-item toast-" + kind;
+      var msgSpan = document.createElement("span");
+      msgSpan.className = "toast-msg";
+      msgSpan.textContent = String(message);
+      var closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "toast-close";
+      closeBtn.setAttribute("aria-label", "Dismiss notification");
+      closeBtn.textContent = "×";
+      var dismiss = function () {
+        if (toast.parentNode) toast.parentNode.removeChild(toast);
+      };
+      closeBtn.addEventListener("click", dismiss);
+      toast.appendChild(msgSpan);
+      toast.appendChild(closeBtn);
+      container.appendChild(toast);
+      if (duration > 0) {
+        setTimeout(dismiss, duration);
+      }
+    };
+
+    window.copyToClipboard = async function (text, label) {
+      var val = String(text === null || text === undefined ? "" : text);
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(val);
+        } else {
+          var ta = document.createElement("textarea");
+          ta.value = val;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+        }
+        if (window.showToast) window.showToast(label || "Copied to clipboard", "success", { duration: 2400 });
+        return true;
+      } catch (e) {
+        if (window.showToast) window.showToast("Failed to copy to clipboard", "danger", { duration: 3000 });
+        return false;
+      }
+    };
+
+    (function () {
+      var pill = document.getElementById("sidebar-activity-pill");
+      var labelEl = document.getElementById("sidebar-activity-label");
+      var metaEl = document.getElementById("sidebar-activity-meta");
+      if (!pill) return;
+      var timer = null;
+
+      function schedule(ms) {
+        if (timer) clearTimeout(timer);
+        if (document.hidden) return;
+        timer = setTimeout(pollActivity, ms);
+      }
+
+      async function pollActivity() {
+        if (document.hidden) return;
+        try {
+          var res = await fetch("/admin/api/activity");
+          if (!res.ok) {
+            schedule(20000);
+            return;
+          }
+          var data = await res.json();
+          var jobs = Array.isArray(data.active_jobs) ? data.active_jobs : [];
+          if (data.any_running && jobs.length) {
+            var first = jobs[0];
+            pill.href = first.href || "/logs";
+            if (labelEl) {
+              labelEl.textContent = jobs.length > 1
+                ? first.label + " +" + (jobs.length - 1)
+                : first.label;
+            }
+            if (metaEl) metaEl.textContent = first.meta || "";
+            pill.title = jobs.map(function (j) { return j.meta ? j.label + " (" + j.meta + ")" : j.label; }).join(" · ");
+            pill.style.display = "flex";
+            schedule(5000);
+          } else {
+            pill.style.display = "none";
+            schedule(20000);
+          }
+        } catch (e) {
+          schedule(20000);
+        }
+      }
+
+      document.addEventListener("visibilitychange", function () {
+        if (!document.hidden) pollActivity();
+        else if (timer) { clearTimeout(timer); timer = null; }
+      });
+      pollActivity();
+    })();
+
+    (function () {
+      var modal = document.getElementById("cmd-palette-modal");
+      var input = document.getElementById("cmd-palette-input");
+      var listEl = document.getElementById("cmd-palette-list");
+      var openBtn = document.getElementById("btn-cmd-palette");
+      if (!modal || !input || !listEl) return;
+
+      var STATIC_ITEMS = [
+        { section: "Pages", label: "Dashboard", hint: "/admin", url: "/admin" },
+        { section: "Pages", label: "Stats", hint: "/stats", url: "/stats" },
+        { section: "Pages", label: "Pages Engine", hint: "/pages", url: "/pages" },
+        { section: "Pages", label: "Metadata & Rules", hint: "/metadata", url: "/metadata" },
+        { section: "Pages", label: "Metadata Mapping", hint: "/mapping", url: "/mapping" },
+        { section: "Pages", label: "Users", hint: "/users", url: "/users" },
+        { section: "Pages", label: "Logs", hint: "/logs", url: "/logs" },
+        { section: "Pages", label: "Settings", hint: "/settings", url: "/settings" },
+        { section: "Tabs", label: "Taxonomy Browser", hint: "Metadata", url: "/metadata?tab=taxonomy" },
+        { section: "Tabs", label: "Duplicate Finder", hint: "Metadata", url: "/metadata?tab=duplicates" },
+        { section: "Tabs", label: "Book Metadata Inspector", hint: "Metadata", url: "/metadata?tab=inspector" },
+        { section: "Tabs", label: "Manual Match Table", hint: "Mapping", url: "/mapping?mode=manual" },
+        { section: "Tabs", label: "Missing Series Books", hint: "Mapping", url: "/mapping?mode=missing" },
+        { section: "Tabs", label: "Metadata Rules Logs", hint: "Logs", url: "/logs?tab=metadata-rules" },
+        { section: "Tabs", label: "Rules Settings", hint: "Settings", url: "/settings#metadata-rules-settings" },
+        { section: "Tabs", label: "Mapping & Providers Settings", hint: "Settings", url: "/settings#mapping-providers-settings" },
+        {
+          section: "Actions",
+          label: "Trigger Catalog Sync",
+          hint: "POST /admin/api/sync",
+          run: async function () {
+            var res = await fetch("/admin/api/sync", { method: "POST" });
+            if (window.showToast) window.showToast(res.ok ? "Catalog sync triggered." : "Failed to trigger sync.", res.ok ? "success" : "danger");
+          },
+        },
+        {
+          section: "Actions",
+          label: "Trigger User Read Sync",
+          hint: "POST /admin/api/read-sync",
+          run: async function () {
+            var res = await fetch("/admin/api/read-sync", { method: "POST" });
+            if (window.showToast) window.showToast(res.ok ? "Read sync triggered." : "Failed to trigger read sync.", res.ok ? "success" : "danger");
+          },
+        },
+        {
+          section: "Actions",
+          label: "Run Rule Health Check",
+          hint: "Metadata",
+          run: function () {
+            var btn = document.getElementById("btn-rule-diagnostics");
+            if (btn) btn.click();
+            else window.location.href = "/metadata";
+          },
+        },
+        {
+          section: "Actions",
+          label: "Open Merge Rules",
+          hint: "Metadata",
+          run: function () {
+            var btn = document.getElementById("btn-merge-rules");
+            if (btn) btn.click();
+            else window.location.href = "/metadata";
+          },
+        },
+      ];
+
+      var visibleItems = [];
+      var activeIdx = 0;
+      var bookTimer = null;
+      var bookItems = [];
+
+      function renderPalette() {
+        var q = (input.value || "").trim().toLowerCase();
+        var matched = STATIC_ITEMS.filter(function (it) {
+          if (!q) return true;
+          return (it.label + " " + it.hint + " " + it.section).toLowerCase().indexOf(q) !== -1;
+        });
+        visibleItems = matched.concat(bookItems);
+        if (activeIdx >= visibleItems.length) activeIdx = Math.max(0, visibleItems.length - 1);
+        listEl.textContent = "";
+        if (!visibleItems.length) {
+          var empty = document.createElement("div");
+          empty.className = "cmd-palette-empty";
+          empty.textContent = "No matching pages, actions, or books.";
+          listEl.appendChild(empty);
+          return;
+        }
+        var lastSection = "";
+        visibleItems.forEach(function (it, idx) {
+          if (it.section !== lastSection) {
+            lastSection = it.section;
+            var sec = document.createElement("div");
+            sec.className = "cmd-palette-section";
+            sec.textContent = it.section;
+            listEl.appendChild(sec);
+          }
+          var row = document.createElement("button");
+          row.type = "button";
+          row.className = "cmd-palette-item" + (idx === activeIdx ? " is-active" : "");
+          var lbl = document.createElement("span");
+          lbl.textContent = it.label;
+          var hint = document.createElement("span");
+          hint.className = "cmd-palette-hint";
+          hint.textContent = it.hint || "";
+          row.appendChild(lbl);
+          row.appendChild(hint);
+          row.addEventListener("click", function () { activateItem(it); });
+          row.addEventListener("mouseenter", function () {
+            activeIdx = idx;
+            updateActiveHighlight();
+          });
+          listEl.appendChild(row);
+        });
+      }
+
+      function updateActiveHighlight() {
+        var btns = listEl.querySelectorAll(".cmd-palette-item");
+        btns.forEach(function (b, idx) {
+          b.classList.toggle("is-active", idx === activeIdx);
+        });
+      }
+
+      function activateItem(it) {
+        closePalette();
+        if (typeof it.run === "function") {
+          it.run();
+        } else if (it.url) {
+          window.location.href = it.url;
+        }
+      }
+
+      function openPalette() {
+        modal.style.display = "flex";
+        input.value = "";
+        bookItems = [];
+        activeIdx = 0;
+        renderPalette();
+        requestAnimationFrame(function () { input.focus(); });
+      }
+
+      function closePalette() {
+        modal.style.display = "none";
+      }
+
+      if (openBtn) openBtn.addEventListener("click", openPalette);
+      modal.addEventListener("click", function (ev) {
+        if (ev.target === modal) closePalette();
+      });
+
+      input.addEventListener("input", function () {
+        activeIdx = 0;
+        var q = (input.value || "").trim();
+        renderPalette();
+        clearTimeout(bookTimer);
+        if (q.length < 2) {
+          bookItems = [];
+          renderPalette();
+          return;
+        }
+        bookTimer = setTimeout(async function () {
+          try {
+            var res = await fetch("/admin/api/books/search?limit=6&query=" + encodeURIComponent(q));
+            if (!res.ok) return;
+            var data = await res.json();
+            if ((input.value || "").trim() !== q) return;
+            bookItems = (data.books || []).map(function (b) {
+              return {
+                section: "Books (Inspect)",
+                label: b.name || ("Book #" + b.id),
+                hint: "#" + b.id + (b.series_name ? " · " + b.series_name : ""),
+                url: "/metadata?tab=inspector&book=" + encodeURIComponent(String(b.id)),
+              };
+            });
+            renderPalette();
+          } catch (e) {}
+        }, 200);
+      });
+
+      input.addEventListener("keydown", function (ev) {
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          if (visibleItems.length) activeIdx = (activeIdx + 1) % visibleItems.length;
+          updateActiveHighlight();
+          var elA = listEl.querySelector(".cmd-palette-item.is-active");
+          if (elA) elA.scrollIntoView({ block: "nearest" });
+        } else if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          if (visibleItems.length) activeIdx = (activeIdx - 1 + visibleItems.length) % visibleItems.length;
+          updateActiveHighlight();
+          var elB = listEl.querySelector(".cmd-palette-item.is-active");
+          if (elB) elB.scrollIntoView({ block: "nearest" });
+        } else if (ev.key === "Enter") {
+          ev.preventDefault();
+          if (visibleItems[activeIdx]) activateItem(visibleItems[activeIdx]);
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          closePalette();
+        }
+      });
+
+      document.addEventListener("keydown", function (ev) {
+        if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
+          ev.preventDefault();
+          if (modal.style.display === "none") openPalette();
+          else closePalette();
+        }
+      });
+    })();
+  </script>
+{% endif %}
 
   {% block scripts %}{% endblock %}
 </body>

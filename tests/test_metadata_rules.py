@@ -2576,13 +2576,14 @@ async def test_taxonomy_auto_casing_and_case_duplicate_merging(tmp_path, monkeyp
 
             meta_page = await client.get("/metadata", headers=admin_headers)
             assert meta_page.status_code == 200
-            assert "meta-merge-case-dups" in meta_page.text
-            assert "meta-case-tag" in meta_page.text
-            assert "btn-save-normalization" in meta_page.text
+            assert "/settings#metadata-rules-settings" in meta_page.text
+            assert "meta-merge-case-dups" not in meta_page.text
+            assert "btn-save-normalization" not in meta_page.text
 
             settings_page = await client.get("/settings", headers=admin_headers)
             assert settings_page.status_code == 200
             assert "metadata_merge_case_duplicates" in settings_page.text
+            assert "metadata_clear_isbn10" in settings_page.text
             assert "mcm-tag" in settings_page.text
     finally:
         settings.config_path = orig_cfg_path
@@ -2833,6 +2834,7 @@ async def test_apply_all_rules_reconciles_live_grimmory_facets_even_with_stale_l
 
 @pytest.mark.asyncio
 async def test_clear_isbn10_rule_engine_service_and_api(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, patch
     from fastapi import FastAPI
     from httpx import ASGITransport, AsyncClient
     from unittest.mock import AsyncMock, patch
@@ -2938,11 +2940,12 @@ async def test_clear_isbn10_rule_engine_service_and_api(tmp_path, monkeypatch):
         patch("app.routers.admin_metadata.AuthService.get_current_user_optional", new=AsyncMock(return_value=admin)),
     ):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            # Verify /metadata renders the ISBN-10 cleanup controls
+            # Verify /metadata renders one-shot ISBN-10 cleanup controls (setting lives in /settings)
             html = await client.get("/metadata")
             assert html.status_code == 200
-            assert "meta-clear-isbn10" in html.text
+            assert "btn-clear-isbn10-local" in html.text
             assert "btn-clear-isbn10-grimmory" in html.text
+            assert "meta-clear-isbn10" not in html.text or "meta-clear-isbn10-lib" in html.text
 
             # Proxy-only clear on library 1 leaves library 2 untouched and skips upstream writeback
             r_local = await client.post(
@@ -2983,6 +2986,726 @@ async def test_clear_isbn10_rule_engine_service_and_api(tmp_path, monkeypatch):
             assert cfg_res.status_code == 200
             assert cfg_res.json()["config"]["metadata_clear_isbn10"] is True
             monkeypatch.setattr(settings, "config_path", orig_cfg)
+
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_metadata_rules_bulk_actions_filtered_preview_and_qol_ui(tmp_path, monkeypatch):
+    """Verify bulk rule actions, preview include_normalization/rule_id/search filters, and QoL UI markup."""
+    from unittest.mock import AsyncMock, patch
+    from fastapi import FastAPI
+    from app.routers.admin_metadata import get_admin_metadata_router
+    from app.services.metadata_rules import MetadataRuleService
+
+    db = Database(str(tmp_path / "rules_qol.db"))
+    await db.connect()
+    await db.upsert_libraries([
+        {"id": 1, "name": "Manga", "paths": [{"path": "/manga"}]},
+        {"id": 2, "name": "Novels", "paths": [{"path": "/novels"}]},
+    ])
+    await db.upsert_series_batch([
+        {"id": "1-m", "library_id": 1, "name": "Alpha Series", "slug": "alpha", "books_count": 1},
+        {"id": "2-n", "library_id": 2, "name": "Beta Series", "slug": "beta", "books_count": 1},
+    ])
+    await db.upsert_books_batch([
+        {
+            "id": 101,
+            "series_id": "1-m",
+            "library_id": 1,
+            "name": "Alpha Vol 1",
+            "number": 1.0,
+            "raw_json": json.dumps({"id": 101, "metadata": {"title": "Alpha Vol 1", "tags": ["SciFi"], "isbn10": "1111111111"}}),
+            "upstream_raw_json": json.dumps({"id": 101, "metadata": {"title": "Alpha Vol 1", "tags": ["SciFi"], "isbn10": "1111111111"}}),
+        },
+        {
+            "id": 202,
+            "series_id": "2-n",
+            "library_id": 2,
+            "name": "Beta Vol 1",
+            "number": 1.0,
+            "raw_json": json.dumps({"id": 202, "metadata": {"title": "Beta Vol 1", "tags": ["Fantasy"]}}),
+            "upstream_raw_json": json.dumps({"id": 202, "metadata": {"title": "Beta Vol 1", "tags": ["Fantasy"]}}),
+        },
+    ])
+
+    r1 = await db.create_metadata_rule({
+        "name": "Expand SciFi",
+        "enabled": True,
+        "source_field": "tag",
+        "match_type": "case_insensitive",
+        "match_pattern": "SciFi",
+        "action": "alias",
+        "target_value": "Science Fiction",
+    })
+    r2 = await db.create_metadata_rule({
+        "name": "Tag Fantasy",
+        "enabled": True,
+        "source_field": "tag",
+        "match_type": "case_insensitive",
+        "match_pattern": "Fantasy",
+        "action": "move_to",
+        "target_field": "genre",
+    })
+
+    rules_file = tmp_path / "metadata_rules.json"
+    monkeypatch.setattr(settings, "rules_path", str(rules_file))
+    monkeypatch.setattr(settings, "metadata_clear_isbn10", True)
+    monkeypatch.setattr(settings, "metadata_taxonomy_case_modes", {"tag": "lowercase"})
+
+    svc = MetadataRuleService(db)
+    app = FastAPI()
+    app.include_router(get_admin_metadata_router(db, svc))
+
+    admin = UserSession(
+        user_id=1,
+        username="admin",
+        token="tok-admin",
+        is_admin=True,
+        assigned_library_ids=[],
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+
+    with (
+        patch("app.routers.admin_metadata.require_admin_session", new=AsyncMock(return_value=admin)),
+        patch("app.routers.admin_metadata.AuthService.get_current_user_optional", new=AsyncMock(return_value=admin)),
+    ):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # 1. Verify QoL controls render and zero inline onclick=
+            page_res = await client.get("/metadata")
+            assert page_res.status_code == 200
+            for marker in (
+                "rules-search-input",
+                "rules-bulk-bar",
+                "rule-editor-modal",
+                "btn-test-single-rule",
+                "rule-template-select",
+                "multi-term-builder-box",
+                "preview-modal",
+                "preview-filter-rule",
+                "meta-source-datalist",
+            ):
+                assert marker in page_res.text, marker
+            assert "onclick=" not in page_res.text.lower()
+            js_text = Path("app/static/metadata.js").read_text(encoding="utf-8")
+            assert "onclick=" not in js_text.lower()
+
+            # 2. Preview with include_normalization=False excludes global casing/ISBN-10 noise
+            draft_res = await client.post(
+                "/admin/api/metadata/rules/preview",
+                json={
+                    "rules": [r1],
+                    "limit": 10,
+                    "include_normalization": False,
+                },
+            )
+            assert draft_res.status_code == 200
+            draft = draft_res.json()
+            assert draft["affected_books"] == 1
+            assert draft["sample_diffs"][0]["book_id"] == 101
+            assert draft["sample_diffs"][0]["after"]["tags"] == ["Science Fiction"]
+            assert draft["sample_diffs"][0]["after"]["isbn10"] == "1111111111"
+
+            # 3. Preview with rule_id and search filters
+            filt_res = await client.post(
+                "/admin/api/metadata/rules/preview",
+                json={"limit": 10, "rule_id": r2["id"], "search": "Beta"},
+            )
+            assert filt_res.status_code == 200
+            filt = filt_res.json()
+            assert filt["affected_books"] == 2
+            assert filt["filtered_affected_books"] == 1
+            assert [d["book_id"] for d in filt["sample_diffs"]] == [202]
+
+            # 4. Bulk disable, set_library, enable, delete
+            b_dis = await client.post(
+                "/admin/api/metadata/rules/bulk",
+                json={"action": "disable", "rule_ids": [r1["id"], r2["id"]]},
+            )
+            assert b_dis.status_code == 200
+            assert b_dis.json()["affected"] == 2
+            assert all(not r["enabled"] for r in b_dis.json()["rules"])
+
+            b_lib = await client.post(
+                "/admin/api/metadata/rules/bulk",
+                json={"action": "set_library", "rule_ids": [r1["id"]], "library_id": 2},
+            )
+            assert b_lib.status_code == 200
+            updated_r1 = next(r for r in b_lib.json()["rules"] if r["id"] == r1["id"])
+            assert updated_r1["library_id"] == 2
+
+            b_en = await client.post(
+                "/admin/api/metadata/rules/bulk",
+                json={"action": "enable", "rule_ids": [r1["id"]]},
+            )
+            assert b_en.status_code == 200
+            assert next(r for r in b_en.json()["rules"] if r["id"] == r1["id"])["enabled"] is True
+
+            b_del = await client.post(
+                "/admin/api/metadata/rules/bulk",
+                json={"action": "delete", "rule_ids": [r1["id"], r2["id"]]},
+            )
+            assert b_del.status_code == 200
+            assert b_del.json()["affected"] == 2
+            assert b_del.json()["rules"] == []
+            assert rules_file.exists()
+
+    await db.close()
+
+
+def test_merge_metadata_rules_engine_and_evaluation_parity():
+    """Verify safe rule merging semantics, conflict guards, idempotency, and evaluation parity."""
+    from app.services.metadata_rules import merge_metadata_rules
+
+    def _rule(rid, **kwargs):
+        base = {
+            "id": rid,
+            "name": f"Rule {rid}",
+            "enabled": True,
+            "source_field": "publisher",
+            "match_type": "case_insensitive",
+            "match_pattern": "foo",
+            "action": "alias",
+            "target_field": None,
+            "target_value": "Kodansha USA",
+            "age_rating": None,
+            "content_rating": None,
+            "age_rating_mode": "max",
+            "library_id": None,
+            "stop_on_match": False,
+            "conditions": [],
+        }
+        base.update(kwargs)
+        return base
+
+    # 1. Core alias merge + chaining + redundant branch + unrelated intervening rule
+    rules = [
+        _rule(1, match_pattern="Kodansha Comics", target_value="Kodansha USA"),
+        _rule(2, match_pattern="VIZ", target_value="VIZ Media"),
+        _rule(3, match_pattern="Kodansha Manga", target_value="Kodansha USA"),
+        _rule(4, match_pattern="Kodansha US", target_value="Kodansha USA"),
+        _rule(5, match_pattern="kodansha comics", target_value="Kodansha USA"),
+    ]
+    res = merge_metadata_rules(rules, merge_same_outcome=True)
+    assert res["original_count"] == 5
+    assert res["merged_count"] == 2
+    assert res["removed_count"] == 3
+    merged_k = res["rules"][0]
+    assert merged_k["id"] == 1
+    assert merged_k["match_type"] == "regex"
+    assert merged_k["match_pattern"] == "^(?:Kodansha Comics|Kodansha Manga|Kodansha US)$"
+    assert "Kodansha Comics / Kodansha Manga / Kodansha US" in merged_k["name"]
+    assert res["rules"][1]["id"] == 2
+
+    # Idempotency
+    res2 = merge_metadata_rules(res["rules"], merge_same_outcome=True)
+    assert res2["merged_groups"] == []
+    assert res2["removed_count"] == 0
+
+    # Evaluation parity before vs after merge
+    sample_books = [
+        {"id": 1, "metadata": {"title": "A", "publisher": "Kodansha Comics"}},
+        {"id": 2, "metadata": {"title": "B", "publisher": "kodansha manga"}},
+        {"id": 3, "metadata": {"title": "C", "publisher": "Kodansha US"}},
+        {"id": 4, "metadata": {"title": "D", "publisher": "Kodansha Comics Press"}},
+        {"id": 5, "metadata": {"title": "E", "publisher": "VIZ"}},
+    ]
+    for book in sample_books:
+        before = evaluate_book_rules(book, 1, rules, case_modes={}, merge_case_duplicates=False, clear_isbn10=False)
+        after = evaluate_book_rules(book, 1, res["rules"], case_modes={}, merge_case_duplicates=False, clear_isbn10=False)
+        assert before["after"] == after["after"]
+
+    # 2. Chaining into an already-merged regex + redundant literal absorbed
+    existing_regex = [
+        _rule(10, match_type="regex", match_pattern="^(?:Kodansha Comics|Kodansha Manga)$"),
+        _rule(11, match_pattern="Kodansha Comics"),
+        _rule(12, match_pattern="Kodansha US"),
+    ]
+    chained = merge_metadata_rules(existing_regex)
+    assert chained["merged_count"] == 1
+    assert chained["rules"][0]["match_pattern"] == "^(?:Kodansha Comics|Kodansha Manga|Kodansha US)$"
+
+    # 3. Regex metacharacter escaping
+    escaped_res = merge_metadata_rules([
+        _rule(20, source_field="tag", match_pattern="18+", action="set_age_rating", target_value=None, age_rating=18),
+        _rule(21, source_field="tag", match_pattern="(Adult)", action="set_age_rating", target_value=None, age_rating=18),
+        _rule(22, source_field="tag", match_pattern="VIZ Media, LLC.", action="set_age_rating", target_value=None, age_rating=18),
+    ])
+    assert escaped_res["merged_count"] == 1
+    assert escaped_res["rules"][0]["match_pattern"] == r"^(?:18\+|\(Adult\)|VIZ Media, LLC\.)$"
+    for tag_val in ("18+", "(Adult)", "VIZ Media, LLC."):
+        ev = evaluate_book_rules(
+            {"id": 1, "metadata": {"tags": [tag_val]}},
+            1,
+            escaped_res["rules"],
+            case_modes={},
+            merge_case_duplicates=False,
+            clear_isbn10=False,
+        )
+        assert ev["after"]["age_rating"] == 18
+
+    # 4. Exact duplicate removal (exact, not_exists, matches_book_authors)
+    dup_res = merge_metadata_rules([
+        _rule(30, source_field="tag", match_type="exact", match_pattern="NSFW", action="remove", target_value=None),
+        _rule(31, source_field="tag", match_type="exact", match_pattern="NSFW", action="remove", target_value=None),
+        _rule(32, source_field="language", match_type="not_exists", match_pattern="*", action="add_to", target_field="language", target_value="en"),
+        _rule(33, source_field="language", match_type="not_exists", match_pattern="*", action="add_to", target_field="language", target_value="en"),
+        _rule(34, source_field="tag", match_type="matches_book_authors", match_pattern="*", action="remove", target_value=None),
+        _rule(35, source_field="tag", match_type="matches_book_authors", match_pattern="*", action="remove", target_value=None),
+    ])
+    assert dup_res["merged_count"] == 3
+    assert dup_res["duplicates_removed"] == 3
+
+    # 5. Non-merging safety guards
+    non_merge_cases = [
+        # Different library_id
+        [_rule(40, match_pattern="A", library_id=1), _rule(41, match_pattern="B", library_id=2)],
+        # Different enabled
+        [_rule(42, match_pattern="A", enabled=True), _rule(43, match_pattern="B", enabled=False)],
+        # Different stop_on_match
+        [_rule(44, match_pattern="A", stop_on_match=True), _rule(45, match_pattern="B", stop_on_match=False)],
+        # Different conditions
+        [
+            _rule(46, match_pattern="A", conditions=[{"source_field": "tag", "match_type": "case_insensitive", "match_pattern": "manga"}]),
+            _rule(47, match_pattern="B", conditions=[]),
+        ],
+        # Different target_value
+        [_rule(48, match_pattern="A", target_value="X"), _rule(49, match_pattern="B", target_value="Y")],
+        # Distinct case-sensitive exact rules
+        [_rule(50, match_type="exact", match_pattern="Foo"), _rule(51, match_type="exact", match_pattern="Bar")],
+        # Backslash in target_value
+        [_rule(52, match_pattern="A", target_value=r"Pub\1"), _rule(53, match_pattern="B", target_value=r"Pub\1")],
+        # Ungrouped alternation regex ^foo|bar$
+        [_rule(54, match_type="regex", match_pattern="^foo|bar$"), _rule(55, match_pattern="baz")],
+        # Intervening conflict: a -> x, x -> y, b -> x
+        [
+            _rule(56, source_field="tag", match_pattern="a", target_value="x"),
+            _rule(57, source_field="tag", match_pattern="x", target_value="y"),
+            _rule(58, source_field="tag", match_pattern="b", target_value="x"),
+        ],
+    ]
+    for case in non_merge_cases:
+        out = merge_metadata_rules(case, merge_same_outcome=True)
+        assert out["removed_count"] == 0, case
+
+    # 6. contains & description merging + parity
+    contains_rm = merge_metadata_rules([
+        _rule(60, source_field="tag", match_type="contains", match_pattern="scanlat", action="remove", target_value=None),
+        _rule(61, source_field="tag", match_type="contains", match_pattern="watermark", action="remove", target_value=None),
+    ])
+    assert contains_rm["rules"][0]["match_pattern"] == "(?:scanlat|watermark)"
+
+    contains_alias = merge_metadata_rules([
+        _rule(62, source_field="publisher", match_type="contains", match_pattern="kodansha", action="alias", target_value="Kodansha USA"),
+        _rule(63, source_field="publisher", match_type="contains", match_pattern="kōdansha", action="alias", target_value="Kodansha USA"),
+    ])
+    assert contains_alias["rules"][0]["match_pattern"] == "^.*(?:kodansha|kōdansha).*$"
+    ca_book = {"id": 1, "metadata": {"publisher": "Published by Kodansha Ltd."}}
+    assert (
+        evaluate_book_rules(ca_book, 1, contains_alias["rules"], case_modes={}, merge_case_duplicates=False, clear_isbn10=False)["after"]["publisher"]
+        == "Kodansha USA"
+    )
+
+    desc_rules = [
+        _rule(64, source_field="description", match_type="case_insensitive", match_pattern="line one", action="remove", target_value=None),
+        _rule(65, source_field="description", match_type="case_insensitive", match_pattern="line two", action="remove", target_value=None),
+    ]
+    desc_merged = merge_metadata_rules(desc_rules)
+    assert desc_merged["rules"][0]["match_pattern"] == r"^\s*(?:line one|line two)\s*$"
+    d_book = {"id": 1, "metadata": {"description": "  Line One  \nKeep me\nLINE TWO"}}
+    assert (
+        evaluate_book_rules(d_book, 1, desc_rules, case_modes={}, merge_case_duplicates=False, clear_isbn10=False)["after"]
+        == evaluate_book_rules(d_book, 1, desc_merged["rules"], case_modes={}, merge_case_duplicates=False, clear_isbn10=False)["after"]
+    )
+
+    # 7. Subset target_rule_ids only merges eligible IDs
+    subset_res = merge_metadata_rules(
+        [
+            _rule(70, match_pattern="Kodansha Comics"),
+            _rule(71, match_pattern="Kodansha Manga"),
+            _rule(72, match_pattern="Kodansha US"),
+        ],
+        target_rule_ids={71, 72},
+    )
+    assert subset_res["merged_count"] == 2
+    assert subset_res["rules"][0]["id"] == 70
+    assert subset_res["rules"][1]["id"] == 71
+    assert subset_res["rules"][1]["match_pattern"] == "^(?:Kodansha Manga|Kodansha US)$"
+
+
+@pytest.mark.asyncio
+async def test_metadata_rules_merge_api_auto_merge_and_ui(tmp_path, monkeypatch):
+    """Verify /rules/merge dry_run & apply, auto_merge on create/import, and UI markup invariants."""
+    from unittest.mock import AsyncMock, patch
+    from fastapi import FastAPI
+    from app.routers.admin_metadata import get_admin_metadata_router
+    from app.services.metadata_rules import MetadataRuleService
+
+    db = Database(str(tmp_path / "rules_merge.db"))
+    await db.connect()
+
+    rules_file = tmp_path / "metadata_rules.json"
+    monkeypatch.setattr(settings, "rules_path", str(rules_file))
+
+    svc = MetadataRuleService(db)
+    app = FastAPI()
+    app.include_router(get_admin_metadata_router(db, svc))
+
+    admin = UserSession(
+        user_id=1,
+        username="admin",
+        token="tok-admin",
+        is_admin=True,
+        assigned_library_ids=[],
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+
+    with (
+        patch("app.routers.admin_metadata.require_admin_session", new=AsyncMock(return_value=admin)),
+        patch("app.routers.admin_metadata.AuthService.get_current_user_optional", new=AsyncMock(return_value=admin)),
+    ):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # UI markers + zero inline onclick=
+            page = await client.get("/metadata")
+            assert page.status_code == 200
+            for marker in ("btn-merge-rules", "btn-rules-bulk-merge", "rule-merge-modal", "rule-auto-merge"):
+                assert marker in page.text, marker
+            assert "onclick=" not in page.text.lower()
+            assert "onclick=" not in Path("app/static/metadata.js").read_text(encoding="utf-8").lower()
+
+            # Backwards-compatible create (auto_merge defaults to False)
+            c1 = await client.post("/admin/api/metadata/rules", json={
+                "name": "K1",
+                "source_field": "publisher",
+                "match_type": "case_insensitive",
+                "match_pattern": "Kodansha Comics",
+                "action": "alias",
+                "target_value": "Kodansha USA",
+            })
+            assert c1.status_code == 201
+            assert c1.json()["merged"] is False
+            r1_id = c1.json()["rule"]["id"]
+
+            c2 = await client.post("/admin/api/metadata/rules", json={
+                "name": "K2",
+                "source_field": "publisher",
+                "match_type": "case_insensitive",
+                "match_pattern": "Kodansha Manga",
+                "action": "alias",
+                "target_value": "Kodansha USA",
+            })
+            assert c2.status_code == 201
+            r2_id = c2.json()["rule"]["id"]
+            assert r2_id != r1_id
+
+            c3 = await client.post("/admin/api/metadata/rules", json={
+                "name": "K3",
+                "source_field": "publisher",
+                "match_type": "case_insensitive",
+                "match_pattern": "Kodansha US",
+                "action": "alias",
+                "target_value": "Kodansha USA",
+            })
+            r3_id = c3.json()["rule"]["id"]
+
+            # Dry-run merge does not mutate DB
+            dry = await client.post("/admin/api/metadata/rules/merge", json={"dry_run": True})
+            assert dry.status_code == 200
+            assert dry.json()["removed_count"] == 2
+            assert len(await db.get_metadata_rules()) == 3
+
+            # Subset merge only merges r2 and r3
+            sub = await client.post("/admin/api/metadata/rules/merge", json={
+                "dry_run": False,
+                "rule_ids": [r2_id, r3_id],
+            })
+            assert sub.status_code == 200
+            assert sub.json()["removed_count"] == 1
+            after_sub = await db.get_metadata_rules()
+            assert [r["id"] for r in after_sub] == [r1_id, r2_id]
+            assert after_sub[1]["match_pattern"] == "^(?:Kodansha Manga|Kodansha US)$"
+
+            # Full merge preserves r1_id and writes rules file
+            full = await client.post("/admin/api/metadata/rules/merge", json={"dry_run": False})
+            assert full.status_code == 200
+            assert full.json()["removed_count"] == 1
+            after_full = await db.get_metadata_rules()
+            assert len(after_full) == 1
+            assert after_full[0]["id"] == r1_id
+            assert after_full[0]["match_pattern"] == "^(?:Kodansha Comics|Kodansha Manga|Kodansha US)$"
+            assert rules_file.exists()
+
+            # Create with auto_merge=True merges into surviving rule or skips exact duplicate
+            dup_c = await client.post("/admin/api/metadata/rules", json={
+                "name": "Dup",
+                "source_field": "publisher",
+                "match_type": "case_insensitive",
+                "match_pattern": "Kodansha Comics",
+                "action": "alias",
+                "target_value": "Kodansha USA",
+                "auto_merge": True,
+            })
+            assert dup_c.status_code == 201
+            assert dup_c.json()["merged"] is True
+            assert dup_c.json()["merge_kind"] == "duplicate"
+            assert dup_c.json()["rule"]["id"] == r1_id
+
+            merge_c = await client.post("/admin/api/metadata/rules", json={
+                "name": "K4",
+                "source_field": "publisher",
+                "match_type": "case_insensitive",
+                "match_pattern": "Kodansha Europe",
+                "action": "alias",
+                "target_value": "Kodansha USA",
+                "auto_merge": True,
+            })
+            assert merge_c.status_code == 201
+            assert merge_c.json()["merged"] is True
+            assert merge_c.json()["merge_kind"] == "same_outcome"
+            assert merge_c.json()["rule"]["id"] == r1_id
+            assert merge_c.json()["rule"]["match_pattern"] == "^(?:Kodansha Comics|Kodansha Manga|Kodansha US|Kodansha Europe)$"
+
+            # Import with auto_merge=True merges imported rules automatically
+            imp = await client.post("/admin/api/metadata/rules/import", json={
+                "mode": "append",
+                "auto_merge": True,
+                "rules": [
+                    {
+                        "name": "Imp 1",
+                        "source_field": "publisher",
+                        "match_type": "case_insensitive",
+                        "match_pattern": "Kodansha JP",
+                        "action": "alias",
+                        "target_value": "Kodansha USA",
+                    },
+                    {
+                        "name": "Imp 2",
+                        "source_field": "publisher",
+                        "match_type": "case_insensitive",
+                        "match_pattern": "Kodansha Digital",
+                        "action": "alias",
+                        "target_value": "Kodansha USA",
+                    },
+                ],
+            })
+            assert imp.status_code == 200
+            assert imp.json()["removed_count"] == 2
+            assert len(imp.json()["rules"]) == 1
+            assert "Kodansha JP|Kodansha Digital" in imp.json()["rules"][0]["match_pattern"]
+
+    await db.close()
+
+
+def test_split_merged_rule_and_diagnostics_unit():
+    """Verify split_merged_rule() and diagnose_metadata_rules() static/dead-rule checks."""
+    from app.services.metadata_rules import diagnose_metadata_rules, split_merged_rule
+
+    merged = {
+        "id": 1,
+        "name": "K",
+        "enabled": True,
+        "source_field": "publisher",
+        "match_type": "regex",
+        "match_pattern": r"^(?:Kodansha Comics|VIZ Media, LLC\.)$",
+        "action": "alias",
+        "target_field": None,
+        "target_value": "Merged Pub",
+        "age_rating": None,
+        "content_rating": None,
+        "age_rating_mode": "max",
+        "library_id": None,
+        "stop_on_match": False,
+        "conditions": [],
+    }
+    split_out = split_merged_rule(merged)
+    assert split_out is not None
+    assert len(split_out) == 2
+    assert split_out[0]["match_type"] == "case_insensitive"
+    assert split_out[0]["match_pattern"] == "Kodansha Comics"
+    assert split_out[1]["match_type"] == "case_insensitive"
+    assert split_out[1]["match_pattern"] == "VIZ Media, LLC."
+
+    assert split_merged_rule({**merged, "match_type": "case_insensitive", "match_pattern": "Solo"}) is None
+
+    diag = diagnose_metadata_rules(
+        [
+            {"id": 1, "name": "A->B", "enabled": True, "source_field": "tag", "match_type": "case_insensitive", "match_pattern": "A", "action": "alias", "target_value": "B", "stop_on_match": False, "library_id": None},
+            {"id": 2, "name": "B->A", "enabled": True, "source_field": "tag", "match_type": "case_insensitive", "match_pattern": "B", "action": "alias", "target_value": "A", "stop_on_match": False, "library_id": None},
+            {"id": 3, "name": "Stop", "enabled": True, "source_field": "tag", "match_type": "contains", "match_pattern": "nsfw", "action": "set_age_rating", "age_rating": 18, "stop_on_match": True, "library_id": None},
+            {"id": 4, "name": "Shadowed", "enabled": True, "source_field": "tag", "match_type": "case_insensitive", "match_pattern": "nsfw_art", "action": "remove", "stop_on_match": False, "library_id": None},
+            {"id": 5, "name": "Dead", "enabled": True, "source_field": "tag", "match_type": "case_insensitive", "match_pattern": "nonexistent", "action": "remove", "stop_on_match": False, "library_id": None},
+        ],
+        match_counts_by_rule={1: 3, 2: 2, 3: 5, 4: 0, 5: 0},
+    )
+    kinds = {i["kind"] for i in diag["issues"]}
+    assert "circular_alias" in kinds
+    assert "shadowed_rule" in kinds
+    assert "zero_matches" in kinds
+    assert diag["summary"]["zero_match_rule_ids"] == [4, 5]
+
+
+@pytest.mark.asyncio
+async def test_metadata_qol_split_history_diagnostics_inspector_and_scoped_apply(tmp_path, monkeypatch):
+    """Verify split, history/restore, diagnostics, book inspector, scoped apply, and UI markers."""
+    from unittest.mock import AsyncMock, patch
+    from fastapi import FastAPI
+    from app.routers.admin_metadata import get_admin_metadata_router
+    from app.services.metadata_rules import MetadataRuleService
+
+    db = Database(str(tmp_path / "rules_qol_extra.db"))
+    await db.connect()
+    await db.upsert_libraries([
+        {"id": 1, "name": "Manga", "paths": [{"path": "/manga"}]},
+        {"id": 2, "name": "Novels", "paths": [{"path": "/novels"}]},
+    ])
+    await db.upsert_series_batch([
+        {"id": "1-a", "library_id": 1, "name": "Series A", "slug": "series-a", "books_count": 1},
+        {"id": "2-b", "library_id": 2, "name": "Series B", "slug": "series-b", "books_count": 1},
+    ])
+    await db.upsert_books_batch([
+        {
+            "id": 11,
+            "series_id": "1-a",
+            "library_id": 1,
+            "name": "Book A1",
+            "number": 1.0,
+            "raw_json": json.dumps({"id": 11, "metadata": {"title": "Book A1", "tags": ["scifi"], "publisher": "Kodansha Comics"}}),
+            "upstream_raw_json": json.dumps({"id": 11, "metadata": {"title": "Book A1", "tags": ["scifi"], "publisher": "Kodansha Comics"}}),
+        },
+        {
+            "id": 22,
+            "series_id": "2-b",
+            "library_id": 2,
+            "name": "Book B1",
+            "number": 1.0,
+            "raw_json": json.dumps({"id": 22, "metadata": {"title": "Book B1", "tags": ["scifi"], "publisher": "Kodansha Manga"}}),
+            "upstream_raw_json": json.dumps({"id": 22, "metadata": {"title": "Book B1", "tags": ["scifi"], "publisher": "Kodansha Manga"}}),
+        },
+    ])
+    await db.upsert_target_provider_link(
+        target_type="book",
+        target_id="11",
+        provider="mangabaka",
+        external_id="mb-11",
+        url="https://mangabaka.org/11",
+        confidence=0.98,
+        proposed_metadata={},
+    )
+
+    monkeypatch.setattr(settings, "rules_path", str(tmp_path / "metadata_rules.json"))
+    monkeypatch.setattr(settings, "metadata_clear_isbn10", False)
+    monkeypatch.setattr(settings, "metadata_merge_case_duplicates", False)
+    monkeypatch.setattr(settings, "metadata_taxonomy_case_modes", {})
+
+    r_merged = await db.create_metadata_rule({
+        "name": "Kodansha Merged",
+        "enabled": True,
+        "source_field": "publisher",
+        "match_type": "regex",
+        "match_pattern": "^(?:Kodansha Comics|Kodansha Manga)$",
+        "action": "alias",
+        "target_value": "Kodansha USA",
+    })
+    r_tag = await db.create_metadata_rule({
+        "name": "SciFi Tag",
+        "enabled": True,
+        "source_field": "tag",
+        "match_type": "case_insensitive",
+        "match_pattern": "scifi",
+        "action": "alias",
+        "target_value": "Science Fiction",
+    })
+
+    svc = MetadataRuleService(db)
+    app = FastAPI()
+    app.include_router(get_admin_metadata_router(db, svc))
+    admin = UserSession(
+        user_id=1,
+        username="admin",
+        token="tok-admin",
+        is_admin=True,
+        assigned_library_ids=[],
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+
+    with (
+        patch("app.routers.admin_metadata.require_admin_session", new=AsyncMock(return_value=admin)),
+        patch("app.routers.admin_metadata.AuthService.get_current_user_optional", new=AsyncMock(return_value=admin)),
+    ):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # 1. UI markers + zero inline onclick=
+            page = await client.get("/metadata")
+            assert page.status_code == 200
+            for marker in (
+                "meta-apply-library",
+                "btn-rule-diagnostics",
+                "btn-rule-history",
+                "tax-bulk-bar",
+                "tab-panel-inspector",
+                "regex-chips-editor",
+                "btn-split-rule",
+                "rule-diagnostics-modal",
+                "rule-history-modal",
+            ):
+                assert marker in page.text, marker
+            assert "onclick=" not in page.text.lower()
+            assert "onclick=" not in Path("app/static/metadata.js").read_text(encoding="utf-8").lower()
+
+            # 2. Scoped apply by library_id only updates library 1
+            sc = await client.post("/admin/api/metadata/rules/apply", json={"writeback": False, "sync": True, "library_id": 1})
+            assert sc.status_code == 200
+            assert sc.json()["total_books"] == 1
+            b11 = await db.get_book_for_inspection(11)
+            b22 = await db.get_book_for_inspection(22)
+            assert json.loads(b11["raw_json"])["metadata"]["publisher"] == "Kodansha USA"
+            assert json.loads(b22["raw_json"])["metadata"]["publisher"] == "Kodansha Manga"
+
+            # 3. Book inspector returns step-by-step trace & linked external providers
+            insp = await client.get("/admin/api/metadata/inspect/11")
+            assert insp.status_code == 200
+            insp_data = insp.json()
+            assert insp_data["book"]["id"] == 11
+            assert len(insp_data["trace"]["steps"]) == 2
+            assert insp_data["provider_links"]["book"][0]["provider"] == "mangabaka"
+
+            # 4. Split merged rule records a snapshot and produces 2 rules at the same position
+            sp = await client.post(f"/admin/api/metadata/rules/{r_merged['id']}/split")
+            assert sp.status_code == 200
+            assert sp.json()["split_count"] == 2
+            assert len(sp.json()["rules"]) == 3
+            assert sp.json()["rules"][0]["match_pattern"] == "Kodansha Comics"
+            assert sp.json()["rules"][1]["match_pattern"] == "Kodansha Manga"
+
+            # 5. History lists snapshot & restore rolls back cleanly
+            hist = await client.get("/admin/api/metadata/rules/history")
+            assert hist.status_code == 200
+            snaps = hist.json()["snapshots"]
+            assert len(snaps) >= 1
+            snap_id = snaps[0]["id"]
+            rest = await client.post(f"/admin/api/metadata/rules/history/{snap_id}/restore")
+            assert rest.status_code == 200
+            assert rest.json()["restored_count"] == 2
+
+            # 6. Diagnostics detects zero-match rule
+            await db.create_metadata_rule({
+                "name": "Unused",
+                "enabled": True,
+                "source_field": "tag",
+                "match_type": "case_insensitive",
+                "match_pattern": "never-exists",
+                "action": "remove",
+            })
+            diag = await client.post("/admin/api/metadata/rules/diagnostics", json={"include_catalog_scan": True})
+            assert diag.status_code == 200
+            assert len(diag.json()["summary"]["zero_match_rule_ids"]) == 1
+
+            # 7. Scoped apply by rule_id updates book 22 without breaking other rules
+            restored_tag_id = next(r["id"] for r in rest.json()["rules"] if r["match_pattern"] == "scifi")
+            sr = await client.post("/admin/api/metadata/rules/apply", json={"writeback": False, "sync": True, "rule_id": restored_tag_id})
+            assert sr.status_code == 200
+            b22_after = await db.get_book_for_inspection(22)
+            assert json.loads(b22_after["raw_json"])["metadata"]["tags"] == ["Science Fiction"]
+            assert json.loads(b22_after["raw_json"])["metadata"]["publisher"] == "Kodansha USA"
 
     await db.close()
 

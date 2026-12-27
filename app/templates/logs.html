@@ -3,34 +3,34 @@
 {% block title %}System & Sync Logs - Grimmory Proxy Admin{% endblock %}
 
 {% block content %}
-<div style="max-width: 1200px; margin: 0 auto;">
-  <div style="margin-bottom: 1.5rem; display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 1rem;">
-    <div>
-      <h1 style="font-size: 1.5rem; font-weight: 800; color: var(--color-text-strong); display: flex; align-items: center; gap: 0.6rem;">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+<div class="page-shell">
+  <div class="page-header">
+    <div class="page-header-main">
+      <h1 class="page-title">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <polyline points="4 17 10 11 4 5"></polyline>
           <line x1="12" y1="19" x2="20" y2="19"></line>
         </svg>
         <span>Live System & Background Sync Logs</span>
       </h1>
-      <p style="color: var(--color-text-muted); font-size: 0.875rem; margin-top: 0.25rem;">
+      <p class="page-subtitle">
         Real-time operational streams retaining the last <strong>200 lines</strong> for background tasks and proxy activity.
       </p>
     </div>
 
-    <div style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
-      <label style="display: flex; align-items: center; gap: 0.4rem; font-size: 0.825rem; color: var(--color-text-muted); cursor: pointer; user-select: none;">
-        <input type="checkbox" id="auto-scroll-toggle" checked style="accent-color: var(--color-primary);">
-        <span>Auto-scroll to bottom</span>
+    <div class="page-actions">
+      <label class="checkbox-inline" style="margin-inline-end: 0.25rem;">
+        <input type="checkbox" id="auto-scroll-toggle" checked>
+        <span>Auto-scroll</span>
       </label>
-      <button onclick="pollLogsNow()" class="btn btn-ghost btn-sm" title="Refresh logs immediately">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <button type="button" onclick="pollLogsNow()" class="btn btn-secondary btn-sm" title="Refresh logs immediately">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/>
         </svg>
         <span>Refresh</span>
       </button>
-      <button onclick="clearActiveLogs()" class="btn btn-danger-ghost btn-sm" title="Clear logs in current tab">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <button type="button" onclick="clearActiveLogs()" class="btn btn-danger-ghost btn-sm" title="Clear logs in current tab">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <polyline points="3 6 5 6 21 6"></polyline>
           <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
         </svg>
@@ -40,40 +40,38 @@
   </div>
 
   <!-- Log Category Tabs -->
-  <div style="display: flex; gap: 0.5rem; margin-bottom: 1rem; border-bottom: 1px solid var(--color-border); padding-bottom: 0.5rem; flex-wrap: wrap;">
-    <button id="tab-btn-sync" onclick="selectLogTab('sync')" class="btn btn-ghost btn-sm active">
+  <div class="tab-bar" role="tablist" aria-label="Log streams">
+    <button type="button" id="tab-btn-sync" role="tab" aria-selected="true" onclick="selectLogTab('sync')" class="tab-btn active">
       <span>Catalog Metadata Sync</span>
-      <span id="sync-log-badge" class="brand-badge" style="font-size: 0.68rem; padding: 0.1rem 0.4rem;">{{ sync_logs|length }}/200</span>
+      <span id="sync-log-badge" class="tab-count">{{ sync_logs|length }}/200</span>
     </button>
-    <button id="tab-btn-read-sync" onclick="selectLogTab('read-sync')" class="btn btn-ghost btn-sm">
+    <button type="button" id="tab-btn-read-sync" role="tab" aria-selected="false" onclick="selectLogTab('read-sync')" class="tab-btn">
       <span>User Read Progress Sync</span>
-      <span id="read-sync-log-badge" class="brand-badge" style="font-size: 0.68rem; padding: 0.1rem 0.4rem;">{{ read_sync_logs|length }}/200</span>
+      <span id="read-sync-log-badge" class="tab-count">{{ read_sync_logs|length }}/200</span>
     </button>
-    <button id="tab-btn-proxy" onclick="selectLogTab('proxy')" class="btn btn-ghost btn-sm">
+    <button type="button" id="tab-btn-proxy" role="tab" aria-selected="false" onclick="selectLogTab('proxy')" class="tab-btn">
       <span>Proxy Server & API</span>
-      <span id="proxy-log-badge" class="brand-badge" style="font-size: 0.68rem; padding: 0.1rem 0.4rem;">{{ proxy_logs|length }}/200</span>
+      <span id="proxy-log-badge" class="tab-count">{{ proxy_logs|length }}/200</span>
     </button>
-    <button id="tab-btn-page-calc" onclick="selectLogTab('page-calc')" class="btn btn-ghost btn-sm">
+    <button type="button" id="tab-btn-page-calc" role="tab" aria-selected="false" onclick="selectLogTab('page-calc')" class="tab-btn">
       <span>Page Calculation & Errors</span>
-      <span id="page-calc-log-badge" class="brand-badge" style="font-size: 0.68rem; padding: 0.1rem 0.4rem;">{{ page_calc_logs|length }}/200</span>
+      <span id="page-calc-log-badge" class="tab-count">{{ page_calc_logs|length }}/200</span>
     </button>
-    <button id="tab-btn-metadata-rules" onclick="selectLogTab('metadata-rules')" class="btn btn-ghost btn-sm">
+    <button type="button" id="tab-btn-metadata-rules" role="tab" aria-selected="false" onclick="selectLogTab('metadata-rules')" class="tab-btn">
       <span>Metadata Rules</span>
-      <span id="metadata-rules-log-badge" class="brand-badge" style="font-size: 0.68rem; padding: 0.1rem 0.4rem;">{{ (metadata_rules_logs or [])|length }}/200</span>
+      <span id="metadata-rules-log-badge" class="tab-count">{{ (metadata_rules_logs or [])|length }}/200</span>
     </button>
   </div>
 
   <!-- Terminal Window Container -->
-  <div class="panel-card" style="padding: 0; overflow: hidden; background: #0c0c0e; border: 1px solid rgba(255, 255, 255, 0.08); margin-bottom: 2rem;">
-    <div style="background: #141418; padding: 0.6rem 1rem; border-bottom: 1px solid rgba(255, 255, 255, 0.05); display: flex; justify-content: space-between; align-items: center;">
-      <div style="display: flex; align-items: center; gap: 0.45rem;">
-        <span style="width: 10px; height: 10px; border-radius: 50%; background: #ef4444; display: inline-block;"></span>
-        <span style="width: 10px; height: 10px; border-radius: 50%; background: #f59e0b; display: inline-block;"></span>
-        <span style="width: 10px; height: 10px; border-radius: 50%; background: #22c55e; display: inline-block;"></span>
-        <span id="terminal-tab-title" style="margin-left: 0.6rem; font-family: monospace; font-size: 0.8rem; color: var(--color-text-muted);">stream: metadata_sync.log</span>
-      </div>
-      <div style="font-size: 0.75rem; color: var(--color-text-muted); font-family: monospace;">
-        Ring buffer limit: 200 lines
+  <div class="panel-card" style="padding: 0; overflow: hidden; background: #0c0c0e; border: 1px solid var(--color-border);">
+    <div style="background: var(--color-app); padding: 0.6rem 1rem; border-bottom: 1px solid var(--color-border-subtle); display: flex; justify-content: space-between; align-items: center;">
+      <span id="terminal-tab-title" style="font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.8rem; color: var(--color-text-secondary);">stream: metadata_sync.log</span>
+      <div style="display: flex; align-items: center; gap: 0.65rem;">
+        <span style="font-size: 0.75rem; color: var(--color-text-muted); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;">
+          Ring buffer limit: 200 lines
+        </span>
+        <button type="button" id="btn-copy-logs" class="btn btn-ghost btn-sm">Copy Logs</button>
       </div>
     </div>
 
@@ -100,24 +98,41 @@ let cachedLogs = {
   "metadata-rules": {{ (metadata_rules_logs or []) | tojson }}
 };
 
-function selectLogTab(tabName) {
-  currentLogTab = tabName;
-  document.getElementById("tab-btn-sync").className = "btn btn-ghost btn-sm" + (tabName === "sync" ? " active" : "");
-  document.getElementById("tab-btn-read-sync").className = "btn btn-ghost btn-sm" + (tabName === "read-sync" ? " active" : "");
-  document.getElementById("tab-btn-proxy").className = "btn btn-ghost btn-sm" + (tabName === "proxy" ? " active" : "");
-  const pageCalcBtn = document.getElementById("tab-btn-page-calc");
-  if (pageCalcBtn) pageCalcBtn.className = "btn btn-ghost btn-sm" + (tabName === "page-calc" ? " active" : "");
-  const metaRulesBtn = document.getElementById("tab-btn-metadata-rules");
-  if (metaRulesBtn) metaRulesBtn.className = "btn btn-ghost btn-sm" + (tabName === "metadata-rules" ? " active" : "");
+const VALID_LOG_TABS = ["sync", "read-sync", "proxy", "page-calc", "metadata-rules"];
+
+function selectLogTab(tabName, { syncUrl = true, push = true } = {}) {
+  const validTab = VALID_LOG_TABS.includes(tabName) ? tabName : "sync";
+  currentLogTab = validTab;
+  const tabMap = {
+    "sync": "tab-btn-sync",
+    "read-sync": "tab-btn-read-sync",
+    "proxy": "tab-btn-proxy",
+    "page-calc": "tab-btn-page-calc",
+    "metadata-rules": "tab-btn-metadata-rules",
+  };
+  Object.entries(tabMap).forEach(([key, id]) => {
+    const btn = document.getElementById(id);
+    if (!btn) return;
+    const isActive = key === validTab;
+    btn.className = "tab-btn" + (isActive ? " active" : "");
+    btn.setAttribute("aria-selected", isActive ? "true" : "false");
+  });
 
   const titleEl = document.getElementById("terminal-tab-title");
   if (titleEl) {
     let streamName = "metadata_sync.log";
-    if (tabName === "read-sync") streamName = "user_read_sync.log";
-    else if (tabName === "proxy") streamName = "proxy_server.log";
-    else if (tabName === "page-calc") streamName = "page_calculator.log";
-    else if (tabName === "metadata-rules") streamName = "metadata_rules.log";
+    if (validTab === "read-sync") streamName = "user_read_sync.log";
+    else if (validTab === "proxy") streamName = "proxy_server.log";
+    else if (validTab === "page-calc") streamName = "page_calculator.log";
+    else if (validTab === "metadata-rules") streamName = "metadata_rules.log";
     titleEl.innerText = "stream: " + streamName;
+  }
+
+  if (syncUrl && window.UrlState) {
+    window.UrlState.write(
+      { tab: validTab !== "sync" ? validTab : null },
+      { replace: !push, keepOnly: [] }
+    );
   }
 
   renderLogs();
@@ -197,6 +212,28 @@ async function clearActiveLogs() {
     console.error("Failed to clear logs:", err);
   }
 }
+
+// Hydrate initial tab from URL & support Back/Forward
+document.addEventListener("DOMContentLoaded", () => {
+  const params = window.UrlState ? window.UrlState.read() : new URLSearchParams(window.location.search);
+  const initialTab = params.get("tab") || "sync";
+  if (initialTab !== "sync" || VALID_LOG_TABS.includes(initialTab)) {
+    selectLogTab(initialTab, { syncUrl: false });
+  }
+  const copyBtn = document.getElementById("btn-copy-logs");
+  if (copyBtn) {
+    copyBtn.addEventListener("click", () => {
+      const lines = cachedLogs[currentLogTab] || [];
+      if (window.copyToClipboard) {
+        window.copyToClipboard(lines.join("\n"), `Copied ${lines.length} log line(s)`);
+      }
+    });
+  }
+});
+window.addEventListener("popstate", () => {
+  const params = window.UrlState ? window.UrlState.read() : new URLSearchParams(window.location.search);
+  selectLogTab(params.get("tab") || "sync", { syncUrl: false });
+});
 
 // Poll logs every 3 seconds while on logs page
 setInterval(pollLogsNow, 3000);
