@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [1.14.13] - 2026-12-27
+
 ### Changed
 - **Container Memory Allocator (`Dockerfile`)**: Switched the production container image to `libjemalloc2` (`PYTHONMALLOC=malloc`, `LD_PRELOAD=/usr/local/lib/libjemalloc.so.2`, `MALLOC_CONF="background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000,narenas:2"`) to eliminate CPython `pymalloc` 256 KiB arena pinning where RSS stays elevated after large syncs despite `gc.collect(2)` and `malloc_trim(0)`.
 
@@ -876,7 +880,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-[Unreleased]: https://github.com/Saetron/grimmory-proxy/compare/v1.14.12...HEAD
+[Unreleased]: https://github.com/Saetron/grimmory-proxy/compare/v1.14.13...HEAD
+[1.14.13]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.13
 [1.14.12]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.12
 [1.14.11]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.11
 [1.14.10]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.10
