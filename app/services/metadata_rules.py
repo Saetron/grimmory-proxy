@@ -104,15 +104,19 @@ def _unescape_regex_literal(branch: str) -> str:
     return _REGEX_UNESCAPE_RE.sub(r"\1", str(branch))
 
 
+def _count_trailing_backslashes(text: str) -> int:
+    count = 0
+    idx = len(text) - 1
+    while idx >= 0 and text[idx] == "\\":
+        count += 1
+        idx -= 1
+    return count
+
+
 def _has_unescaped_suffix_dollar(pattern: str) -> bool:
     if not pattern.endswith("$"):
         return False
-    backslashes = 0
-    idx = len(pattern) - 2
-    while idx >= 0 and pattern[idx] == "\\":
-        backslashes += 1
-        idx -= 1
-    return (backslashes % 2) == 0
+    return (_count_trailing_backslashes(pattern[:-1]) % 2) == 0
 
 
 def _has_unsafe_regex_constructs(pattern: str) -> bool:
@@ -417,7 +421,89 @@ def _rule_output_values(rule: Dict[str, Any]) -> Tuple[Optional[str], List[str]]
     return (None, [])
 
 
-def _rule_pattern_matches_value(rule: Dict[str, Any], value: str) -> bool:
+def _extract_literal_regex_matcher(pattern: str) -> Optional[Tuple[str, Tuple[str, ...]]]:
+    """
+    Parses literal-branch regex patterns into `(mode, lowercase_literals)` without
+    compiling or executing a regular expression engine.
+    Returns `None` for non-literal, ungrouped, or unsafe regex patterns.
+    """
+    p = str(pattern or "").strip()
+    if not p or _has_unsafe_regex_constructs(p):
+        return None
+
+    mode: str
+    inner: str
+    unwrapped: Optional[str]
+    if (
+        p.startswith(r"^\s*")
+        and p.endswith(r"\s*$")
+        and len(p) > 8
+        and (_count_trailing_backslashes(p[:-4]) % 2) == 0
+    ):
+        mode = "strip_exact"
+        inner = p[4:-4]
+        unwrapped = _unwrap_outer_non_capturing_group(inner)
+    elif p.startswith("^.*") and _has_unescaped_suffix_dollar(p) and len(p) > 6 and p[:-1].endswith(".*"):
+        unwrapped_full = _unwrap_outer_non_capturing_group(p[3:-3])
+        if unwrapped_full is not None:
+            mode = "contains"
+            inner = p[3:-3]
+            unwrapped = unwrapped_full
+        else:
+            mode = "exact"
+            inner = p[1:-1]
+            unwrapped = _unwrap_outer_non_capturing_group(inner)
+    elif p.startswith("^") and _has_unescaped_suffix_dollar(p):
+        mode = "exact"
+        inner = p[1:-1]
+        unwrapped = _unwrap_outer_non_capturing_group(inner)
+    elif not p.startswith("^") and not _has_unescaped_suffix_dollar(p):
+        mode = "contains"
+        inner = p
+        unwrapped = _unwrap_outer_non_capturing_group(inner)
+    else:
+        return None
+
+    body = unwrapped if unwrapped is not None else inner
+    parts = _split_top_level_alternation(body)
+    if mode in ("exact", "strip_exact") and unwrapped is None and len(parts) > 1:
+        return None
+
+    literals: List[str] = []
+    for branch in parts:
+        if not branch:
+            return None
+        unescaped = _unescape_regex_literal(branch)
+        if _escape_regex_literal(unescaped) != branch:
+            return None
+        literals.append(unescaped.lower())
+
+    if not literals:
+        return None
+    return (mode, tuple(literals))
+
+
+def _match_literal_regex(pattern: str, value: str) -> Optional[bool]:
+    parsed = _extract_literal_regex_matcher(pattern)
+    if parsed is None:
+        return None
+    mode, literals = parsed
+    if mode == "exact":
+        return value.lower() in literals
+    if mode == "strip_exact":
+        return value.strip().lower() in literals
+    if mode == "contains":
+        val_low = value.lower()
+        return any(lit in val_low for lit in literals)
+    return None
+
+
+def _rule_pattern_matches_value(
+    rule: Dict[str, Any],
+    value: str,
+    *,
+    conservative_on_complex_regex: bool = True,
+) -> bool:
     mt = str(rule.get("match_type") or "case_insensitive").strip().lower()
     mp = str(rule.get("match_pattern") or "")
     if mt in DYNAMIC_AUTHOR_MATCH_TYPES:
@@ -429,8 +515,10 @@ def _rule_pattern_matches_value(rule: Dict[str, Any], value: str) -> bool:
     if mt == "contains":
         return mp.lower() in value.lower()
     if mt == "regex":
-        comp = _compile_rule_regex(rule)
-        return bool(comp and comp.search(value))
+        lit_match = _match_literal_regex(mp, value)
+        if lit_match is not None:
+            return lit_match
+        return conservative_on_complex_regex
     return value.lower() == mp.lower()
 
 
@@ -898,8 +986,20 @@ def _pattern_shadows_pattern(earlier: Dict[str, Any], later: Dict[str, Any]) -> 
     if e_mt == "regex":
         if l_mt == "regex":
             return e_mp == l_mp
-        comp = _compile_rule_regex(earlier)
-        return bool(comp and l_mp and comp.search(l_mp))
+        if not l_mp:
+            return False
+        parsed = _extract_literal_regex_matcher(e_mp)
+        if parsed is None:
+            return False
+        mode, literals = parsed
+        l_low = l_mp.lower()
+        if mode == "exact":
+            return l_mt in ("case_insensitive", "exact") and l_low in literals
+        if mode == "strip_exact":
+            return l_mt in ("case_insensitive", "exact") and l_low.strip() in literals
+        if mode == "contains":
+            return l_mt in ("case_insensitive", "exact", "contains") and any(lit in l_low for lit in literals)
+        return False
     return False
 
 
@@ -953,8 +1053,8 @@ def diagnose_metadata_rules(
             if not _libraries_overlap(ra.get("library_id"), rb.get("library_id")):
                 continue
             b_tgt = str(rb.get("target_value") or "").strip()
-            a_hits_b = _rule_pattern_matches_value(ra, b_tgt)
-            b_hits_a = _rule_pattern_matches_value(rb, a_tgt)
+            a_hits_b = _rule_pattern_matches_value(ra, b_tgt, conservative_on_complex_regex=False)
+            b_hits_a = _rule_pattern_matches_value(rb, a_tgt, conservative_on_complex_regex=False)
 
             if a_hits_b and b_hits_a:
                 key = (min(aid, bid), max(aid, bid))

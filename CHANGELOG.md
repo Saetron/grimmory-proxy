@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Metadata Rule Conflict & Diagnostics Regex Handling (`app/services/metadata_rules.py`)**: Replaced regex compilation/execution inside static rule conflict detection (`_rule_pattern_matches_value`) and diagnostics (`_pattern_shadows_pattern`) with a pure-string literal-branch matcher (`_extract_literal_regex_matcher` / `_match_literal_regex`) so user-supplied regex patterns from rule creation/auto-merge and diagnostics are never executed via `re.search` during static analysis. Non-literal regexes are treated conservatively during conflict checks (preventing unsafe rule reordering) and skipped in non-fatal diagnostic checks (CodeQL #27).
+- **Security Test API-Key Hashing (`tests/test_security.py`)**: Removed plain SHA-256 hashing of the generated API key in `test_api_key_throttle_uses_key_id_and_cache_uses_keyed_pbkdf2`, verifying keyed salting via salt rotation and throttle keying by `api_keys.id` instead (CodeQL #26).
+
 ---
 
 ## [1.15.0] - 2026-12-27

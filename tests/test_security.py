@@ -273,10 +273,10 @@ async def test_bulk_manual_action_does_not_leak_exception_details(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_api_key_throttle_uses_key_id_and_cache_uses_keyed_pbkdf2(tmp_path):
+async def test_api_key_throttle_uses_key_id_and_cache_uses_keyed_pbkdf2(tmp_path, monkeypatch):
     import asyncio
-    import hashlib
     from app.database import Database
+    import app.services.auth as auth_mod
     from app.services.auth import AuthService, _api_key_sessions, _hash_api_key_cache_key
 
     test_db = Database(str(tmp_path / "api_key_sec.db"))
@@ -291,20 +291,23 @@ async def test_api_key_throttle_uses_key_id_and_cache_uses_keyed_pbkdf2(tmp_path
     created = await test_db.create_api_key(744, comment="sec-test")
     key_id = created["id"]
     raw_key = created["key"]
-    plain_sha256 = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
 
     uid = await test_db.get_user_id_by_api_key(raw_key)
     assert uid == 744
     await asyncio.sleep(0.05)
 
-    assert key_id in test_db._api_key_last_touch
+    assert list(test_db._api_key_last_touch.keys()) == [key_id]
     assert raw_key not in test_db._api_key_last_touch
-    assert plain_sha256 not in test_db._api_key_last_touch
 
     cache_key = _hash_api_key_cache_key(raw_key)
-    assert cache_key != plain_sha256
+    assert cache_key == _hash_api_key_cache_key(raw_key)
     assert cache_key != raw_key
     assert len(cache_key) == 64
+    assert all(c in "0123456789abcdef" for c in cache_key)
+    assert _hash_api_key_cache_key(raw_key + "-other") != cache_key
+    with monkeypatch.context() as mp:
+        mp.setattr(auth_mod, "_API_KEY_CACHE_SALT", b"x" * 32)
+        assert _hash_api_key_cache_key(raw_key) != cache_key
 
     sess = _session(744, "tok_apikey_sec")
     _api_key_sessions[cache_key] = (9e18, sess)
@@ -323,4 +326,162 @@ async def test_api_key_throttle_uses_key_id_and_cache_uses_keyed_pbkdf2(tmp_path
         assert resolved.user_id == 744
     finally:
         _api_key_sessions.pop(cache_key, None)
+        await test_db.close()
+
+
+def test_metadata_rule_static_helpers_handle_literal_regex_without_compiling(monkeypatch):
+    import app.services.metadata_rules as mr
+
+    def _forbid_compile(_rule):
+        raise AssertionError("_compile_rule_regex must not be called in static conflict/diagnostics helpers")
+
+    monkeypatch.setattr(mr, "_compile_rule_regex", _forbid_compile)
+
+    # Literal-branch merged regex shapes
+    exact_merged = {"match_type": "regex", "match_pattern": r"^(?:Kodansha Comics|VIZ Media, LLC\.)$"}
+    assert mr._rule_pattern_matches_value(exact_merged, "kodansha comics") is True
+    assert mr._rule_pattern_matches_value(exact_merged, "VIZ Media, LLC.") is True
+    assert mr._rule_pattern_matches_value(exact_merged, "Kodansha Press") is False
+    assert mr._pattern_shadows_pattern(exact_merged, {"match_type": "case_insensitive", "match_pattern": "Kodansha Comics"}) is True
+    assert mr._pattern_shadows_pattern(exact_merged, {"match_type": "contains", "match_pattern": "Kodansha Comics"}) is False
+    assert mr._pattern_shadows_pattern(exact_merged, {"match_type": "exact", "match_pattern": "Other"}) is False
+
+    contains_sub = {"match_type": "regex", "match_pattern": "(?:scanlat|watermark)"}
+    assert mr._rule_pattern_matches_value(contains_sub, "Removed watermark here") is True
+    assert mr._rule_pattern_matches_value(contains_sub, "Clean text") is False
+    assert mr._pattern_shadows_pattern(contains_sub, {"match_type": "contains", "match_pattern": "WATERMARKED"}) is True
+    assert mr._pattern_shadows_pattern(contains_sub, {"match_type": "case_insensitive", "match_pattern": "clean"}) is False
+
+    contains_full = {"match_type": "regex", "match_pattern": "^.*(?:kodansha|kōdansha).*$"}
+    assert mr._rule_pattern_matches_value(contains_full, "Published by Kōdansha Ltd.") is True
+    assert mr._rule_pattern_matches_value(contains_full, "Shueisha") is False
+    assert mr._pattern_shadows_pattern(contains_full, {"match_type": "contains", "match_pattern": "Kodansha USA"}) is True
+
+    desc_line = {"match_type": "regex", "match_pattern": r"^\s*(?:line one|line two)\s*$"}
+    assert mr._rule_pattern_matches_value(desc_line, "  Line One  ") is True
+    assert mr._rule_pattern_matches_value(desc_line, "line one extra") is False
+    assert mr._pattern_shadows_pattern(desc_line, {"match_type": "case_insensitive", "match_pattern": "Line Two"}) is True
+    assert mr._pattern_shadows_pattern(desc_line, {"match_type": "contains", "match_pattern": "Line Two"}) is False
+
+    # Ungrouped alternation and complex regexes are rejected by the literal parser
+    ungrouped = {"match_type": "regex", "match_pattern": "^foo|bar$"}
+    assert mr._extract_literal_regex_matcher("^foo|bar$") is None
+    assert mr._rule_pattern_matches_value(ungrouped, "baz", conservative_on_complex_regex=True) is True
+    assert mr._rule_pattern_matches_value(ungrouped, "baz", conservative_on_complex_regex=False) is False
+    assert mr._pattern_shadows_pattern(ungrouped, {"match_type": "exact", "match_pattern": "foo"}) is False
+
+    # ReDoS pattern never compiles or backtracks in static helpers
+    redos_pattern = "^(a+)+$"
+    evil_target = "a" * 35 + "!"
+    rules = [
+        {
+            "id": 1,
+            "name": "A",
+            "enabled": True,
+            "source_field": "tag",
+            "match_type": "case_insensitive",
+            "match_pattern": "alpha",
+            "action": "alias",
+            "target_field": None,
+            "target_value": evil_target,
+            "library_id": None,
+            "stop_on_match": False,
+            "conditions": [],
+        },
+        {
+            "id": 2,
+            "name": "ReDoS",
+            "enabled": True,
+            "source_field": "tag",
+            "match_type": "regex",
+            "match_pattern": redos_pattern,
+            "action": "alias",
+            "target_field": None,
+            "target_value": "other",
+            "library_id": None,
+            "stop_on_match": True,
+            "conditions": [],
+        },
+        {
+            "id": 3,
+            "name": "B",
+            "enabled": True,
+            "source_field": "tag",
+            "match_type": "case_insensitive",
+            "match_pattern": "beta",
+            "action": "alias",
+            "target_field": None,
+            "target_value": evil_target,
+            "library_id": None,
+            "stop_on_match": False,
+            "conditions": [],
+        },
+    ]
+    assert mr.find_auto_merge_target(rules[:2], rules[2]) is None
+    non_stop_rules = [{**rules[0]}, {**rules[1], "stop_on_match": False}, {**rules[2]}]
+    assert mr.find_auto_merge_target(non_stop_rules[:2], non_stop_rules[2]) is None
+    merge_res = mr.merge_metadata_rules(non_stop_rules, merge_same_outcome=True)
+    assert merge_res["removed_count"] == 0
+    diag = mr.diagnose_metadata_rules(rules)
+    assert isinstance(diag["issues"], list)
+
+
+@pytest.mark.asyncio
+async def test_create_metadata_rule_auto_merge_does_not_execute_regex_injection(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, patch
+    from fastapi import FastAPI
+    from app.config import settings
+    from app.database import Database
+    from app.routers.admin_metadata import get_admin_metadata_router
+    import app.services.metadata_rules as mr
+
+    def _forbid_compile(_rule):
+        raise AssertionError("_compile_rule_regex must not be called during rule creation/auto-merge")
+
+    monkeypatch.setattr(mr, "_compile_rule_regex", _forbid_compile)
+    monkeypatch.setattr(settings, "rules_path", str(tmp_path / "metadata_rules.json"))
+
+    test_db = Database(str(tmp_path / "rules_redos.db"))
+    await test_db.connect()
+    svc = mr.MetadataRuleService(test_db)
+    test_app = FastAPI()
+    test_app.include_router(get_admin_metadata_router(test_db, svc))
+
+    admin = _session(745, "tok_redos_admin", admin=True)
+    evil_target = "a" * 35 + "!"
+    try:
+        with patch("app.routers.admin_metadata.require_admin_session", new=AsyncMock(return_value=admin)):
+            async with AsyncClient(transport=ASGITransport(app=test_app), base_url="http://test") as client:
+                r1 = await client.post("/admin/api/metadata/rules", json={
+                    "name": "First",
+                    "source_field": "tag",
+                    "match_type": "case_insensitive",
+                    "match_pattern": "alpha",
+                    "action": "alias",
+                    "target_value": evil_target,
+                })
+                assert r1.status_code == 201
+
+                r2 = await client.post("/admin/api/metadata/rules", json={
+                    "name": "Intervening ReDoS",
+                    "source_field": "tag",
+                    "match_type": "regex",
+                    "match_pattern": "^(a+)+$",
+                    "action": "alias",
+                    "target_value": "rewritten",
+                })
+                assert r2.status_code == 201
+
+                r3 = await client.post("/admin/api/metadata/rules", json={
+                    "name": "Candidate",
+                    "source_field": "tag",
+                    "match_type": "case_insensitive",
+                    "match_pattern": "beta",
+                    "action": "alias",
+                    "target_value": evil_target,
+                    "auto_merge": True,
+                })
+                assert r3.status_code == 201
+                assert r3.json()["merged"] is False
+    finally:
         await test_db.close()
