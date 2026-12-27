@@ -20,7 +20,7 @@ from app.config import (
     settings,
 )
 from app.database import Database
-from app.services.memory import release_memory
+from app.services.memory import advise_file_dontneed, release_memory
 from app.services.mapper import (
     VALID_CONTENT_RATINGS,
     extract_age_rating,
@@ -1321,8 +1321,7 @@ class MetadataMappingService:
                 if max(0, int(settings.mappings_backup_interval_minutes or 0)) <= 0:
                     continue
 
-                existing = await self.db.export_mapping_backup()
-                has_rows = bool(existing["mapping_queue"] or existing["book_provider_mappings"])
+                has_rows = await self.db.has_mapping_backup_rows()
                 target = settings.resolve_mappings_path()
                 if has_rows or target.exists():
                     info = await save_mappings_file(self.db, target)
@@ -4345,6 +4344,10 @@ class MetadataMappingService:
         }
 
 
+_mappings_backup_status_cache: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
+_MAPPINGS_BACKUP_STATUS_CACHE_MAX = 8
+
+
 async def save_mappings_file(
     db: Database,
     mappings_path: Optional[Path] = None,
@@ -4353,24 +4356,33 @@ async def save_mappings_file(
     target = Path(mappings_path) if mappings_path is not None else settings.resolve_mappings_path()
     data = await db.export_mapping_backup()
     updated_at = datetime.now(timezone.utc).isoformat()
+    q_count = len(data["mapping_queue"])
+    b_count = len(data["book_provider_mappings"])
+    t_links = data.get("target_provider_links", [])
+    l_count = len(t_links)
     payload = {
         "format": "grimmory-proxy-mappings",
         "version": settings.app_version,
         "updated_at": updated_at,
         "mapping_queue": data["mapping_queue"],
         "book_provider_mappings": data["book_provider_mappings"],
-        "target_provider_links": data.get("target_provider_links", []),
+        "target_provider_links": t_links,
     }
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_suffix(target.suffix + ".tmp")
-    tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    with tmp_path.open("w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
     os.replace(tmp_path, target)
+    advise_file_dontneed(target)
+    _mappings_backup_status_cache.pop(str(target), None)
+    del payload, data, t_links
+    release_memory(clear_caches=False)
     return {
         "path": str(target),
         "updated_at": updated_at,
-        "mapping_queue": len(data["mapping_queue"]),
-        "book_provider_mappings": len(data["book_provider_mappings"]),
-        "target_provider_links": len(data.get("target_provider_links", [])),
+        "mapping_queue": q_count,
+        "book_provider_mappings": b_count,
+        "target_provider_links": l_count,
     }
 
 
@@ -4413,12 +4425,7 @@ async def restore_mappings_file_if_empty(
     If DB has zero mappings and metadata_mappings.json exists, restore automatically.
     """
     target = Path(mappings_path) if mappings_path is not None else settings.resolve_mappings_path()
-    existing = await db.export_mapping_backup()
-    has_rows = bool(
-        existing["mapping_queue"]
-        or existing["book_provider_mappings"]
-        or existing.get("target_provider_links")
-    )
+    has_rows = await db.has_mapping_backup_rows()
     if has_rows:
         if not target.exists():
             await save_mappings_file(db, target)
@@ -4441,11 +4448,13 @@ async def restore_mappings_file_if_empty(
 
 
 def get_mappings_backup_status(mappings_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Return metadata about the on-disk metadata_mappings.json snapshot."""
+    """Return metadata about the on-disk metadata_mappings.json snapshot (cached by mtime/size)."""
     target = Path(mappings_path) if mappings_path is not None else settings.resolve_mappings_path()
+    cache_key = str(target)
     if not target.exists():
+        _mappings_backup_status_cache.pop(cache_key, None)
         return {
-            "path": str(target),
+            "path": cache_key,
             "exists": False,
             "size_bytes": 0,
             "updated_at": None,
@@ -4453,25 +4462,43 @@ def get_mappings_backup_status(mappings_path: Optional[Path] = None) -> Dict[str
             "book_provider_mappings_count": 0,
         }
     size_bytes = 0
+    mtime_ns = 0
+    try:
+        st = target.stat()
+        size_bytes = int(st.st_size)
+        mtime_ns = int(st.st_mtime_ns)
+        cached = _mappings_backup_status_cache.get(cache_key)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size_bytes:
+            return dict(cached[2])
+    except OSError:
+        pass
+
     updated_at: Optional[str] = None
     q_cnt = 0
     b_cnt = 0
     try:
-        size_bytes = int(target.stat().st_size)
-        raw = json.loads(target.read_text(encoding="utf-8"))
+        with target.open("r", encoding="utf-8") as fh:
+            raw = json.load(fh)
         if isinstance(raw, dict):
             updated_at = raw.get("updated_at")
             if isinstance(raw.get("mapping_queue"), list):
                 q_cnt = len(raw["mapping_queue"])
             if isinstance(raw.get("book_provider_mappings"), list):
                 b_cnt = len(raw["book_provider_mappings"])
+        del raw
+        advise_file_dontneed(target)
     except Exception:
         pass
-    return {
-        "path": str(target),
+
+    result = {
+        "path": cache_key,
         "exists": True,
         "size_bytes": size_bytes,
         "updated_at": updated_at,
         "mapping_queue_count": q_cnt,
         "book_provider_mappings_count": b_cnt,
     }
+    if len(_mappings_backup_status_cache) >= _MAPPINGS_BACKUP_STATUS_CACHE_MAX:
+        _mappings_backup_status_cache.pop(next(iter(_mappings_backup_status_cache)), None)
+    _mappings_backup_status_cache[cache_key] = (mtime_ns, size_bytes, result)
+    return dict(result)

@@ -5,7 +5,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple
 import httpx
 
-from app.clients.grimmory import grimmory_client
+from app.clients.grimmory import GrimmoryClient, grimmory_client
 from app.config import settings
 from app.database import Database
 from app.models.internal import ReadSyncStatus, UserSession
@@ -13,6 +13,14 @@ from app.services.mapper import _safe_float, _safe_int, format_iso_timestamp
 from app.services.memory import release_memory
 
 logger = logging.getLogger("grimmory_proxy.user_sync")
+
+
+def _is_client_method_overridden(method_name: str) -> bool:
+    attr = getattr(grimmory_client, method_name, None)
+    cls_attr = getattr(GrimmoryClient, method_name, None)
+    if attr is None or cls_attr is None:
+        return False
+    return getattr(attr, "__func__", None) is not cls_attr
 
 
 def _slim_book_progress(b: Dict[str, Any]) -> Dict[str, Any]:
@@ -237,7 +245,7 @@ class UserSyncService:
             except Exception:
                 pass
             from app.services.memory import release_memory
-            release_memory()
+            release_memory(clear_caches=False)
 
     async def start_background_loop(self) -> None:
         """
@@ -376,13 +384,17 @@ class UserSyncService:
         is_unrestricted = user.is_admin or not user.assigned_library_ids
 
         if is_unrestricted:
-            # 1. Unrestricted users: fetch all books in a single request instead of N sequential library calls
+            # 1. Unrestricted users: stream all books in a single request instead of buffering full JSON
             try:
-                all_books = await grimmory_client.get_all_books(token=user.token)
-                for b in all_books:
-                    _merge_slim_book(all_books_map, b)
-                all_books.clear()
-                del all_books
+                if _is_client_method_overridden("get_all_books"):
+                    all_books = await grimmory_client.get_all_books(token=user.token)
+                    for b in all_books:
+                        _merge_slim_book(all_books_map, b)
+                    all_books.clear()
+                    del all_books
+                else:
+                    async for b in grimmory_client.iter_all_books(token=user.token):
+                        _merge_slim_book(all_books_map, b)
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError) as e:
                 logger.debug(f"Grimmory unreachable for all books: {e}")
                 return 0
@@ -397,18 +409,23 @@ class UserSyncService:
                 if not user.is_admin and user.assigned_library_ids:
                     target_libs = [lib for lib in db_libraries if lib["id"] in user.assigned_library_ids]
 
+                use_lib_override = _is_client_method_overridden("get_library_books")
                 for lib in target_libs:
                     try:
-                        res = await grimmory_client.get_library_books(lib["id"], token=user.token)
+                        if use_lib_override:
+                            res = await grimmory_client.get_library_books(lib["id"], token=user.token)
+                            for b in res:
+                                _merge_slim_book(all_books_map, b)
+                            del res
+                        else:
+                            async for b in grimmory_client.iter_library_books(lib["id"], token=user.token):
+                                _merge_slim_book(all_books_map, b)
                     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError) as e:
                         logger.debug(f"Grimmory unreachable for library {lib['id']}: {e}")
                         return 0
                     except Exception as e:
                         logger.debug(f"Could not fetch books for library {lib['id']} with user token: {e}")
                         continue
-                    for b in res:
-                        _merge_slim_book(all_books_map, b)
-                    del res
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError):
                 return 0
             except Exception as e:
@@ -477,7 +494,7 @@ class UserSyncService:
 
         all_books_map.clear()
         progress_records.clear()
-        release_memory()
+        release_memory(clear_caches=False)
         return synced_count
 
 

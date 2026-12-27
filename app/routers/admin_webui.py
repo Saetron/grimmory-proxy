@@ -837,12 +837,18 @@ def get_admin_router(
         user = await require_admin_session(request)
 
         try:
-            await db.checkpoint("TRUNCATE")
+            await db.prune_expired_proxy_sessions()
+        except Exception as e:
+            logger.debug(f"Error pruning expired proxy sessions: {e}")
+
+        try:
+            await db.checkpoint("TRUNCATE", close_idle_pool=True)
         except Exception as e:
             logger.warning(f"Error during manual WAL checkpoint: {e}")
 
-        from app.services.memory import release_memory
+        from app.services.memory import get_memory_telemetry, release_memory
         mem_result = release_memory()
+        mem_telemetry = get_memory_telemetry(db)
 
         stats = await db.get_stats()
         return {
@@ -850,6 +856,7 @@ def get_admin_router(
             "message": "WAL checkpoint completed and memory reclaimed successfully.",
             "stats": stats,
             "memory": mem_result,
+            "memory_telemetry": mem_telemetry,
         }
 
     @router.post("/admin/api/purge-and-refresh")

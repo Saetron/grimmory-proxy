@@ -6,6 +6,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libjpeg-dev \
     zlib1g-dev \
     curl \
+    libjemalloc2 \
+    && JEMALLOC_LIB="$(find /usr/lib -maxdepth 3 -name 'libjemalloc.so.2' | head -n 1)" \
+    && test -n "$JEMALLOC_LIB" \
+    && ln -sf "$JEMALLOC_LIB" /usr/local/lib/libjemalloc.so.2 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -46,6 +50,9 @@ ENV GRIMMORY_URL=http://localhost:8080 \
     CACHE_TTL=300 \
     LOG_LEVEL=info \
     PYTHONUNBUFFERED=1 \
+    PYTHONMALLOC=malloc \
+    LD_PRELOAD=/usr/local/lib/libjemalloc.so.2 \
+    MALLOC_CONF="background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000,narenas:2" \
     MALLOC_ARENA_MAX=2 \
     MALLOC_TRIM_THRESHOLD_=131072 \
     MALLOC_MMAP_THRESHOLD_=131072 \

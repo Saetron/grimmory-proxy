@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 import aiosqlite
 
-from app.clients.grimmory import grimmory_client
+from app.clients.grimmory import GrimmoryClient, grimmory_client
 from app.config import settings
 from app.database import Database
 from app.models.internal import SyncStatus
@@ -46,6 +46,14 @@ logger = logging.getLogger("grimmory_proxy.sync")
 
 SLUG_PATTERN = re.compile(r"[^a-z0-9]+")
 AUDIOBOOK_EXTENSIONS = (".m4b", ".mp3", ".m4a", ".ogg", ".flac", ".aac", ".opus")
+
+
+def _is_client_method_overridden(method_name: str) -> bool:
+    attr = getattr(grimmory_client, method_name, None)
+    cls_attr = getattr(GrimmoryClient, method_name, None)
+    if attr is None or cls_attr is None:
+        return False
+    return getattr(attr, "__func__", None) is not cls_attr
 
 
 def _merge_ci_strings(target: List[str], additions: List[str]) -> None:
@@ -250,64 +258,25 @@ class SyncService:
             self._log(f"Synchronized {len(libraries)} libraries from Grimmory")
             logger.info(f"Synchronized {len(libraries)} libraries from Grimmory")
 
-            # 2. Fetch all books sequentially per library to cap peak RAM (filtering audiobooks immediately)
+            # 2. Fetch & ingest books sequentially per library (streaming JSON to cap peak RAM)
             self.status.current_phase = "fetching_books"
-            all_books_map: Dict[int, Dict[str, Any]] = {}
             excluded_count = 0
+            total_fetched_books = 0
             include_audio = bool(settings.sync_include_audiobooks)
             lib_ids = [lib.get("id") for lib in libraries if lib.get("id") is not None]
-            for lid in lib_ids:
-                try:
-                    lib_books = await grimmory_client.get_library_books(lid)
-                except Exception as exc:
-                    logger.debug(f"get_library_books({lid}): {exc}")
-                    continue
-                for b in lib_books:
-                    if not include_audio and _is_audiobook(b):
-                        excluded_count += 1
-                        continue
-                    b["libraryId"] = lid
-                    all_books_map[b["id"]] = b
-                del lib_books
+            use_lib_override = _is_client_method_overridden("get_library_books")
+            use_all_override = _is_client_method_overridden("get_all_books")
 
-            if not all_books_map:
-                fetched_all = await grimmory_client.get_all_books()
-                for b in fetched_all:
-                    if not include_audio and _is_audiobook(b):
-                        excluded_count += 1
-                        continue
-                    all_books_map[b["id"]] = b
-                del fetched_all
-
-            books_raw: List[Any] = list(all_books_map.values())
-            all_books_map.clear()
-            self._log(f"Fetched {len(books_raw)} total books from Grimmory")
-            logger.info(f"Fetched {len(books_raw)} total books from Grimmory")
-            if excluded_count:
-                self._log(f"Excluded {excluded_count} audiobooks from Komga catalog")
-                logger.info(f"Excluded {excluded_count} audiobooks from Komga catalog")
-
-            # Detect and handle books removed upstream on Grimmory
-            current_remote_book_ids = {b["id"] for b in books_raw if not b.get("deleted")}
             active_db_ids = await self.db.get_active_book_ids()
             active_db_set = set(active_db_ids)
-            removed_ids = [bid for bid in active_db_ids if bid not in current_remote_book_ids]
-            if removed_ids:
-                marked = await self.db.mark_books_deleted(removed_ids)
-                self._log(f"Detected and marked {marked} removed books as deleted")
-                logger.info(f"Detected and marked {marked} removed books as deleted from database")
+            current_remote_book_ids: Set[int] = set()
+            seen_book_ids: Set[int] = set()
 
-            # 3. Evaluate metadata rules in-place without retaining a second full catalog copy
-            self.status.current_phase = "processing_series_and_books"
-            series_dict: Dict[str, Dict[str, Any]] = {}
-            series_seen_sets: Dict[str, Dict[str, Set[Any]]] = {}
-            pending_series_stubs: List[Dict[str, Any]] = []
-            book_records: List[Dict[str, Any]] = []
-            changed_upstream_snapshots: Dict[int, str] = {}
             writeback_queue: List[Tuple[int, Dict[str, Any], Dict[str, bool], Dict[str, Any]]] = []
             new_books_missing_pages: List[int] = []
             newly_added_book_ids: List[int] = []
             total_upserted_books = 0
+            total_upserted_series = 0
 
             enabled_rules = (
                 await self.db.get_metadata_rules(enabled_only=True)
@@ -315,9 +284,339 @@ class SyncService:
                 else []
             )
             norm_active = has_active_taxonomy_normalization()
-            if enabled_rules or (settings.metadata_rules_enabled and norm_active):
-                compiled_rules = compile_rules(enabled_rules)
-                needs_catalog_authors = rules_need_catalog_authors(compiled_rules)
+            rules_active = bool(enabled_rules or (settings.metadata_rules_enabled and norm_active))
+            compiled_rules = compile_rules(enabled_rules) if rules_active else []
+            needs_catalog_authors = rules_need_catalog_authors(compiled_rules) if rules_active else False
+            case_modes = settings.metadata_taxonomy_case_modes if rules_active else {}
+            merge_case_dups = bool(settings.metadata_merge_case_duplicates) if rules_active else False
+            can_stream_per_library = bool(lib_ids) and not (rules_active and (merge_case_dups or needs_catalog_authors))
+
+            async def _ingest_books_batch(
+                books_batch: List[Any],
+                *,
+                catalog_authors_by_lib: Optional[Dict[Optional[int], Set[str]]] = None,
+                case_cmap: Optional[Dict[str, Dict[str, str]]] = None,
+            ) -> None:
+                nonlocal total_upserted_books, total_upserted_series
+                if not books_batch:
+                    return
+
+                series_dict: Dict[str, Dict[str, Any]] = {}
+                series_seen_sets: Dict[str, Dict[str, Set[Any]]] = {}
+                pending_series_stubs: List[Dict[str, Any]] = []
+                book_records: List[Dict[str, Any]] = []
+                changed_upstream_snapshots: Dict[int, str] = {}
+
+                if rules_active:
+                    for idx in range(len(books_batch)):
+                        raw_b = books_batch[idx]
+                        bid = int(raw_b["id"])
+                        lib_id = _extract_library_id(raw_b)
+                        rule_res = evaluate_book_rules(
+                            raw_b,
+                            lib_id,
+                            enabled_rules,
+                            catalog_authors_by_lib=catalog_authors_by_lib,
+                            compiled_rules=compiled_rules,
+                            case_modes=case_modes,
+                            case_canonical_map=case_cmap,
+                            merge_case_duplicates=merge_case_dups,
+                        )
+                        if rule_res["changed"]:
+                            changed_upstream_snapshots[bid] = json.dumps(raw_b)
+                        if settings.metadata_rules_writeback_enabled and (
+                            rule_res["writeback_metadata"] or rule_res["writeback_clear_flags"]
+                        ):
+                            updated_up = merge_writeback_into_upstream(
+                                raw_b,
+                                rule_res["writeback_metadata"],
+                                rule_res["writeback_clear_flags"],
+                            )
+                            writeback_queue.append(
+                                (bid, rule_res["writeback_metadata"], rule_res["writeback_clear_flags"], updated_up)
+                            )
+                        books_batch[idx] = rule_res["transformed_raw"]
+
+                colliding_series_keys = detect_series_collisions(books_batch)
+
+                for idx in range(len(books_batch)):
+                    b = books_batch[idx]
+                    books_batch[idx] = None
+                    meta = b.get("metadata") or {}
+                    pfile = b.get("primaryFile") or {}
+                    lib_id = _extract_library_id(b)
+
+                    b_authors = extract_authors_data(b)
+                    b_publisher = extract_publisher(b)
+                    b_genres = extract_genres(b)
+                    b_tags = extract_tags(b)
+                    b_moods = extract_moods(b)
+                    b_age_rating = extract_age_rating(b)
+                    b_content_rating = extract_content_rating(b)
+                    b_summary = extract_summary(b)
+                    b_lang = extract_language(b) or "en"
+
+                    raw_series_name = meta.get("seriesName")
+                    has_explicit_series = bool(raw_series_name and str(raw_series_name).strip())
+
+                    if has_explicit_series:
+                        series_name = str(raw_series_name).strip()
+                    else:
+                        base_title = meta.get("title") or pfile.get("fileName") or "Unknown Series"
+                        base_title = str(base_title).strip()
+                        title_key = base_title.lower()
+                        has_collision = (lib_id, title_key) in colliding_series_keys
+                        author_name = get_primary_author_name(b_authors)
+
+                        if has_collision and author_name:
+                            if not base_title.endswith(f" - {author_name}"):
+                                series_name = f"{base_title} - {author_name}"
+                            else:
+                                series_name = base_title
+                        else:
+                            series_name = base_title
+
+                    series_slug = generate_series_slug(series_name)
+                    series_id = f"{lib_id}-{series_slug}"
+
+                    raw_released = (
+                        meta.get("released")
+                        or b.get("released")
+                        or meta.get("releaseDate")
+                        or b.get("releaseDate")
+                        or meta.get("publishedDate")
+                    )
+                    released_str = str(raw_released).strip() if raw_released else None
+
+                    raw_series_total = meta.get("seriesTotal")
+                    try:
+                        series_total_val = int(raw_series_total) if raw_series_total is not None else None
+                        if series_total_val is not None and series_total_val <= 0:
+                            series_total_val = None
+                    except (ValueError, TypeError):
+                        series_total_val = None
+
+                    if series_id not in series_dict:
+                        s_raw_init: Dict[str, Any] = {
+                            "name": series_name,
+                            "libraryId": lib_id,
+                            "slug": series_slug,
+                            "publisher": b_publisher,
+                            "genres": list(b_genres),
+                            "tags": list(b_tags),
+                            "moods": list(b_moods),
+                            "authors": list(b_authors),
+                            "summary": b_summary,
+                            "releaseDate": released_str,
+                            "language": b_lang,
+                            "hasExplicitSeries": has_explicit_series,
+                            "standaloneBookId": b["id"] if not has_explicit_series else None,
+                            "seriesTotal": series_total_val,
+                        }
+                        if b_age_rating is not None:
+                            s_raw_init["ageRating"] = b_age_rating
+                        if b_content_rating is not None:
+                            s_raw_init["contentRating"] = b_content_rating
+                        s_entry = {
+                            "id": series_id,
+                            "library_id": lib_id,
+                            "name": series_name,
+                            "slug": series_slug,
+                            "sort_title": series_name,
+                            "books_count": 0,
+                            "age_rating": b_age_rating,
+                            "created": b.get("addedOn"),
+                            "last_modified": b.get("addedOn"),
+                            "raw_json": s_raw_init,
+                        }
+                        series_dict[series_id] = s_entry
+                        series_seen_sets[series_id] = {
+                            "authors": {(a["name"].lower(), a.get("role", "writer").lower()) for a in b_authors},
+                            "genres": {g.lower() for g in b_genres},
+                            "tags": {t.lower() for t in b_tags},
+                            "moods": {m.lower() for m in b_moods},
+                        }
+                        pending_series_stubs.append({
+                            "id": series_id,
+                            "library_id": lib_id,
+                            "name": series_name,
+                            "slug": series_slug,
+                            "sort_title": series_name,
+                            "books_count": 0,
+                            "age_rating": b_age_rating,
+                            "created": b.get("addedOn"),
+                            "last_modified": b.get("addedOn"),
+                            "raw_json": "{}",
+                        })
+                    else:
+                        _merge_series_metadata(
+                            series_dict[series_id]["raw_json"],
+                            b_authors,
+                            b_genres,
+                            b_tags,
+                            b_moods,
+                            b_publisher,
+                            b_summary,
+                            released_str,
+                            has_explicit_series,
+                            series_total_val,
+                            b_age_rating=b_age_rating,
+                            b_content_rating=b_content_rating,
+                            seen_sets=series_seen_sets[series_id],
+                        )
+                        series_dict[series_id]["age_rating"] = series_dict[series_id]["raw_json"].get("ageRating")
+
+                    series_dict[series_id]["books_count"] += 1
+
+                    bid_int = int(b["id"])
+                    p_count = meta.get("pageCount") or 0
+                    is_del = 1 if b.get("deleted") else 0
+                    if bid_int not in active_db_set and not is_del:
+                        newly_added_book_ids.append(bid_int)
+                        if p_count <= 0:
+                            new_books_missing_pages.append(bid_int)
+
+                    book_records.append({
+                        "id": b["id"],
+                        "series_id": series_id,
+                        "library_id": lib_id,
+                        "name": meta.get("title") or pfile.get("fileName") or f"Book {b['id']}",
+                        "number": meta.get("seriesNumber") or 1.0,
+                        "book_type": pfile.get("bookType", "EPUB"),
+                        "file_path": pfile.get("filePath"),
+                        "file_size_kb": pfile.get("fileSizeKb", 0),
+                        "page_count": p_count,
+                        "deleted": is_del,
+                        "released": released_str,
+                        "created": b.get("addedOn"),
+                        "last_modified": b.get("addedOn"),
+                        "age_rating": b_age_rating,
+                        "upstream_raw_json": changed_upstream_snapshots.pop(bid_int, None),
+                        "raw_json": b,
+                    })
+
+                    if len(book_records) >= 500:
+                        if pending_series_stubs:
+                            await self.db.upsert_series_batch(pending_series_stubs)
+                            pending_series_stubs.clear()
+                        await self.db.upsert_books_batch(book_records)
+                        total_upserted_books += len(book_records)
+                        book_records.clear()
+
+                books_batch.clear()
+                changed_upstream_snapshots.clear()
+                series_seen_sets.clear()
+                pending_series_stubs.clear()
+
+                for s in series_dict.values():
+                    s_raw = s["raw_json"]
+                    b_count = s.get("books_count", 0)
+                    s_total = s_raw.get("seriesTotal")
+                    is_standalone = (not s_raw.get("hasExplicitSeries", True)) and b_count == 1
+                    is_complete_series = bool(s_total and s_total > 0 and b_count == s_total)
+                    s_raw["status"] = "ENDED" if (is_standalone or is_complete_series) else "ONGOING"
+
+                batch_series_count = len(series_dict)
+                await self.db.upsert_series_batch(list(series_dict.values()))
+                series_dict.clear()
+                total_upserted_series += batch_series_count
+
+                if book_records:
+                    await self.db.upsert_books_batch(book_records)
+                    total_upserted_books += len(book_records)
+                    book_records.clear()
+
+            async def _iter_lib(lid: Any):
+                if use_lib_override:
+                    for item in await grimmory_client.get_library_books(lid):
+                        yield item
+                else:
+                    async for item in grimmory_client.iter_library_books(lid):
+                        yield item
+
+            async def _iter_all():
+                if use_all_override:
+                    for item in await grimmory_client.get_all_books():
+                        yield item
+                else:
+                    async for item in grimmory_client.iter_all_books():
+                        yield item
+
+            if can_stream_per_library:
+                for lid in lib_ids:
+                    lib_map: Dict[int, Dict[str, Any]] = {}
+                    try:
+                        async for b in _iter_lib(lid):
+                            if not include_audio and _is_audiobook(b):
+                                excluded_count += 1
+                                continue
+                            b["libraryId"] = lid
+                            bid = int(b["id"])
+                            if bid in seen_book_ids:
+                                continue
+                            lib_map[bid] = b
+                    except Exception as exc:
+                        logger.debug(f"get_library_books({lid}): {exc}")
+                        continue
+                    if lib_map:
+                        for bid, b in lib_map.items():
+                            seen_book_ids.add(bid)
+                            if not b.get("deleted"):
+                                current_remote_book_ids.add(bid)
+                        total_fetched_books += len(lib_map)
+                        self.status.current_phase = "processing_series_and_books"
+                        await _ingest_books_batch(list(lib_map.values()))
+                        lib_map.clear()
+                        release_memory(clear_caches=False)
+                        self.status.current_phase = "fetching_books"
+
+                if total_fetched_books == 0:
+                    all_books_map: Dict[int, Dict[str, Any]] = {}
+                    async for b in _iter_all():
+                        if not include_audio and _is_audiobook(b):
+                            excluded_count += 1
+                            continue
+                        bid = int(b["id"])
+                        all_books_map[bid] = b
+                    if all_books_map:
+                        for bid, b in all_books_map.items():
+                            if not b.get("deleted"):
+                                current_remote_book_ids.add(bid)
+                        total_fetched_books = len(all_books_map)
+                        self.status.current_phase = "processing_series_and_books"
+                        books_raw = list(all_books_map.values())
+                        all_books_map.clear()
+                        await _ingest_books_batch(books_raw)
+                        books_raw.clear()
+            else:
+                all_books_map = {}
+                for lid in lib_ids:
+                    try:
+                        async for b in _iter_lib(lid):
+                            if not include_audio and _is_audiobook(b):
+                                excluded_count += 1
+                                continue
+                            b["libraryId"] = lid
+                            all_books_map[int(b["id"])] = b
+                    except Exception as exc:
+                        logger.debug(f"get_library_books({lid}): {exc}")
+                        continue
+
+                if not all_books_map:
+                    async for b in _iter_all():
+                        if not include_audio and _is_audiobook(b):
+                            excluded_count += 1
+                            continue
+                        all_books_map[int(b["id"])] = b
+
+                books_raw: List[Any] = list(all_books_map.values())
+                all_books_map.clear()
+                total_fetched_books = len(books_raw)
+                for b in books_raw:
+                    if not b.get("deleted"):
+                        current_remote_book_ids.add(int(b["id"]))
+
+                self.status.current_phase = "processing_series_and_books"
                 catalog_authors_by_lib = (
                     build_catalog_author_variants_by_lib(
                         (_extract_library_id(raw_b), raw_b)
@@ -326,9 +625,6 @@ class SyncService:
                     if needs_catalog_authors
                     else None
                 )
-                case_modes = settings.metadata_taxonomy_case_modes
-                merge_case_dups = bool(settings.metadata_merge_case_duplicates)
-
                 case_cmap: Optional[Dict[str, Dict[str, str]]] = None
                 if merge_case_dups:
                     counts: Dict[str, Dict[str, Dict[str, int]]] = {}
@@ -347,227 +643,28 @@ class SyncService:
                     built = finalize_case_canonical_map(counts)
                     case_cmap = built if built else None
 
-                for idx in range(len(books_raw)):
-                    raw_b = books_raw[idx]
-                    bid = int(raw_b["id"])
-                    lib_id = _extract_library_id(raw_b)
-                    rule_res = evaluate_book_rules(
-                        raw_b,
-                        lib_id,
-                        enabled_rules,
-                        catalog_authors_by_lib=catalog_authors_by_lib,
-                        compiled_rules=compiled_rules,
-                        case_modes=case_modes,
-                        case_canonical_map=case_cmap,
-                        merge_case_duplicates=merge_case_dups,
-                    )
-                    if rule_res["changed"]:
-                        changed_upstream_snapshots[bid] = json.dumps(raw_b)
-                    if settings.metadata_rules_writeback_enabled and (
-                        rule_res["writeback_metadata"] or rule_res["writeback_clear_flags"]
-                    ):
-                        updated_up = merge_writeback_into_upstream(
-                            raw_b,
-                            rule_res["writeback_metadata"],
-                            rule_res["writeback_clear_flags"],
-                        )
-                        writeback_queue.append(
-                            (bid, rule_res["writeback_metadata"], rule_res["writeback_clear_flags"], updated_up)
-                        )
-                    books_raw[idx] = rule_res["transformed_raw"]
-
-            colliding_series_keys = detect_series_collisions(books_raw)
-
-            for idx in range(len(books_raw)):
-                b = books_raw[idx]
-                books_raw[idx] = None
-                meta = b.get("metadata") or {}
-                pfile = b.get("primaryFile") or {}
-                lib_id = _extract_library_id(b)
-
-                b_authors = extract_authors_data(b)
-                b_publisher = extract_publisher(b)
-                b_genres = extract_genres(b)
-                b_tags = extract_tags(b)
-                b_moods = extract_moods(b)
-                b_age_rating = extract_age_rating(b)
-                b_content_rating = extract_content_rating(b)
-                b_summary = extract_summary(b)
-                b_lang = extract_language(b) or "en"
-
-                raw_series_name = meta.get("seriesName")
-                has_explicit_series = bool(raw_series_name and str(raw_series_name).strip())
-
-                if has_explicit_series:
-                    series_name = str(raw_series_name).strip()
-                else:
-                    base_title = meta.get("title") or pfile.get("fileName") or "Unknown Series"
-                    base_title = str(base_title).strip()
-                    title_key = base_title.lower()
-                    has_collision = (lib_id, title_key) in colliding_series_keys
-                    author_name = get_primary_author_name(b_authors)
-
-                    if has_collision and author_name:
-                        if not base_title.endswith(f" - {author_name}"):
-                            series_name = f"{base_title} - {author_name}"
-                        else:
-                            series_name = base_title
-                    else:
-                        series_name = base_title
-
-                series_slug = generate_series_slug(series_name)
-                series_id = f"{lib_id}-{series_slug}"
-
-                raw_released = (
-                    meta.get("released")
-                    or b.get("released")
-                    or meta.get("releaseDate")
-                    or b.get("releaseDate")
-                    or meta.get("publishedDate")
+                await _ingest_books_batch(
+                    books_raw,
+                    catalog_authors_by_lib=catalog_authors_by_lib,
+                    case_cmap=case_cmap,
                 )
-                released_str = str(raw_released).strip() if raw_released else None
+                books_raw.clear()
 
-                raw_series_total = meta.get("seriesTotal")
-                try:
-                    series_total_val = int(raw_series_total) if raw_series_total is not None else None
-                    if series_total_val is not None and series_total_val <= 0:
-                        series_total_val = None
-                except (ValueError, TypeError):
-                    series_total_val = None
+            self._log(f"Fetched {total_fetched_books} total books from Grimmory")
+            logger.info(f"Fetched {total_fetched_books} total books from Grimmory")
+            if excluded_count:
+                self._log(f"Excluded {excluded_count} audiobooks from Komga catalog")
+                logger.info(f"Excluded {excluded_count} audiobooks from Komga catalog")
 
-                if series_id not in series_dict:
-                    s_raw_init: Dict[str, Any] = {
-                        "name": series_name,
-                        "libraryId": lib_id,
-                        "slug": series_slug,
-                        "publisher": b_publisher,
-                        "genres": list(b_genres),
-                        "tags": list(b_tags),
-                        "moods": list(b_moods),
-                        "authors": list(b_authors),
-                        "summary": b_summary,
-                        "releaseDate": released_str,
-                        "language": b_lang,
-                        "hasExplicitSeries": has_explicit_series,
-                        "standaloneBookId": b["id"] if not has_explicit_series else None,
-                        "seriesTotal": series_total_val,
-                    }
-                    if b_age_rating is not None:
-                        s_raw_init["ageRating"] = b_age_rating
-                    if b_content_rating is not None:
-                        s_raw_init["contentRating"] = b_content_rating
-                    s_entry = {
-                        "id": series_id,
-                        "library_id": lib_id,
-                        "name": series_name,
-                        "slug": series_slug,
-                        "sort_title": series_name,
-                        "books_count": 0,
-                        "age_rating": b_age_rating,
-                        "created": b.get("addedOn"),
-                        "last_modified": b.get("addedOn"),
-                        "raw_json": s_raw_init,
-                    }
-                    series_dict[series_id] = s_entry
-                    series_seen_sets[series_id] = {
-                        "authors": {(a["name"].lower(), a.get("role", "writer").lower()) for a in b_authors},
-                        "genres": {g.lower() for g in b_genres},
-                        "tags": {t.lower() for t in b_tags},
-                        "moods": {m.lower() for m in b_moods},
-                    }
-                    pending_series_stubs.append({
-                        "id": series_id,
-                        "library_id": lib_id,
-                        "name": series_name,
-                        "slug": series_slug,
-                        "sort_title": series_name,
-                        "books_count": 0,
-                        "age_rating": b_age_rating,
-                        "created": b.get("addedOn"),
-                        "last_modified": b.get("addedOn"),
-                        "raw_json": "{}",
-                    })
-                else:
-                    _merge_series_metadata(
-                        series_dict[series_id]["raw_json"],
-                        b_authors,
-                        b_genres,
-                        b_tags,
-                        b_moods,
-                        b_publisher,
-                        b_summary,
-                        released_str,
-                        has_explicit_series,
-                        series_total_val,
-                        b_age_rating=b_age_rating,
-                        b_content_rating=b_content_rating,
-                        seen_sets=series_seen_sets[series_id],
-                    )
-                    series_dict[series_id]["age_rating"] = series_dict[series_id]["raw_json"].get("ageRating")
+            # Detect and handle books removed upstream on Grimmory
+            removed_ids = [bid for bid in active_db_ids if bid not in current_remote_book_ids]
+            if removed_ids:
+                marked = await self.db.mark_books_deleted(removed_ids)
+                self._log(f"Detected and marked {marked} removed books as deleted")
+                logger.info(f"Detected and marked {marked} removed books as deleted from database")
 
-                series_dict[series_id]["books_count"] += 1
-
-                bid_int = int(b["id"])
-                p_count = meta.get("pageCount") or 0
-                is_del = 1 if b.get("deleted") else 0
-                if bid_int not in active_db_set and not is_del:
-                    newly_added_book_ids.append(bid_int)
-                    if p_count <= 0:
-                        new_books_missing_pages.append(bid_int)
-
-                book_records.append({
-                    "id": b["id"],
-                    "series_id": series_id,
-                    "library_id": lib_id,
-                    "name": meta.get("title") or pfile.get("fileName") or f"Book {b['id']}",
-                    "number": meta.get("seriesNumber") or 1.0,
-                    "book_type": pfile.get("bookType", "EPUB"),
-                    "file_path": pfile.get("filePath"),
-                    "file_size_kb": pfile.get("fileSizeKb", 0),
-                    "page_count": p_count,
-                    "deleted": is_del,
-                    "released": released_str,
-                    "created": b.get("addedOn"),
-                    "last_modified": b.get("addedOn"),
-                    "age_rating": b_age_rating,
-                    "upstream_raw_json": changed_upstream_snapshots.pop(bid_int, None),
-                    "raw_json": b,
-                })
-
-                if len(book_records) >= 500:
-                    if pending_series_stubs:
-                        await self.db.upsert_series_batch(pending_series_stubs)
-                        pending_series_stubs.clear()
-                    await self.db.upsert_books_batch(book_records)
-                    total_upserted_books += len(book_records)
-                    book_records.clear()
-
-            # Release raw list and dedup helper sets immediately
-            books_raw.clear()
-            changed_upstream_snapshots.clear()
-            series_seen_sets.clear()
-            pending_series_stubs.clear()
-
-            # Finalize series status (ENDED for standalone books or when books_count == seriesTotal; ONGOING otherwise)
-            for s in series_dict.values():
-                s_raw = s["raw_json"]
-                b_count = s.get("books_count", 0)
-                s_total = s_raw.get("seriesTotal")
-                is_standalone = (not s_raw.get("hasExplicitSeries", True)) and b_count == 1
-                is_complete_series = bool(s_total and s_total > 0 and b_count == s_total)
-                s_raw["status"] = "ENDED" if (is_standalone or is_complete_series) else "ONGOING"
-
-            # Upsert finalized series before flushing final book chunk (FK safety)
-            series_count = len(series_dict)
-            await self.db.upsert_series_batch(list(series_dict.values()))
-            series_dict.clear()
-            self._log(f"Upserted {series_count} series into database")
-            logger.info(f"Upserted {series_count} series into database")
-
-            if book_records:
-                await self.db.upsert_books_batch(book_records)
-                total_upserted_books += len(book_records)
-                book_records.clear()
+            self._log(f"Upserted {total_upserted_series} series into database")
+            logger.info(f"Upserted {total_upserted_series} series into database")
             self._log(f"Upserted {total_upserted_books} books into database")
             logger.info(f"Upserted {total_upserted_books} books into database")
 
@@ -659,14 +756,6 @@ class SyncService:
             # Checkpoint WAL to flush pages to disk and release in-memory arrays to OS
             try:
                 await self.db.checkpoint("TRUNCATE")
-            except Exception:
-                pass
-
-            try:
-                del series_dict
-                del book_records
-                del books_raw
-                del all_books_map
             except Exception:
                 pass
 

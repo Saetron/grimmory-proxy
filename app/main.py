@@ -75,12 +75,15 @@ async def lifespan(app: FastAPI):
     await db.cleanup_stale_page_calc_jobs()
     await db.reset_stale_fetching_mapping_items()
     try:
+        await db.prune_expired_proxy_sessions()
+    except Exception as exc:
+        logger.debug(f"Startup expired proxy session cleanup skipped: {exc}")
+    try:
         from app.services.metadata_mapping import save_mappings_file
-        existing_map = await db.export_mapping_backup()
-        if existing_map["mapping_queue"] or existing_map["book_provider_mappings"]:
+        if await db.has_mapping_backup_rows():
             await save_mappings_file(db)
     except Exception as exc:
-        logger.warning(f"Shutdown mappings backup skipped: {exc}")
+        logger.warning(f"Startup mappings backup skipped: {exc}")
     await db.checkpoint("TRUNCATE")
     from app.services.memory import configure_gc, release_memory, start_memory_gc_loop
     configure_gc()
@@ -112,8 +115,7 @@ async def lifespan(app: FastAPI):
         pass
     try:
         from app.services.metadata_mapping import save_mappings_file
-        existing_map = await db.export_mapping_backup()
-        if existing_map["mapping_queue"] or existing_map["book_provider_mappings"]:
+        if await db.has_mapping_backup_rows():
             await save_mappings_file(db)
     except Exception as exc:
         logger.warning(f"Shutdown mappings backup skipped: {exc}")

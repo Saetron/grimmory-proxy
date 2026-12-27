@@ -518,15 +518,15 @@ class Database:
         }
 
     async def _open_configured_connection(self) -> aiosqlite.Connection:
-        conn = await aiosqlite.connect(self.db_path, timeout=60.0)
+        conn = await aiosqlite.connect(self.db_path, timeout=60.0, cached_statements=32)
         await conn.execute("PRAGMA busy_timeout = 60000")
         await conn.execute("PRAGMA synchronous = NORMAL")
         await conn.execute(f"PRAGMA cache_size = {settings.sqlite_cache_size}")
         await conn.execute(f"PRAGMA mmap_size = {settings.sqlite_mmap_size}")
-        await conn.execute("PRAGMA temp_store = MEMORY")
+        await conn.execute("PRAGMA temp_store = DEFAULT")
         return conn
 
-    async def shrink_pool_memory(self) -> None:
+    async def shrink_pool_memory(self, close_idle: bool = False) -> None:
         if not self._pool_enabled or not self._pool_conns:
             return
         try:
@@ -550,7 +550,8 @@ class Database:
                 healthy = False
             finally:
                 if (
-                    healthy
+                    not close_idle
+                    and healthy
                     and self._pool_enabled
                     and self._pool_loop == loop
                     and self._pool_db_path == self.db_path
@@ -577,12 +578,12 @@ class Database:
     @asynccontextmanager
     async def get_db(self):
         if not self._pool_enabled:
-            async with aiosqlite.connect(self.db_path, timeout=60.0) as db:
+            async with aiosqlite.connect(self.db_path, timeout=60.0, cached_statements=32) as db:
                 await db.execute("PRAGMA busy_timeout = 60000")
                 await db.execute("PRAGMA synchronous = NORMAL")
                 await db.execute(f"PRAGMA cache_size = {settings.sqlite_cache_size}")
                 await db.execute(f"PRAGMA mmap_size = {settings.sqlite_mmap_size}")
-                await db.execute("PRAGMA temp_store = MEMORY")
+                await db.execute("PRAGMA temp_store = DEFAULT")
                 yield db
             return
 
@@ -673,7 +674,7 @@ class Database:
                 else:
                     raise
 
-    async def checkpoint(self, mode: str = "PASSIVE") -> None:
+    async def checkpoint(self, mode: str = "PASSIVE", close_idle_pool: bool = False) -> None:
         """
         Runs a WAL checkpoint to flush WAL frames to the database and reclaim memory/disk.
         Modes: 'PASSIVE', 'FULL', 'RESTART', 'TRUNCATE'.
@@ -682,7 +683,7 @@ class Database:
             async with self.write_db() as db:
                 await db.execute(f"PRAGMA wal_checkpoint({mode})")
                 await db.execute("PRAGMA shrink_memory")
-            await self.shrink_pool_memory()
+            await self.shrink_pool_memory(close_idle=close_idle_pool)
         except Exception as e:
             logger.debug(f"WAL checkpoint ({mode}) exception: {e}")
 
@@ -6880,6 +6881,21 @@ class Database:
 
         await self._execute_write_with_retry(_op, "cleanup_orphaned_book_mappings")
         return deleted
+
+    async def has_mapping_backup_rows(self) -> bool:
+        """Return True if any mapping backup table contains at least one row without loading payloads."""
+        async with self.get_db() as db:
+            row = await (
+                await db.execute(
+                    """
+                    SELECT
+                        EXISTS(SELECT 1 FROM metadata_mapping_queue LIMIT 1)
+                        OR EXISTS(SELECT 1 FROM book_provider_mappings LIMIT 1)
+                        OR EXISTS(SELECT 1 FROM target_provider_links LIMIT 1)
+                    """
+                )
+            ).fetchone()
+            return bool(row and row[0])
 
     async def export_mapping_backup(self) -> Dict[str, Any]:
         async with self.get_db() as db:

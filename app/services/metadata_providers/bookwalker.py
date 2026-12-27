@@ -459,6 +459,11 @@ class BookWalkerDumpManager:
             except sqlite3.Error:
                 pass
             conn.close()
+            try:
+                from app.services.memory import advise_file_dontneed
+                advise_file_dontneed(out_sqlite_path)
+            except Exception:
+                pass
 
     def start_download(self, force: bool = False) -> Dict[str, Any]:
         if self._task is not None and not self._task.done():

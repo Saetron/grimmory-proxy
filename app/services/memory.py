@@ -2,28 +2,208 @@ import asyncio
 import ctypes
 import gc
 import logging
+import os
+from pathlib import Path
 import resource
 import sys
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple, Union
 
 logger = logging.getLogger("grimmory_proxy.memory")
 
+_MALLCTL_ARENAS_ALL = 4096
+
 _LIBC = None
+_MALLCTL = None
 if sys.platform.startswith("linux"):
     try:
         _LIBC = ctypes.CDLL("libc.so.6")
     except Exception:
         _LIBC = None
+    try:
+        _proc = ctypes.CDLL(None)
+        _mallctl_fn = getattr(_proc, "mallctl", None)
+        if _mallctl_fn is not None:
+            _mallctl_fn.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+            ]
+            _mallctl_fn.restype = ctypes.c_int
+            _MALLCTL = _mallctl_fn
+    except Exception:
+        _MALLCTL = None
 
 _last_gc_status: Dict[str, Any] = {
     "last_run_at": None,
     "collected": 0,
     "trimmed": False,
+    "allocator": "system",
     "rss_before_mb": None,
     "rss_after_mb": None,
     "pruned": {},
 }
+
+
+def detect_allocator() -> str:
+    """Return the active native allocator name ('jemalloc', 'glibc', or 'system')."""
+    if _MALLCTL is not None:
+        return "jemalloc"
+    if _LIBC is not None:
+        return "glibc"
+    return "system"
+
+
+def _purge_allocator_memory() -> Tuple[bool, str]:
+    """Purge free arenas back to the OS via jemalloc mallctl or glibc malloc_trim."""
+    if _MALLCTL is not None:
+        try:
+            rc = _MALLCTL(f"arena.{_MALLCTL_ARENAS_ALL}.purge".encode("ascii"), None, None, None, 0)
+            try:
+                _MALLCTL(f"arena.{_MALLCTL_ARENAS_ALL}.decay".encode("ascii"), None, None, None, 0)
+            except Exception:
+                pass
+            if rc == 0:
+                return True, "jemalloc"
+        except Exception as e:
+            logger.debug(f"jemalloc mallctl purge error: {e}")
+
+    if _LIBC is not None:
+        try:
+            _LIBC.malloc_trim(0)
+            return True, "glibc"
+        except Exception as e:
+            logger.debug(f"malloc_trim(0) error: {e}")
+
+    return False, "system"
+
+
+def advise_file_dontneed(path: Union[str, Path]) -> bool:
+    """Hint to the Linux kernel to drop cold page cache entries for `path`."""
+    if not sys.platform.startswith("linux"):
+        return False
+    if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
+        return False
+    p = Path(path)
+    if not p.is_file():
+        return False
+    fd: Optional[int] = None
+    try:
+        fd = os.open(str(p), os.O_RDONLY)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        return True
+    except Exception as e:
+        logger.debug(f"posix_fadvise(DONTNEED) skipped for {p}: {e}")
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _read_kv_int_file(path: Path) -> Dict[str, int]:
+    data: Dict[str, int] = {}
+    with path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    data[parts[0].rstrip(":")] = int(parts[1])
+                except ValueError:
+                    continue
+    return data
+
+
+def get_process_memory_breakdown(status_path: str = "/proc/self/status") -> Dict[str, Optional[float]]:
+    """Return VmRSS, RssAnon, RssFile, and RssShmem in MiB parsed from /proc/self/status."""
+    if sys.platform.startswith("linux") or status_path != "/proc/self/status":
+        p = Path(status_path)
+        if p.is_file():
+            try:
+                kv = _read_kv_int_file(p)
+                def _mib(key: str) -> Optional[float]:
+                    val = kv.get(key)
+                    return round(val / 1024.0, 1) if val is not None else None
+                return {
+                    "rss_mb": _mib("VmRSS"),
+                    "rss_anon_mb": _mib("RssAnon"),
+                    "rss_file_mb": _mib("RssFile"),
+                    "rss_shmem_mb": _mib("RssShmem"),
+                }
+            except Exception:
+                pass
+    return {
+        "rss_mb": get_process_rss_mb(),
+        "rss_anon_mb": None,
+        "rss_file_mb": None,
+        "rss_shmem_mb": None,
+    }
+
+
+def get_container_memory_stats(
+    cgroup_v2_dir: str = "/sys/fs/cgroup",
+    cgroup_v1_dir: str = "/sys/fs/cgroup/memory",
+) -> Dict[str, Optional[float]]:
+    """Return container cgroup memory breakdown in MiB (supports cgroup v2 and v1)."""
+    empty: Dict[str, Optional[float]] = {
+        "docker_usage_mb": None,
+        "total_mb": None,
+        "file_cache_mb": None,
+        "active_file_mb": None,
+        "inactive_file_mb": None,
+        "anon_mb": None,
+    }
+    mb = 1048576.0
+
+    v2_root = Path(cgroup_v2_dir)
+    v2_cur = v2_root / "memory.current"
+    v2_stat = v2_root / "memory.stat"
+    if v2_cur.is_file() and v2_stat.is_file():
+        try:
+            current = int(v2_cur.read_text(encoding="utf-8").strip())
+            st = _read_kv_int_file(v2_stat)
+            inactive_file = st.get("inactive_file", 0)
+            active_file = st.get("active_file", 0)
+            file_cache = st.get("file", active_file + inactive_file)
+            anon = st.get("anon", 0)
+            return {
+                "docker_usage_mb": round(max(0, current - inactive_file) / mb, 1),
+                "total_mb": round(current / mb, 1),
+                "file_cache_mb": round(file_cache / mb, 1),
+                "active_file_mb": round(active_file / mb, 1),
+                "inactive_file_mb": round(inactive_file / mb, 1),
+                "anon_mb": round(anon / mb, 1),
+            }
+        except Exception:
+            pass
+
+    v1_root = Path(cgroup_v1_dir)
+    v1_cur = v1_root / "memory.usage_in_bytes"
+    v1_stat = v1_root / "memory.stat"
+    if v1_cur.is_file() and v1_stat.is_file():
+        try:
+            current = int(v1_cur.read_text(encoding="utf-8").strip())
+            st = _read_kv_int_file(v1_stat)
+            inactive_file = st.get("total_inactive_file", st.get("inactive_file", 0))
+            active_file = st.get("total_active_file", st.get("active_file", 0))
+            file_cache = st.get("total_cache", st.get("cache", active_file + inactive_file))
+            anon = st.get("total_rss", st.get("rss", 0))
+            return {
+                "docker_usage_mb": round(max(0, current - inactive_file) / mb, 1),
+                "total_mb": round(current / mb, 1),
+                "file_cache_mb": round(file_cache / mb, 1),
+                "active_file_mb": round(active_file / mb, 1),
+                "inactive_file_mb": round(inactive_file / mb, 1),
+                "anon_mb": round(anon / mb, 1),
+            }
+        except Exception:
+            pass
+
+    return empty
 
 
 def get_process_rss_mb() -> Optional[float]:
@@ -65,6 +245,7 @@ def prune_in_memory_caches(
         "auth": 0,
         "favorites": 0,
         "progress_locks": 0,
+        "providers": 0,
     }
 
     try:
@@ -107,6 +288,19 @@ def prune_in_memory_caches(
     except Exception as e:
         logger.debug(f"Error pruning page progress locks: {e}")
 
+    try:
+        main_mod = sys.modules.get("app.main")
+        mapping_svc = getattr(main_mod, "metadata_mapping_service", None) if main_mod is not None else None
+        if mapping_svc is not None and hasattr(mapping_svc, "providers"):
+            prov_pruned = 0
+            for prov in mapping_svc.providers.values():
+                prune_fn = getattr(prov, "prune_caches", None)
+                if callable(prune_fn):
+                    prov_pruned += int(prune_fn() or 0)
+            pruned["providers"] = prov_pruned
+    except Exception as e:
+        logger.debug(f"Error pruning metadata provider caches: {e}")
+
     return pruned
 
 
@@ -116,8 +310,8 @@ def release_memory(
 ) -> Dict[str, Any]:
     """
     Prune stale/volatile in-memory caches, trigger full Python garbage collection,
-    and instruct glibc malloc (on Linux / Docker containers) to release unused heap
-    memory back to the operating system via malloc_trim(0).
+    and instruct the active allocator (jemalloc mallctl purge/decay or glibc malloc_trim)
+    to release unused heap memory back to the operating system.
     """
     rss_before_mb = get_process_rss_mb()
     pruned = prune_in_memory_caches(
@@ -133,18 +327,13 @@ def release_memory(
     except Exception as e:
         logger.debug(f"gc.collect(2) error: {e}")
 
-    trimmed = False
-    if _LIBC is not None:
-        try:
-            _LIBC.malloc_trim(0)
-            trimmed = True
-        except Exception as e:
-            logger.debug(f"malloc_trim(0) error: {e}")
+    trimmed, allocator = _purge_allocator_memory()
 
     rss_after_mb = get_process_rss_mb()
     result = {
         "collected": collected,
         "trimmed": trimmed,
+        "allocator": allocator,
         "rss_before_mb": rss_before_mb,
         "rss_after_mb": rss_after_mb,
         "pruned": pruned,
@@ -157,7 +346,7 @@ def release_memory(
 
 
 def get_memory_telemetry(db: Any = None) -> Dict[str, Any]:
-    """Return live RSS, GC state, last GC run telemetry, and in-memory cache sizes."""
+    """Return live RSS, allocator/cgroup breakdown, GC telemetry, and in-memory cache sizes."""
     from app.config import settings
 
     img_stats: Dict[str, Any] = {"type": settings.image_cache_type, "item_count": 0, "total_bytes": 0, "hits": 0, "misses": 0}
@@ -175,16 +364,22 @@ def get_memory_telemetry(db: Any = None) -> Dict[str, Any]:
         pass
 
     active_sessions = 0
+    cookie_sessions = 0
+    api_key_sessions = 0
     try:
         from app.services import auth as auth_mod
         active_sessions = len(auth_mod._active_sessions)
+        cookie_sessions = len(auth_mod._cookie_sessions)
+        api_key_sessions = len(auth_mod._api_key_sessions)
     except Exception:
         pass
 
     progress_locks = 0
+    book_meta_cache = 0
     try:
         from app.routers import komga_books
         progress_locks = len(komga_books._page_progress_locks)
+        book_meta_cache = len(komga_books._book_meta_cache)
     except Exception:
         pass
 
@@ -195,8 +390,15 @@ def get_memory_telemetry(db: Any = None) -> Dict[str, Any]:
         except Exception:
             pass
 
+    breakdown = get_process_memory_breakdown()
+    container = get_container_memory_stats()
+
     return {
-        "rss_mb": get_process_rss_mb(),
+        "rss_mb": breakdown["rss_mb"],
+        "rss_anon_mb": breakdown["rss_anon_mb"],
+        "rss_file_mb": breakdown["rss_file_mb"],
+        "allocator": detect_allocator(),
+        "container": container,
         "gc_thresholds": list(gc.get_threshold()),
         "gc_counts": list(gc.get_count()),
         "gc_interval_minutes": int(settings.memory_gc_interval_minutes or 0),
@@ -205,7 +407,10 @@ def get_memory_telemetry(db: Any = None) -> Dict[str, Any]:
             "image_cache": img_stats,
             "memory_cache_items": mem_cache_items,
             "active_sessions": active_sessions,
+            "cookie_sessions": cookie_sessions,
+            "api_key_sessions": api_key_sessions,
             "progress_locks": progress_locks,
+            "book_meta_cache": book_meta_cache,
             "db_pool": db_pool,
         },
     }
@@ -231,7 +436,12 @@ async def start_memory_gc_loop(db: Any) -> None:
                 continue
 
             try:
-                await db.checkpoint("PASSIVE")
+                await db.prune_expired_proxy_sessions()
+            except Exception as e:
+                logger.debug(f"Periodic GC proxy session prune skipped: {e}")
+
+            try:
+                await db.checkpoint("PASSIVE", close_idle_pool=True)
             except Exception as e:
                 logger.debug(f"Periodic GC WAL checkpoint skipped: {e}")
 

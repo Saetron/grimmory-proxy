@@ -188,6 +188,16 @@ class HanashiMediaProvider(BaseMetadataProvider):
             await self._client.aclose()
             self._client = None
 
+    def prune_caches(self) -> int:
+        if not self._sitemap_cache:
+            return 0
+        if (time.monotonic() - self._sitemap_cached_at) >= self._sitemap_ttl_s:
+            count = len(self._sitemap_cache)
+            self._sitemap_cache.clear()
+            self._sitemap_cached_at = 0.0
+            return count
+        return 0
+
     @staticmethod
     def parse_url_info(url: str) -> Optional[Tuple[str, str]]:
         """Returns `('series' | 'volume', slug)` for a Hanashi Media URL or shorthand."""

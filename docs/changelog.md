@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Container Memory Allocator (`Dockerfile`)**: Switched the production container image to `libjemalloc2` (`PYTHONMALLOC=malloc`, `LD_PRELOAD=/usr/local/lib/libjemalloc.so.2`, `MALLOC_CONF="background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000,narenas:2"`) to eliminate CPython `pymalloc` 256 KiB arena pinning where RSS stays elevated after large syncs despite `gc.collect(2)` and `malloc_trim(0)`.
+
+### Performance
+- **Streaming Catalog & User Read-Progress Sync (`app/clients/grimmory.py`, `app/services/sync.py`, `app/services/user_sync.py`)**:
+  - Added incremental JSON array streaming (`_iter_json_array_response`, `iter_all_books`, `iter_library_books`) using `httpx` streaming responses and `json.JSONDecoder.raw_decode()` so large `/api/v1/books` payloads are no longer buffered in full as bytes + text + parsed list (~3× RAM spike).
+  - Updated `SyncService.sync_all_metadata()` to ingest and release one library at a time when no cross-library global rule pass (`merge_case_duplicates` or `matches_any_author`) is active.
+  - Updated `UserSyncService` to release memory with `clear_caches=False` so periodic read-progress syncs no longer wipe active reader page caches.
+- **SQLite Pool & Mapping Backup Efficiency (`app/database.py`, `app/services/metadata_mapping.py`, `app/main.py`)**:
+  - Reduced per-connection SQLite `cached_statements` from 128 to 32, changed `PRAGMA temp_store` from `MEMORY` to `DEFAULT`, and added `shrink_pool_memory(close_idle=True)` / `checkpoint(..., close_idle_pool=True)` for periodic GC and manual memory reclaim.
+  - Added lightweight `Database.has_mapping_backup_rows()` to avoid loading full mapping backups twice on startup, shutdown, backup loops, and empty-DB restore checks.
+  - Stream-wrote `metadata_mappings.json` directly with `json.dump()` instead of building a giant string in RAM, cached `get_mappings_backup_status()` by `(mtime_ns, size)`, and issued `posix_fadvise(POSIX_FADV_DONTNEED)` on cold bulk files (`metadata_mappings.json`, newly extracted `mangabaka.sqlite` and `bookwalker.sqlite`).
+- **Enhanced Memory & Container Telemetry (`app/services/memory.py`, `app/routers/admin_webui.py`, `app/templates/stats.html`)**:
+  - Added jemalloc `mallctl("arena.4096.purge" / "arena.4096.decay")` purging with automatic glibc `malloc_trim(0)` fallback.
+  - Added `/proc/self/status` `RssAnon`/`RssFile` breakdown, cgroup v2/v1 container memory vs kernel file cache reporting, allocator label, and cookie/API-key session counts on `/stats` so Docker/Unraid container totals (including OS-reclaimable file cache) are clearly distinguished from actual Python process RSS.
+
+### Fixed
+- **Expired Proxy Sessions & Provider Sitemap Pruning (`app/services/memory.py`, `app/main.py`, `app/services/metadata_providers/hanashi.py`)**: Scheduled `db.prune_expired_proxy_sessions()` at startup, during periodic GC, and on manual memory reclaim, and added `HanashiMediaProvider.prune_caches()` invoked during cache pruning cycles.
+
 ### Removed
 - **Age Rating Preset Pills (`app/templates/metadata.html`, `app/static/metadata.js`, `app/static/style.css`)**: Removed the `0+`–`18+` quick-preset pill buttons from the Metadata Rules rating editor.
 

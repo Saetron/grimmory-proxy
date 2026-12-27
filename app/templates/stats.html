@@ -586,12 +586,13 @@
   {% set mt_img = mt_caches.get('image_cache') or {} %}
   {% set mt_pool = mt_caches.get('db_pool') or {} %}
   {% set mt_last = mt.get('last_gc') or {} %}
+  {% set mt_container = mt.get('container') or {} %}
   <div class="panel-card" style="margin-bottom: 2rem;">
     <div class="panel-header" style="flex-wrap: wrap; gap: 0.75rem;">
       <div>
         <div class="panel-title">Memory, GC &amp; Runtime Caches</div>
         <p style="color: var(--color-text-muted); font-size: 0.8rem; margin-top: 0.2rem;">
-          Live process RSS, periodic GC schedule, and in-memory cache footprints.
+          Live process RSS, container memory &amp; kernel file cache, periodic GC schedule, and in-memory cache footprints.
         </p>
       </div>
       <button type="button" id="btn-stats-reclaim-mem" class="btn btn-secondary btn-sm">Reclaim Memory</button>
@@ -603,7 +604,28 @@
         <div id="stats-rss-val" style="font-size: 1.25rem; font-weight: 700; color: var(--color-text-strong); margin-top: 0.2rem;">
           {% if mt.get('rss_mb') is not none %}{{ mt.get('rss_mb') }} MiB{% else %}N/A{% endif %}
         </div>
+        <div id="stats-rss-sub" style="font-size: 0.7rem; color: var(--color-text-muted);">
+          {% if mt.get('rss_anon_mb') is not none or mt.get('rss_file_mb') is not none %}
+            Anon: {{ mt.get('rss_anon_mb') if mt.get('rss_anon_mb') is not none else '?' }} MiB · File: {{ mt.get('rss_file_mb') if mt.get('rss_file_mb') is not none else '?' }} MiB
+          {% else %}
+            Allocator: {{ mt.get('allocator', 'system') }}
+          {% endif %}
+        </div>
+        {% if mt.get('rss_anon_mb') is not none or mt.get('rss_file_mb') is not none %}
+        <div style="font-size: 0.68rem; color: var(--color-text-muted);">Allocator: {{ mt.get('allocator', 'system') }}</div>
+        {% endif %}
       </div>
+      {% if mt_container.get('docker_usage_mb') is not none %}
+      <div style="padding: 0.75rem; border: 1px solid var(--color-border); border-radius: 8px;">
+        <div style="font-size: 0.72rem; color: var(--color-text-muted); text-transform: uppercase;">Container Memory</div>
+        <div id="stats-container-mem-val" style="font-size: 1.25rem; font-weight: 700; color: var(--color-text-strong); margin-top: 0.2rem;">
+          {{ mt_container.get('docker_usage_mb') }} MiB
+        </div>
+        <div id="stats-container-mem-sub" style="font-size: 0.7rem; color: var(--color-text-muted);">
+          File cache: {{ mt_container.get('file_cache_mb') if mt_container.get('file_cache_mb') is not none else '?' }} MiB (OS-reclaimable)
+        </div>
+      </div>
+      {% endif %}
       <div style="padding: 0.75rem; border: 1px solid var(--color-border); border-radius: 8px;">
         <div style="font-size: 0.72rem; color: var(--color-text-muted); text-transform: uppercase;">GC Interval</div>
         <div style="font-size: 1.25rem; font-weight: 700; color: var(--color-text-strong); margin-top: 0.2rem;">
@@ -625,13 +647,13 @@
           {{ mt_caches.get('active_sessions', 0) }} sess · {{ mt_caches.get('memory_cache_items', 0) }} meta
         </div>
         <div style="font-size: 0.7rem; color: var(--color-text-muted);">
-          Locks: {{ mt_caches.get('progress_locks', 0) }} · DB Pool: {{ mt_pool.get('idle', 0) }}/{{ mt_pool.get('max_size', 0) }}
+          Cookies: {{ mt_caches.get('cookie_sessions', 0) }} · Keys: {{ mt_caches.get('api_key_sessions', 0) }} · Locks: {{ mt_caches.get('progress_locks', 0) }} · DB Pool: {{ mt_pool.get('idle', 0) }}/{{ mt_pool.get('max_size', 0) }}
         </div>
       </div>
     </div>
     <div id="stats-last-gc-line" style="margin-top: 0.75rem; font-size: 0.78rem; color: var(--color-text-muted);">
       {% if mt_last.get('last_run_at') %}
-        Last GC: {{ mt_last.get('last_run_at')[:19].replace('T', ' ') }} UTC · collected {{ mt_last.get('collected', 0) }} object(s) · RSS {{ mt_last.get('rss_before_mb') }}→{{ mt_last.get('rss_after_mb') }} MiB
+        Last GC: {{ mt_last.get('last_run_at')[:19].replace('T', ' ') }} UTC · collected {{ mt_last.get('collected', 0) }} object(s) · allocator {{ mt_last.get('allocator', mt.get('allocator', 'system')) }} · RSS {{ mt_last.get('rss_before_mb') }}→{{ mt_last.get('rss_after_mb') }} MiB
       {% else %}
         No GC cycle recorded yet in this process.
       {% endif %}
@@ -793,13 +815,39 @@ document.addEventListener("DOMContentLoaded", () => {
         const res = await fetch("/admin/api/optimize-storage", { method: "POST" });
         const data = await res.json();
         const mem = data.memory || {};
+        const mt = data.memory_telemetry || {};
+        const mtLast = mt.last_gc || {};
+        const mtImg = (mt.caches && mt.caches.image_cache) || {};
+        const mtContainer = mt.container || {};
         if (statusBox) {
           statusBox.style.display = "block";
-          statusBox.textContent = `Reclaimed memory: collected ${mem.collected ?? 0} object(s), RSS ${mem.rss_before_mb ?? "?"}→${mem.rss_after_mb ?? "?"} MiB.`;
+          statusBox.textContent = `Reclaimed memory: collected ${mem.collected ?? 0} object(s), allocator ${mem.allocator || mt.allocator || "system"}, RSS ${mem.rss_before_mb ?? "?"}→${mem.rss_after_mb ?? "?"} MiB.`;
         }
         const rssEl = document.getElementById("stats-rss-val");
         if (rssEl && mem.rss_after_mb !== null && mem.rss_after_mb !== undefined) {
           rssEl.textContent = `${mem.rss_after_mb} MiB`;
+        }
+        const rssSubEl = document.getElementById("stats-rss-sub");
+        if (rssSubEl && (mt.rss_anon_mb !== null && mt.rss_anon_mb !== undefined || mt.rss_file_mb !== null && mt.rss_file_mb !== undefined)) {
+          rssSubEl.textContent = `Anon: ${mt.rss_anon_mb ?? "?"} MiB · File: ${mt.rss_file_mb ?? "?"} MiB`;
+        }
+        const contEl = document.getElementById("stats-container-mem-val");
+        if (contEl && mtContainer.docker_usage_mb !== null && mtContainer.docker_usage_mb !== undefined) {
+          contEl.textContent = `${mtContainer.docker_usage_mb} MiB`;
+        }
+        const contSubEl = document.getElementById("stats-container-mem-sub");
+        if (contSubEl && mtContainer.file_cache_mb !== null && mtContainer.file_cache_mb !== undefined) {
+          contSubEl.textContent = `File cache: ${mtContainer.file_cache_mb} MiB (OS-reclaimable)`;
+        }
+        const pcEl = document.getElementById("stats-page-cache-val");
+        if (pcEl && mtImg.item_count !== undefined) {
+          const mbVal = ((mtImg.total_bytes || 0) / 1048576).toFixed(1);
+          pcEl.textContent = `${mtImg.item_count} / ${mbVal} MB`;
+        }
+        const lastGcEl = document.getElementById("stats-last-gc-line");
+        if (lastGcEl && mtLast.last_run_at) {
+          const ts = String(mtLast.last_run_at).slice(0, 19).replace("T", " ");
+          lastGcEl.textContent = `Last GC: ${ts} UTC · collected ${mtLast.collected ?? 0} object(s) · allocator ${mtLast.allocator || mt.allocator || "system"} · RSS ${mtLast.rss_before_mb ?? "?"}→${mtLast.rss_after_mb ?? "?"} MiB`;
         }
       } catch (err) {
         if (statusBox) {

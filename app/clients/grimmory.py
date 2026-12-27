@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import random
 import time
@@ -59,6 +60,83 @@ def _is_transient_write_conflict(
             return True, f"HTTP 400 DB conflict ({body_text[:120]})"
 
     return False, f"HTTP {code}"
+
+
+async def _iter_json_array_response(
+    resp: httpx.Response,
+    chunk_size: int = 65536,
+) -> AsyncIterator[Any]:
+    """
+    Incrementally parse and yield elements from a streaming top-level JSON array
+    HTTP response without buffering the entire body or parsed list in RAM.
+    """
+    decoder = json.JSONDecoder()
+    buf = ""
+    pos = 0
+    started = False
+    eof = False
+    text_iter = resp.aiter_text(chunk_size=chunk_size)
+
+    try:
+        while True:
+            # Skip whitespace
+            while pos < len(buf) and buf[pos] in " \t\r\n":
+                pos += 1
+
+            if pos >= len(buf):
+                if eof:
+                    return
+                if pos > 0:
+                    buf = ""
+                    pos = 0
+                try:
+                    chunk = await text_iter.__anext__()
+                except StopAsyncIteration:
+                    eof = True
+                    return
+                if chunk:
+                    buf += chunk
+                continue
+
+            if not started:
+                if buf[pos] != "[":
+                    return
+                started = True
+                pos += 1
+                continue
+
+            ch = buf[pos]
+            if ch == "]":
+                return
+            if ch == ",":
+                pos += 1
+                continue
+
+            try:
+                item, end_pos = decoder.raw_decode(buf, pos)
+            except json.JSONDecodeError:
+                if eof:
+                    raise
+                if pos > 65536:
+                    buf = buf[pos:]
+                    pos = 0
+                try:
+                    chunk = await text_iter.__anext__()
+                except StopAsyncIteration:
+                    eof = True
+                    continue
+                if chunk:
+                    buf += chunk
+                continue
+
+            pos = end_pos
+            if pos > 65536:
+                buf = buf[pos:]
+                pos = 0
+            yield item
+    finally:
+        if hasattr(resp, "aclose"):
+            await resp.aclose()
 
 
 class GrimmoryClient:
@@ -269,6 +347,31 @@ class GrimmoryClient:
                 resp = await http_fn(url, headers=self._headers(auth_token), **kwargs)
         return resp, auth_token
 
+    async def _stream_get_with_auth(
+        self,
+        url: str,
+        token: Optional[str] = None,
+        retry_always: bool = False,
+        http_client: Optional[httpx.AsyncClient] = None,
+    ) -> Tuple[httpx.Response, str]:
+        is_sync = self._is_sync_token(token)
+        auth_token = token or await self.get_sync_token()
+        client = http_client or self._http_client
+        req = client.build_request("GET", url, headers=self._headers(auth_token))
+        resp = await client.send(req, stream=True)
+        if resp.status_code in (401, 403) and (retry_always or is_sync):
+            await resp.aclose()
+            new_token, used_cached = await self._refresh_token_after_auth_failure(auth_token)
+            req = client.build_request("GET", url, headers=self._headers(new_token))
+            resp = await client.send(req, stream=True)
+            auth_token = new_token
+            if resp.status_code in (401, 403) and used_cached:
+                await resp.aclose()
+                auth_token = await self.get_sync_token(force=True, failed_token=new_token)
+                req = client.build_request("GET", url, headers=self._headers(auth_token))
+                resp = await client.send(req, stream=True)
+        return resp, auth_token
+
     # ---------------- Upstream Queries ----------------
 
     async def get_libraries(self, token: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -282,6 +385,20 @@ class GrimmoryClient:
             return resp.json()
         return []
 
+    async def iter_library_books(
+        self,
+        library_id: int,
+        token: Optional[str] = None,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        resp, _ = await self._stream_get_with_auth(f"/api/v1/libraries/{library_id}/book", token=token)
+        if resp.status_code != 200:
+            if hasattr(resp, "aclose"):
+                await resp.aclose()
+            return
+        async for item in _iter_json_array_response(resp):
+            if isinstance(item, dict):
+                yield item
+
     async def get_all_books(self, token: Optional[str] = None) -> List[Dict[str, Any]]:
         is_sync = self._is_sync_token(token)
         resp, _ = await self._request_with_auth("GET", "/api/v1/books", token=token)
@@ -291,6 +408,22 @@ class GrimmoryClient:
             return []
         resp.raise_for_status()
         return resp.json()
+
+    async def iter_all_books(self, token: Optional[str] = None) -> AsyncIterator[Dict[str, Any]]:
+        is_sync = self._is_sync_token(token)
+        resp, _ = await self._stream_get_with_auth("/api/v1/books", token=token)
+        if resp.status_code != 200:
+            try:
+                if not is_sync and resp.status_code in (401, 403):
+                    return
+                resp.raise_for_status()
+                return
+            finally:
+                if hasattr(resp, "aclose"):
+                    await resp.aclose()
+        async for item in _iter_json_array_response(resp):
+            if isinstance(item, dict):
+                yield item
 
     async def get_book(self, book_id: int, token: Optional[str] = None) -> Dict[str, Any]:
         resp, _ = await self._request_with_auth("GET", f"/api/v1/books/{book_id}", token=token, retry_always=True)
