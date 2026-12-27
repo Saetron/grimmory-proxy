@@ -535,6 +535,15 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
                 if e.response.status_code in (404, 410):
                     logger.warning(f"Book {book_id} was removed from Grimmory (HTTP {e.response.status_code}); marking deleted.")
                     await db.mark_book_deleted(book_id)
+                    try:
+                        sid = record.get("series_id")
+                        await asyncio.to_thread(
+                            thumbnail_cache.invalidate_books,
+                            [book_id],
+                            [sid] if sid else None,
+                        )
+                    except Exception as thumb_exc:
+                        logger.debug(f"Thumbnail invalidation failed for deleted book {book_id}: {thumb_exc}")
                     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
                 raise
 
@@ -810,6 +819,15 @@ def get_books_router(db: Database, page_calculator: PageCalculator) -> APIRouter
             if e.response.status_code in (404, 410):
                 logger.warning(f"Book {book_id} was removed from Grimmory (HTTP {e.response.status_code}); marking deleted.")
                 await db.mark_book_deleted(book_id)
+                try:
+                    sid = record.get("series_id")
+                    await asyncio.to_thread(
+                        thumbnail_cache.invalidate_books,
+                        [book_id],
+                        [sid] if sid else None,
+                    )
+                except Exception as thumb_exc:
+                    logger.debug(f"Thumbnail invalidation failed for deleted book {book_id}: {thumb_exc}")
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Book not found")
             raise
 

@@ -87,6 +87,7 @@
 | `RULES_PATH` | *(beside `config.json`)* | Path to auto-saved `metadata_rules.json` file. |
 | `MAPPINGS_PATH` | *(beside `config.json`)* | Path to periodic `metadata_mappings.json` backup file. |
 | `THUMBNAILS_DIR` | `/app/data/thumbnails` | Path to disk cache for cover thumbnails. |
+| `THUMBNAIL_CACHE_MAX_AGE_DAYS` | `30` | Maximum age in days for cached cover and page thumbnails before automatic expiration (`0` to disable age expiration; orphaned thumbnails are still cleaned). |
 | `PORT` | `8080` | Port the proxy listens on inside the container. |
 | `HOST` | `0.0.0.0` | Bind host address. |
 | `CACHE_TTL` | `300` | TTL in seconds for in-memory page metadata caches. |

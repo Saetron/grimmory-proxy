@@ -477,15 +477,17 @@ def get_series_router(db: Database) -> APIRouter:
         if series:
             require_library_access(user, series.get("library_id"), detail="Series not found")
 
-        # Check disk cache first
-        cached = thumbnail_cache.get_thumbnail("series", series_id)
-        if not cached and target_series_id != series_id:
-            cached = thumbnail_cache.get_thumbnail("series", target_series_id)
+        canonical_series_id = str(series["id"]) if series else target_series_id
+
+        # Check disk cache first (canonical series ID, falling back to requested alias)
+        cached = thumbnail_cache.get_thumbnail("series", canonical_series_id)
+        if not cached and series_id != canonical_series_id:
+            cached = thumbnail_cache.get_thumbnail("series", series_id)
         if cached:
             return Response(content=cached, media_type="image/jpeg")
 
         # Find first book in series
-        books, _ = await db.get_books_list(series_id=target_series_id, limit=1)
+        books, _ = await db.get_books_list(series_id=canonical_series_id, limit=1)
         if not books:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Series thumbnail not found")
 
@@ -493,9 +495,11 @@ def get_series_router(db: Database) -> APIRouter:
         book_thumb = thumbnail_cache.get_thumbnail("book", str(first_book_id))
         if not book_thumb:
             book_thumb = await grimmory_client.stream_thumbnail(first_book_id, token=user.token)
+            if book_thumb:
+                thumbnail_cache.save_thumbnail("book", str(first_book_id), book_thumb)
 
         if book_thumb:
-            thumbnail_cache.save_thumbnail("series", series_id, book_thumb)
+            thumbnail_cache.save_thumbnail("series", canonical_series_id, book_thumb)
             return Response(content=book_thumb, media_type="image/jpeg")
 
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Series thumbnail not found")

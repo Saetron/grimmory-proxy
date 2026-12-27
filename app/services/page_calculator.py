@@ -15,6 +15,7 @@ from app.config import settings
 from app.database import Database
 from app.models.internal import PageCalcStatus
 from app.models.komga import PageDto
+from app.services.cache import thumbnail_cache
 
 logger = logging.getLogger("grimmory_proxy.page_calculator")
 
@@ -375,6 +376,15 @@ class PageCalculator:
                 self.log(f"Book {book_id} ('{book_name}') was removed from Grimmory (HTTP {e.response.status_code}); marking as deleted.", level="warning")
                 await self.db.mark_book_deleted(book_id)
                 await self.db.delete_page_calc_error(book_id)
+                try:
+                    sid = book.get("series_id")
+                    await asyncio.to_thread(
+                        thumbnail_cache.invalidate_books,
+                        [book_id],
+                        [sid] if sid else None,
+                    )
+                except Exception as thumb_exc:
+                    logger.debug(f"Thumbnail invalidation failed for deleted book {book_id}: {thumb_exc}")
                 return "removed"
             err_msg = f"HTTP {e.response.status_code} error from Grimmory server"
             self.log(f"ERROR: {err_msg} calculating pages for book {book_id} ('{book_name}'): {e}", level="error")
@@ -395,6 +405,15 @@ class PageCalculator:
                 self.log(f"Book {book_id} ('{book_name}') was removed from Grimmory; marking as deleted: {e}", level="warning")
                 await self.db.mark_book_deleted(book_id)
                 await self.db.delete_page_calc_error(book_id)
+                try:
+                    sid = book.get("series_id")
+                    await asyncio.to_thread(
+                        thumbnail_cache.invalidate_books,
+                        [book_id],
+                        [sid] if sid else None,
+                    )
+                except Exception as thumb_exc:
+                    logger.debug(f"Thumbnail invalidation failed for deleted book {book_id}: {thumb_exc}")
                 return "removed"
             self.log(f"ERROR calculating pages for book {book_id} ('{book_name}') [{book_type}]: {err_msg}", level="error")
             await self.db.record_page_calc_error(

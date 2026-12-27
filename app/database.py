@@ -2002,6 +2002,37 @@ class Database:
             rows = await cursor.fetchall()
             return [r[0] for r in rows]
 
+    async def get_active_thumbnail_targets(self) -> Tuple[Set[int], Set[str]]:
+        async with self.get_db() as db:
+            cursor = await db.execute("SELECT id, series_id FROM books WHERE deleted = 0")
+            rows = await cursor.fetchall()
+            book_ids: Set[int] = set()
+            series_ids: Set[str] = set()
+            for r in rows:
+                book_ids.add(int(r[0]))
+                if r[1]:
+                    series_ids.add(str(r[1]))
+            return book_ids, series_ids
+
+    async def get_series_ids_for_books(self, book_ids: List[int]) -> Set[str]:
+        if not book_ids:
+            return set()
+        series_ids: Set[str] = set()
+        async with self.get_db() as db:
+            chunk_size = 500
+            for i in range(0, len(book_ids), chunk_size):
+                chunk = book_ids[i : i + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                cursor = await db.execute(
+                    f"SELECT DISTINCT series_id FROM books WHERE id IN ({placeholders})",
+                    chunk,
+                )
+                rows = await cursor.fetchall()
+                for r in rows:
+                    if r[0]:
+                        series_ids.add(str(r[0]))
+        return series_ids
+
     # ---------------- Read Progress Operations ----------------
 
     async def upsert_read_progress(

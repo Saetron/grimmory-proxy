@@ -83,7 +83,7 @@
 
     <!-- Section 2: Reader Image Compression -->
     <div class="panel-card" data-settings-panel="images" hidden style="margin-bottom: 1.5rem;">
-      <div class="panel-header">
+      <div class="panel-header" style="flex-wrap: wrap; gap: 0.75rem;">
         <div class="panel-title">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
@@ -92,7 +92,13 @@
           </svg>
           <span>Image Compression &amp; Caching</span>
         </div>
+        <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+          <button type="button" id="btn-settings-clean-thumbnails" class="btn btn-secondary btn-sm">Clean Stale Thumbnails</button>
+          <button type="button" id="btn-settings-clear-thumbnails" class="btn btn-ghost btn-sm">Clear Thumbnail Cache</button>
+        </div>
       </div>
+
+      <div id="settings-thumb-result" style="display: none; margin-bottom: 0.9rem; padding: 0.7rem 0.9rem; border-radius: var(--radius-md); font-size: 0.82rem; font-weight: 500;"></div>
 
       <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem;">
         <div class="form-group" style="margin-bottom: 0;">
@@ -152,6 +158,12 @@
           <label for="image_prefetch_pages">Prefetch Next Pages</label>
           <input type="number" id="image_prefetch_pages" name="image_prefetch_pages" class="form-control" value="{{ settings.image_prefetch_pages }}" min="0" max="8">
           <span style="font-size: 0.75rem; color: var(--color-text-muted);">Pre-loads upcoming pages into RAM cache in the background for instant page turns (works with compression on or off; 0 to disable).</span>
+        </div>
+
+        <div class="form-group" style="margin-bottom: 0;">
+          <label for="thumbnail_cache_max_age_days">Thumbnail Cache Max Age (Days)</label>
+          <input type="number" id="thumbnail_cache_max_age_days" name="thumbnail_cache_max_age_days" class="form-control" value="{{ settings.thumbnail_cache_max_age_days }}" min="0">
+          <span style="font-size: 0.75rem; color: var(--color-text-muted);">Expires cached cover and page thumbnails after this many days (0 to disable age expiration; orphaned thumbnails are still cleaned).</span>
         </div>
       </div>
     </div>
@@ -1560,6 +1572,57 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       } finally {
         importBtn.disabled = false;
+      }
+    });
+  }
+
+  const showSettingsThumbResult = (msg, ok) => {
+    const box = document.getElementById("settings-thumb-result");
+    if (!box) return;
+    box.style.display = "block";
+    box.style.background = ok ? "var(--color-success-bg)" : "var(--color-danger-bg)";
+    box.style.border = ok ? "1px solid var(--color-success-border)" : "1px solid var(--color-danger-border)";
+    box.style.color = ok ? "#4ade80" : "#f87171";
+    box.textContent = msg;
+  };
+
+  const settingsCleanThumbsBtn = document.getElementById("btn-settings-clean-thumbnails");
+  if (settingsCleanThumbsBtn) {
+    settingsCleanThumbsBtn.addEventListener("click", async () => {
+      settingsCleanThumbsBtn.disabled = true;
+      try {
+        const res = await fetch("/admin/api/thumbnails/cleanup", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Cleanup failed");
+        showSettingsThumbResult(data.message || `Removed ${data.removed ?? 0} stale thumbnail(s).`, true);
+      } catch (err) {
+        showSettingsThumbResult(`Thumbnail cleanup failed: ${err.message}`, false);
+      } finally {
+        settingsCleanThumbsBtn.disabled = false;
+      }
+    });
+  }
+
+  const settingsClearThumbsBtn = document.getElementById("btn-settings-clear-thumbnails");
+  if (settingsClearThumbsBtn) {
+    settingsClearThumbsBtn.addEventListener("click", async () => {
+      if (!confirm("Clear all cached cover and page thumbnails? They will be re-fetched from Grimmory on demand.")) {
+        return;
+      }
+      settingsClearThumbsBtn.disabled = true;
+      try {
+        const res = await fetch("/admin/api/thumbnails/clear", { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Clear failed");
+        showSettingsThumbResult(data.message || `Cleared ${data.removed ?? 0} cached thumbnail(s).`, true);
+      } catch (err) {
+        showSettingsThumbResult(`Clear thumbnail cache failed: ${err.message}`, false);
+      } finally {
+        settingsClearThumbsBtn.disabled = false;
       }
     });
   }

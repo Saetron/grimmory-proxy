@@ -538,7 +538,7 @@
   <div id="stats-panel-system" role="tabpanel" hidden>
   <!-- Bridge Storage & Health -->
   <div class="panel-card" style="margin-bottom: 1.5rem;">
-    <div class="panel-header">
+    <div class="panel-header" style="flex-wrap: wrap; gap: 0.75rem;">
       <div class="panel-title">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--color-primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <rect x="2" y="2" width="20" height="8" rx="2" ry="2"></rect>
@@ -548,7 +548,12 @@
         </svg>
         <span>Bridge Storage &amp; Health</span>
       </div>
+      <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+        <button type="button" id="btn-stats-clean-thumbnails" class="btn btn-secondary btn-sm">Clean Stale Thumbnails</button>
+        <button type="button" id="btn-stats-clear-thumbnails" class="btn btn-ghost btn-sm">Clear All Thumbnails</button>
+      </div>
     </div>
+    <div id="stats-thumb-status" class="alert alert-success" style="display: none; margin-bottom: 0.75rem;"></div>
     <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 0.75rem 1.5rem; font-size: 0.875rem;">
       <div style="display: flex; justify-content: space-between; align-items: center;">
         <span style="color: var(--color-text-muted);">SQLite Database + WAL:</span>
@@ -556,7 +561,7 @@
       </div>
       <div style="display: flex; justify-content: space-between; align-items: center;">
         <span style="color: var(--color-text-muted);">Cover Thumbnails Cache:</span>
-        <strong style="color: var(--color-text-strong);">{{ "{:,}".format(thumbnail_count) }} files ({{ "{:.2f} MB".format(thumbnail_bytes / (1024 * 1024)) }})</strong>
+        <strong id="stats-thumb-cache-val" style="color: var(--color-text-strong);">{{ "{:,}".format(thumbnail_count) }} files ({{ "{:.2f} MB".format(thumbnail_bytes / (1024 * 1024)) }})</strong>
       </div>
       <div style="display: flex; justify-content: space-between; align-items: center;">
         <span style="color: var(--color-text-muted);">Indexed Page Manifest Rows:</span>
@@ -900,6 +905,7 @@ document.addEventListener("DOMContentLoaded", () => {
           const ts = String(mtLast.last_run_at).slice(0, 19).replace("T", " ");
           lastGcEl.textContent = `Last GC: ${ts} UTC · collected ${mtLast.collected ?? 0} object(s) · allocator ${mtLast.allocator || mt.allocator || "system"} · RSS ${mtLast.rss_before_mb ?? "?"}→${mtLast.rss_after_mb ?? "?"} MiB`;
         }
+        updateThumbCacheLabel(data.thumbnails);
       } catch (err) {
         if (statusBox) {
           statusBox.style.display = "block";
@@ -907,6 +913,75 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       } finally {
         reclaimBtn.disabled = false;
+      }
+    });
+  }
+
+  const updateThumbCacheLabel = (thumbs) => {
+    const el = document.getElementById("stats-thumb-cache-val");
+    if (!el || !thumbs || thumbs.count === undefined) return;
+    const count = Number(thumbs.count || 0).toLocaleString();
+    const mb = (Number(thumbs.bytes || 0) / (1024 * 1024)).toFixed(2);
+    el.textContent = `${count} files (${mb} MB)`;
+  };
+
+  const cleanThumbsBtn = document.getElementById("btn-stats-clean-thumbnails");
+  if (cleanThumbsBtn) {
+    cleanThumbsBtn.addEventListener("click", async () => {
+      cleanThumbsBtn.disabled = true;
+      const statusBox = document.getElementById("stats-thumb-status");
+      try {
+        const res = await fetch("/admin/api/thumbnails/cleanup", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Cleanup failed");
+        updateThumbCacheLabel(data.thumbnails);
+        if (statusBox) {
+          statusBox.style.display = "block";
+          statusBox.className = "alert alert-success";
+          statusBox.textContent = data.message || `Removed ${data.removed ?? 0} stale thumbnail(s).`;
+        }
+      } catch (err) {
+        if (statusBox) {
+          statusBox.style.display = "block";
+          statusBox.className = "alert alert-danger";
+          statusBox.textContent = `Error cleaning thumbnails: ${err.message}`;
+        }
+      } finally {
+        cleanThumbsBtn.disabled = false;
+      }
+    });
+  }
+
+  const clearThumbsBtn = document.getElementById("btn-stats-clear-thumbnails");
+  if (clearThumbsBtn) {
+    clearThumbsBtn.addEventListener("click", async () => {
+      if (!confirm("Clear all cached cover and page thumbnails? They will be re-fetched from Grimmory on demand.")) {
+        return;
+      }
+      clearThumbsBtn.disabled = true;
+      const statusBox = document.getElementById("stats-thumb-status");
+      try {
+        const res = await fetch("/admin/api/thumbnails/clear", { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Clear failed");
+        updateThumbCacheLabel(data.thumbnails);
+        if (statusBox) {
+          statusBox.style.display = "block";
+          statusBox.className = "alert alert-success";
+          statusBox.textContent = data.message || `Cleared ${data.removed ?? 0} cached thumbnail(s).`;
+        }
+      } catch (err) {
+        if (statusBox) {
+          statusBox.style.display = "block";
+          statusBox.className = "alert alert-danger";
+          statusBox.textContent = `Error clearing thumbnails: ${err.message}`;
+        }
+      } finally {
+        clearThumbsBtn.disabled = false;
       }
     });
   }

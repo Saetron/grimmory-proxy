@@ -17,7 +17,7 @@ from app.config import settings
 from app.database import Database
 from app.models.internal import PageCalcStatus, UserSession
 from app.services.auth import AuthService
-from app.services.cache import memory_cache, thumbnail_cache
+from app.services.cache import cleanup_stale_thumbnails, memory_cache, thumbnail_cache
 from app.services.image_compressor import image_compressor
 from app.services.log_buffer import proxy_log_handler
 from app.services.page_calculator import PageCalculator
@@ -60,6 +60,11 @@ class ImageCompressionConfigRequest(BaseModel):
     max_dimension: Optional[int] = Field(None, ge=0)
     min_size_kb: Optional[int] = Field(None, ge=0)
     cache_type: Optional[Literal["memory", "none", "disk"]] = None
+
+
+class ThumbnailCleanupRequest(BaseModel):
+    max_age_days: Optional[int] = Field(None, ge=0)
+    dry_run: bool = False
 
 
 class GrimmoryConnectionTestRequest(BaseModel):
@@ -897,6 +902,55 @@ def get_admin_router(
         user_sync.status.logs = []
         return {"status": "cleared"}
 
+    @router.post("/admin/api/thumbnails/cleanup")
+    async def cleanup_thumbnails_endpoint(
+        request: Request,
+        payload: Optional[ThumbnailCleanupRequest] = None,
+    ) -> Dict[str, Any]:
+        user = await require_admin_session(request)
+        max_age = payload.max_age_days if payload is not None else None
+        dry_run = bool(payload.dry_run) if payload is not None else False
+        result = await cleanup_stale_thumbnails(
+            db,
+            max_age_days=max_age,
+            skip_orphan_check_if_empty_db=False,
+            dry_run=dry_run,
+        )
+        freed_mb = result["freed_bytes"] / (1024 * 1024)
+        action = "Would remove" if dry_run else "Removed"
+        msg = (
+            f"{action} {result['removed']} stale thumbnail(s) "
+            f"(orphaned: {result['orphaned']}, expired: {result['expired']}, "
+            f"freed {freed_mb:.2f} MB)."
+        )
+        logger.info(f"Admin '{user.username}' ran thumbnail cleanup (dry_run={dry_run}): {result}")
+        return {
+            "success": True,
+            **result,
+            "thumbnails": {
+                "count": result["remaining_count"],
+                "bytes": result["remaining_bytes"],
+            },
+            "message": msg,
+        }
+
+    @router.post("/admin/api/thumbnails/clear")
+    async def clear_thumbnails_endpoint(request: Request) -> Dict[str, Any]:
+        user = await require_admin_session(request)
+        result = await asyncio.to_thread(thumbnail_cache.clear_all)
+        freed_mb = result["freed_bytes"] / (1024 * 1024)
+        msg = f"Cleared {result['removed']} cached thumbnail(s) ({freed_mb:.2f} MB freed)."
+        logger.info(f"Admin '{user.username}' cleared thumbnail cache: {result}")
+        return {
+            "success": True,
+            **result,
+            "thumbnails": {
+                "count": result["remaining_count"],
+                "bytes": result["remaining_bytes"],
+            },
+            "message": msg,
+        }
+
     @router.post("/admin/api/optimize-storage")
     async def optimize_storage_endpoint(request: Request) -> Dict[str, Any]:
         user = await require_admin_session(request)
@@ -905,6 +959,12 @@ def get_admin_router(
             await db.prune_expired_proxy_sessions()
         except Exception as e:
             logger.debug(f"Error pruning expired proxy sessions: {e}")
+
+        thumb_cleanup: Dict[str, Any] = {}
+        try:
+            thumb_cleanup = await cleanup_stale_thumbnails(db, skip_orphan_check_if_empty_db=True)
+        except Exception as e:
+            logger.debug(f"Error cleaning stale thumbnails during optimize-storage: {e}")
 
         try:
             await db.checkpoint("TRUNCATE", close_idle_pool=True)
@@ -915,6 +975,14 @@ def get_admin_router(
         mem_result = release_memory()
         mem_telemetry = get_memory_telemetry(db)
 
+        thumb_count = thumb_cleanup.get("remaining_count")
+        thumb_bytes = thumb_cleanup.get("remaining_bytes")
+        if thumb_count is None or thumb_bytes is None:
+            try:
+                thumb_count, thumb_bytes = await asyncio.to_thread(thumbnail_cache.get_cache_size)
+            except Exception:
+                thumb_count, thumb_bytes = 0, 0
+
         stats = await db.get_stats()
         return {
             "success": True,
@@ -922,6 +990,8 @@ def get_admin_router(
             "stats": stats,
             "memory": mem_result,
             "memory_telemetry": mem_telemetry,
+            "thumbnails_cleaned": thumb_cleanup,
+            "thumbnails": {"count": thumb_count, "bytes": thumb_bytes},
         }
 
     @router.post("/admin/api/purge-and-refresh")
@@ -1164,7 +1234,11 @@ def get_admin_router(
         templates.env.globals["grimmory_url"] = settings.grimmory_url
         templates.env.globals["grimmory_public_url"] = settings.public_grimmory_url
         memory_cache.ttl = settings.cache_ttl
-        thumbnail_cache.base_dir = Path(settings.thumbnails_dir)
+        new_thumb_dir = Path(settings.thumbnails_dir)
+        if thumbnail_cache.base_dir != new_thumb_dir:
+            thumbnail_cache.base_dir = new_thumb_dir
+            thumbnail_cache._invalidate_size_cache()
+        thumbnail_cache.max_age_days = max(0, int(settings.thumbnail_cache_max_age_days))
         image_compressor.memory_cache.max_items = settings.image_cache_memory_max_items
         image_compressor.disk_cache.base_dir = Path(settings.image_cache_disk_dir)
         image_compressor.clear_cache()

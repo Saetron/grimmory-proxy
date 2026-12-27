@@ -24,6 +24,7 @@ CONFIG_FIELDS: List[str] = [
     "user_sync_interval_minutes",
     "database_path",
     "thumbnails_dir",
+    "thumbnail_cache_max_age_days",
     "sqlite_cache_size",
     "sqlite_mmap_size",
     "sqlite_wal_autocheckpoint",
@@ -334,6 +335,7 @@ def _cast_setting_value(field_name: str, value: Any, current_val: Any) -> Any:
                 "bookwalker_update_interval_hours",
                 "memory_gc_interval_minutes",
                 "mappings_backup_interval_minutes",
+                "thumbnail_cache_max_age_days",
             ):
                 return max(0, parsed_int)
             if field_name == "image_prefetch_pages":
@@ -591,6 +593,10 @@ class Settings(BaseSettings):
     thumbnails_dir: str = Field(
         default="/app/data/thumbnails",
         description="Path to disk cache for cover thumbnails",
+    )
+    thumbnail_cache_max_age_days: int = Field(
+        default=30,
+        description="Maximum age in days for cached cover and page thumbnails before automatic expiration (0 to disable age expiration; orphaned thumbnails are still cleaned)",
     )
     sqlite_cache_size: int = Field(
         default=-2000,

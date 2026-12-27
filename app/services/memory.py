@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import resource
 import sys
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple, Union
 
@@ -416,11 +417,16 @@ def get_memory_telemetry(db: Any = None) -> Dict[str, Any]:
     }
 
 
+_last_thumbnail_cleanup_monotonic: float = 0.0
+_THUMBNAIL_CLEANUP_INTERVAL_SECONDS: float = 3600.0
+
+
 async def start_memory_gc_loop(db: Any) -> None:
     """
     Periodically checkpoint SQLite WAL (passive), prune stale in-memory caches,
     run full cyclic garbage collection, and trim glibc heap arenas.
     """
+    global _last_thumbnail_cleanup_monotonic
     from app.config import settings
 
     while True:
@@ -439,6 +445,21 @@ async def start_memory_gc_loop(db: Any) -> None:
                 await db.prune_expired_proxy_sessions()
             except Exception as e:
                 logger.debug(f"Periodic GC proxy session prune skipped: {e}")
+
+            if (time.monotonic() - _last_thumbnail_cleanup_monotonic) >= _THUMBNAIL_CLEANUP_INTERVAL_SECONDS:
+                try:
+                    from app.services.cache import cleanup_stale_thumbnails
+
+                    thumb_res = await cleanup_stale_thumbnails(db, skip_orphan_check_if_empty_db=True)
+                    _last_thumbnail_cleanup_monotonic = time.monotonic()
+                    if int(thumb_res.get("removed", 0)) > 0:
+                        logger.info(
+                            f"Periodic GC thumbnail cleanup: removed={thumb_res.get('removed', 0)} "
+                            f"(orphaned={thumb_res.get('orphaned', 0)}, expired={thumb_res.get('expired', 0)}, "
+                            f"freed={thumb_res.get('freed_bytes', 0) / 1024.0:.1f} KB)"
+                        )
+                except Exception as e:
+                    logger.debug(f"Periodic GC thumbnail cleanup skipped: {e}")
 
             try:
                 await db.checkpoint("PASSIVE", close_idle_pool=True)

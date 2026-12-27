@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Stale Thumbnail Cache Cleanup & Invalidation (`app/services/cache.py`, `app/config.py`, `app/database.py`, `app/services/sync.py`, `app/services/memory.py`, `app/services/page_calculator.py`, `app/routers/komga_books.py`, `app/routers/komga_series.py`, `app/routers/admin_webui.py`, `app/templates/stats.html`, `app/templates/settings.html`)**:
+  - Added `DiskThumbnailCache.prune_stale()`, `clear_all()`, `delete_thumbnail()`, `invalidate_if_older_than()`, `invalidate_series()`, `invalidate_books()`, and `cleanup_stale_thumbnails()` along with SHA-256 3-segment page thumbnail filenames (`page_<book_hash>_<page_hash>.jpg`) so orphaned book, series, and page thumbnails (plus legacy 2-segment page files) can be pruned safely in a single scan.
+  - Added `THUMBNAIL_CACHE_MAX_AGE_DAYS` (`thumbnail_cache_max_age_days`, default `30`, `0` to disable age expiration) with on-read TTL expiration in `DiskThumbnailCache.get_thumbnail()` and live propagation from `POST /admin/api/settings`.
+  - Integrated automatic cover/series invalidation and stale thumbnail cleanup into catalog sync (including `coverUpdatedOn`/`coverUpdatedAt` freshness checks and series membership changes), book 404/410 deletion paths, periodic memory GC (hourly), and `POST /admin/api/optimize-storage`, and switched `GET /api/v1/series/{series_id}/thumbnail` to cache under canonical series IDs.
+  - Added `POST /admin/api/thumbnails/cleanup` (with `max_age_days` and `dry_run`) and `POST /admin/api/thumbnails/clear` endpoints plus **Clean Stale Thumbnails** / **Clear All Thumbnails** controls on `/stats` and `/settings`.
+
 ### Security
 - **Metadata Rule Conflict & Diagnostics Regex Handling (`app/services/metadata_rules.py`)**: Replaced regex compilation/execution inside static rule conflict detection (`_rule_pattern_matches_value`) and diagnostics (`_pattern_shadows_pattern`) with a pure-string literal-branch matcher (`_extract_literal_regex_matcher` / `_match_literal_regex`) so user-supplied regex patterns from rule creation/auto-merge and diagnostics are never executed via `re.search` during static analysis. Non-literal regexes are treated conservatively during conflict checks (preventing unsafe rule reordering) and skipped in non-fatal diagnostic checks (CodeQL #27).
 - **Security Test API-Key Hashing (`tests/test_security.py`)**: Removed plain SHA-256 hashing of the generated API key in `test_api_key_throttle_uses_key_id_and_cache_uses_keyed_pbkdf2`, verifying keyed salting via salt rotation and throttle keying by `api_keys.id` instead (CodeQL #26).

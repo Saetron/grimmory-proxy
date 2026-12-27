@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 import unicodedata
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -13,6 +14,7 @@ from app.clients.grimmory import GrimmoryClient, grimmory_client
 from app.config import settings
 from app.database import Database
 from app.models.internal import SyncStatus
+from app.services.cache import cleanup_stale_thumbnails, thumbnail_cache
 from app.services.mapper import (
     extract_age_rating,
     extract_authors_data,
@@ -54,6 +56,37 @@ def _is_client_method_overridden(method_name: str) -> bool:
     if attr is None or cls_attr is None:
         return False
     return getattr(attr, "__func__", None) is not cls_attr
+
+
+def _extract_cover_updated_ts(book: Dict[str, Any]) -> Optional[float]:
+    meta = book.get("metadata") or {}
+    raw_ts = (
+        meta.get("coverUpdatedOn")
+        or book.get("coverUpdatedOn")
+        or meta.get("coverUpdatedAt")
+        or book.get("coverUpdatedAt")
+    )
+    if not raw_ts:
+        return None
+    if isinstance(raw_ts, (int, float)):
+        ts = float(raw_ts)
+    else:
+        s = str(raw_ts).strip()
+        if not s:
+            return None
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(s)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ts = dt.timestamp()
+    # Ignore implausibly far-future timestamps (clock skew protection)
+    if ts > time.time() + 300.0:
+        return None
+    return ts
 
 
 def _merge_ci_strings(target: List[str], additions: List[str]) -> None:
@@ -275,6 +308,8 @@ class SyncService:
             writeback_queue: List[Tuple[int, Dict[str, Any], Dict[str, bool], Dict[str, Any]]] = []
             new_books_missing_pages: List[int] = []
             newly_added_book_ids: List[int] = []
+            cover_updated_books: Dict[int, Tuple[float, str]] = {}
+            changed_series_ids: Set[str] = set()
             total_upserted_books = 0
             total_upserted_series = 0
 
@@ -469,10 +504,14 @@ class SyncService:
                     series_dict[series_id]["books_count"] += 1
 
                     bid_int = int(b["id"])
+                    cover_ts = _extract_cover_updated_ts(b)
+                    if cover_ts is not None:
+                        cover_updated_books[bid_int] = (cover_ts, series_id)
                     p_count = meta.get("pageCount") or 0
                     is_del = 1 if b.get("deleted") else 0
                     if bid_int not in active_db_set and not is_del:
                         newly_added_book_ids.append(bid_int)
+                        changed_series_ids.add(series_id)
                         if p_count <= 0:
                             new_books_missing_pages.append(bid_int)
 
@@ -659,6 +698,11 @@ class SyncService:
             # Detect and handle books removed upstream on Grimmory
             removed_ids = [bid for bid in active_db_ids if bid not in current_remote_book_ids]
             if removed_ids:
+                try:
+                    removed_series_ids = await self.db.get_series_ids_for_books(removed_ids)
+                    changed_series_ids.update(removed_series_ids)
+                except Exception as exc:
+                    logger.debug(f"Could not fetch series IDs for removed books: {exc}")
                 marked = await self.db.mark_books_deleted(removed_ids)
                 self._log(f"Detected and marked {marked} removed books as deleted")
                 logger.info(f"Detected and marked {marked} removed books as deleted from database")
@@ -670,6 +714,39 @@ class SyncService:
 
             # Prune any empty series
             await self.db.cleanup_empty_series()
+
+            # Invalidate updated covers / changed series and clean up stale/orphaned thumbnails
+            try:
+                def _invalidate_changed_thumbs() -> int:
+                    invalidated = 0
+                    for bid, (cover_ts, sid) in cover_updated_books.items():
+                        if thumbnail_cache.invalidate_if_older_than("book", str(bid), cover_ts):
+                            invalidated += 1
+                            if sid and thumbnail_cache.invalidate_if_older_than("series", sid, cover_ts):
+                                invalidated += 1
+                    if not was_database_empty and changed_series_ids:
+                        for sid in changed_series_ids:
+                            if sid and thumbnail_cache.invalidate_series(sid):
+                                invalidated += 1
+                    return invalidated
+
+                invalidated_count = await asyncio.to_thread(_invalidate_changed_thumbs)
+                prune_res = await cleanup_stale_thumbnails(
+                    self.db,
+                    skip_orphan_check_if_empty_db=(total_fetched_books == 0 and not removed_ids),
+                )
+                total_cleaned = invalidated_count + int(prune_res.get("removed", 0))
+                if total_cleaned > 0:
+                    freed_kb = prune_res.get("freed_bytes", 0) / 1024.0
+                    msg = (
+                        f"Cleaned {total_cleaned} stale thumbnail(s) "
+                        f"(orphaned={prune_res.get('orphaned', 0)}, expired={prune_res.get('expired', 0)}, "
+                        f"invalidated={invalidated_count}, freed={freed_kb:.1f} KB)"
+                    )
+                    self._log(msg)
+                    logger.info(msg)
+            except Exception as exc:
+                logger.warning(f"Thumbnail cleanup during sync failed: {exc}")
 
             # Rebuild normalized taxonomy summary counts (authors, tags, genres, moods)
             await self.db.rebuild_taxonomy_tables(from_books_raw=False)
