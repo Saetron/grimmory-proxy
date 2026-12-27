@@ -8,7 +8,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 import uuid
 import aiosqlite
 
