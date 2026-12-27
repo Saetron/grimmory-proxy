@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [1.15.0] - 2026-12-27
+
 ### Added
 - **Auto-Sync Changelog GitHub Action (`.github/workflows/sync-changelog.yml`)**: Added a workflow that automatically copies root `CHANGELOG.md` to `docs/changelog.md` and commits the update whenever `CHANGELOG.md` changes on `main` (or via manual `workflow_dispatch`), skipping commits when files are already identical.
 - **QoL Suite Across Metadata, Mapping & Global WebUI (`app/database.py`, `app/services/metadata_rules.py`, `app/routers/admin_metadata.py`, `app/routers/admin_webui.py`, `app/templates/*.html`, `app/static/*.js`, `app/static/style.css`)**:
@@ -925,7 +929,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-[Unreleased]: https://github.com/Saetron/grimmory-proxy/compare/v1.14.13...HEAD
+[Unreleased]: https://github.com/Saetron/grimmory-proxy/compare/v1.15.0...HEAD
+[1.15.0]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.15.0
 [1.14.13]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.13
 [1.14.12]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.12
 [1.14.11]: https://github.com/Saetron/grimmory-proxy/releases/tag/v1.14.11
