@@ -729,7 +729,10 @@ def get_admin_mapping_router(
                     else:
                         skipped += 1
                 except Exception as exc:
-                    errors.append(f"{it['target_type']}:{it['target_id']} ({exc})")
+                    logger.warning(
+                        f"Bulk unlink failed for {it['target_type']}:{it['target_id']} (provider={prov_key}): {exc}"
+                    )
+                    errors.append(f"{it['target_type']}:{it['target_id']}: unlink failed")
             counts = await db.get_mapping_queue_counts()
             missing_count = await db.get_missing_series_books_count()
             return {
@@ -763,7 +766,10 @@ def get_admin_mapping_router(
                     else:
                         updated += 1
                 except Exception as exc:
-                    errors.append(f"{it['target_type']}:{it['target_id']} ({exc})")
+                    logger.warning(
+                        f"Bulk reapply failed for {it['target_type']}:{it['target_id']}: {exc}"
+                    )
+                    errors.append(f"{it['target_type']}:{it['target_id']}: reapply failed")
             counts = await db.get_mapping_queue_counts()
             missing_count = await db.get_missing_series_books_count()
             return {

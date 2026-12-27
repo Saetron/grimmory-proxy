@@ -2604,12 +2604,12 @@ class Database:
                 for r in rows
             ]
 
-    async def _touch_api_key_last_used(self, key: str) -> None:
+    async def _touch_api_key_last_used(self, key_id: str) -> None:
         try:
             async with self.write_db() as db:
                 await db.execute(
-                    "UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE key = ?",
-                    (key,),
+                    "UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (key_id,),
                 )
                 await db.commit()
         except Exception as exc:
@@ -2619,29 +2619,29 @@ class Database:
         async with self.get_db() as db:
             db.row_factory = aiosqlite.Row
             cursor = await db.execute(
-                "SELECT user_id FROM api_keys WHERE key = ?",
+                "SELECT id, user_id FROM api_keys WHERE key = ?",
                 (key,),
             )
             row = await cursor.fetchone()
             if not row:
                 return None
+            key_id = str(row["id"])
             user_id = row["user_id"]
 
         now = time.monotonic()
-        key_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
-        last_touch = self._api_key_last_touch.get(key_hash, 0.0)
+        last_touch = self._api_key_last_touch.get(key_id, 0.0)
         if last_touch <= 0.0 or (now - last_touch) >= 60.0:
             if len(self._api_key_last_touch) >= 1000:
                 cutoff = now - 60.0
-                for kh, ts in list(self._api_key_last_touch.items()):
+                for kid, ts in list(self._api_key_last_touch.items()):
                     if ts <= cutoff:
-                        self._api_key_last_touch.pop(kh, None)
+                        self._api_key_last_touch.pop(kid, None)
                 if len(self._api_key_last_touch) >= 1000:
                     self._api_key_last_touch.pop(next(iter(self._api_key_last_touch)), None)
-            self._api_key_last_touch[key_hash] = now
+            self._api_key_last_touch[key_id] = now
             try:
                 loop = asyncio.get_running_loop()
-                loop.create_task(self._touch_api_key_last_used(key))
+                loop.create_task(self._touch_api_key_last_used(key_id))
             except RuntimeError:
                 pass
         return user_id

@@ -225,3 +225,102 @@ async def test_opaque_cookie_persists_in_sqlite_and_revokes_on_logout():
     finally:
         await db.delete_proxy_sessions_for_user(742)
         AuthService.purge_user_sessions(742)
+
+
+@pytest.mark.asyncio
+async def test_bulk_manual_action_does_not_leak_exception_details(monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.main import app, db, metadata_mapping_service
+    from app.services.auth import AuthService
+
+    await db.connect()
+    admin = _session(743, "tok_bulk_sec_admin")
+    admin.is_admin = True
+    admin.username = "bulk_sec_admin"
+    AuthService.cache_session(admin)
+
+    secret_err = RuntimeError("sqlite3 OperationalError at /secret/internal/path/bridge.db")
+    monkeypatch.setattr(metadata_mapping_service, "unlink_provider", AsyncMock(side_effect=secret_err))
+    monkeypatch.setattr(metadata_mapping_service, "reapply_target_links", AsyncMock(side_effect=secret_err))
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            headers = {"Authorization": "Bearer tok_bulk_sec_admin"}
+            payload_unlink = {
+                "action": "unlink",
+                "provider": "bookwalker",
+                "items": [{"target_type": "series", "target_id": "1-sec-test"}],
+            }
+            r_unlink = await client.post("/admin/api/mapping/manual/bulk-action", json=payload_unlink, headers=headers)
+            assert r_unlink.status_code == 200
+            data_unlink = r_unlink.json()
+            assert data_unlink["errors"] == ["series:1-sec-test: unlink failed"]
+            assert "/secret/internal/path" not in r_unlink.text
+            assert "sqlite3" not in r_unlink.text
+
+            payload_reapply = {
+                "action": "reapply",
+                "items": [{"target_type": "series", "target_id": "1-sec-test"}],
+            }
+            r_reapply = await client.post("/admin/api/mapping/manual/bulk-action", json=payload_reapply, headers=headers)
+            assert r_reapply.status_code == 200
+            data_reapply = r_reapply.json()
+            assert data_reapply["errors"] == ["series:1-sec-test: reapply failed"]
+            assert "/secret/internal/path" not in r_reapply.text
+            assert "sqlite3" not in r_reapply.text
+    finally:
+        AuthService.purge_user_sessions(743)
+
+
+@pytest.mark.asyncio
+async def test_api_key_throttle_uses_key_id_and_cache_uses_keyed_pbkdf2(tmp_path):
+    import asyncio
+    import hashlib
+    from app.database import Database
+    from app.services.auth import AuthService, _api_key_sessions, _hash_api_key_cache_key
+
+    test_db = Database(str(tmp_path / "api_key_sec.db"))
+    await test_db.connect()
+    await test_db.upsert_user(
+        user_id=744,
+        username="apikey_sec_user",
+        token="tok_apikey_sec",
+        is_admin=False,
+        assigned_libraries=[],
+    )
+    created = await test_db.create_api_key(744, comment="sec-test")
+    key_id = created["id"]
+    raw_key = created["key"]
+    plain_sha256 = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+    uid = await test_db.get_user_id_by_api_key(raw_key)
+    assert uid == 744
+    await asyncio.sleep(0.05)
+
+    assert key_id in test_db._api_key_last_touch
+    assert raw_key not in test_db._api_key_last_touch
+    assert plain_sha256 not in test_db._api_key_last_touch
+
+    cache_key = _hash_api_key_cache_key(raw_key)
+    assert cache_key != plain_sha256
+    assert cache_key != raw_key
+    assert len(cache_key) == 64
+
+    sess = _session(744, "tok_apikey_sec")
+    _api_key_sessions[cache_key] = (9e18, sess)
+    try:
+        from starlette.requests import Request
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/v1/users/me",
+            "headers": [(b"x-api-key", raw_key.encode("utf-8"))],
+            "query_string": b"",
+            "client": ("127.0.0.1", 12345),
+        }
+        resolved = await AuthService.get_current_user_optional(Request(scope))
+        assert resolved is not None
+        assert resolved.user_id == 744
+    finally:
+        _api_key_sessions.pop(cache_key, None)
+        await test_db.close()

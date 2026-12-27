@@ -33,14 +33,25 @@ _credential_locks: Dict[str, asyncio.Lock] = {}
 _credential_locks_loop = None
 _last_user_touch: Dict[int, float] = {}
 
-# Per-process random key for hashing cached credentials
+# Per-process random keys for hashing cached credentials and API keys
 _CREDENTIAL_CACHE_KEY = secrets.token_bytes(32)
+_API_KEY_CACHE_SALT = secrets.token_bytes(32)
 _MAX_CACHED_SESSIONS = 5000
 _MAX_COOKIE_SESSIONS_PER_USER = 16
 
 
 def _hash_cookie_token(cookie_id: str) -> str:
     return hashlib.sha256(cookie_id.encode("utf-8")).hexdigest()
+
+
+def _hash_api_key_cache_key(api_key: str) -> str:
+    """Keyed PBKDF2 digest for the in-memory API-key session cache."""
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        api_key.encode("utf-8"),
+        _API_KEY_CACHE_SALT,
+        iterations=1000,
+    ).hex()
 
 # Failed-login throttling (per client IP + username)
 _failed_logins: Dict[str, List[float]] = {}
@@ -472,7 +483,7 @@ class AuthService:
             or request.query_params.get("api_key")
         )
         if api_key:
-            key_hash = _hash_cookie_token(api_key)
+            key_hash = _hash_api_key_cache_key(api_key)
             now_mono = time.monotonic()
             cached_api = _api_key_sessions.get(key_hash)
             if cached_api is not None:

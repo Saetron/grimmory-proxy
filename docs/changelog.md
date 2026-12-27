@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Bulk Manual Action Error Handling (`app/routers/admin_mapping.py`)**: Logged exception details server-side and returned generic error messages for bulk `unlink` and `reapply` failures to prevent exposing internal paths or trace details in HTTP responses (CodeQL #22, #23).
+- **API-Key Hashing & Throttle Keying (`app/services/auth.py`, `app/database.py`)**: Replaced plain SHA-256 reuse on API keys with a dedicated keyed PBKDF2 cache-key helper (`_hash_api_key_cache_key`) for in-memory session caching, and updated `Database.get_user_id_by_api_key()` / `_touch_api_key_last_used()` to throttle and update `last_used_at` by `api_keys.id` instead of hashing or retaining the raw API key (CodeQL #24, #25).
+
 ---
 
 ## [1.14.13] - 2026-12-27
