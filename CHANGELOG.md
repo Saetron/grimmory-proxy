@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+- **Age Rating Preset Pills (`app/templates/metadata.html`, `app/static/metadata.js`, `app/static/style.css`)**: Removed the `0+`–`18+` quick-preset pill buttons from the Metadata Rules rating editor.
+
+### Fixed
+- **Metadata Rules Condition Row Layout (`app/static/style.css`)**: Switched Additional Conditions (`AND`) rows in the Metadata Rules editor to a container-aware 2-row card layout so the pattern input spans full readable width in the narrow editor sidebar (expanding back to a single row when wide enough).
+
 ---
 
 ## [1.14.12] - 2026-12-26

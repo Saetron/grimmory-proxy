@@ -1408,12 +1408,6 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("btn-save-rule").focus();
   });
 
-  document.querySelectorAll(".age-preset-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.getElementById("rule-age-rating").value = btn.dataset.age;
-    });
-  });
-
   document.getElementById("btn-preview-rules").addEventListener("click", runPreview);
   document.getElementById("btn-apply-local").addEventListener("click", () => applyRules(false));
   document.getElementById("btn-apply-writeback").addEventListener("click", () => applyRules(true));
